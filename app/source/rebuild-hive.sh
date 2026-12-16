@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate only the fictional neighbouring worlds and the offline bundle.
+# Regenerate only the neighbouring worlds and the offline bundle.
 set -euo pipefail
 export VIPS_CONCURRENCY=1
 src=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +20,7 @@ vips thumbnail work/ice.jpg work/ice.raw 2048 --height 1536
 vips crop work/day.jpg work/rock.raw 3770 749 524 250
 vips crop work/day.jpg work/field.raw 3020 510 566 256
 # July Blue Marble crops in geographic pixel coordinates. They are only
-# needed while baking the fictional continents, never loaded by the browser.
+# needed while baking the outer continents, never loaded by the browser.
 vips crop work/day.jpg work/taiga.raw 4150 368 492 168
 vips crop work/day.jpg work/dunes.raw 2660 930 352 164
 vips crop work/day.jpg work/abyss.raw 280 1060 590 500

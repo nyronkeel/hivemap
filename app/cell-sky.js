@@ -133,7 +133,7 @@ function orbitPoint(body,angle,o,heights){
   return [x,y,height];
 }
 // Evaluate the clearance of a projected light ray from the central
-// hemisphere. Stop at sea level so the unlit lower half of an imagined
+// hemisphere. Stop at sea level so the unlit lower half of the projected
 // ellipsoid never hides the near shore. Fade whole sprites, including
 // the halo, without changing their positions or their local irradiance.
 function skyClearance(v,o){
@@ -163,7 +163,7 @@ function updateCellSkies(state,v,o,sky,visible){
   const {points,lamps}=state;
   state.count=state.strength=0;
   lamps.fill(0);
-  if(!o.outer||o.map||(!o.hive&&!o.homeSky))return;
+  if(!o.outer||(!o.hive&&!o.homeSky))return;
   state.strength=o.shading?1:0;
   const heights=shellHeights(o);
   const entry=ease01((v.zoom-.104)/.14);

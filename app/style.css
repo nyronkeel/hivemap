@@ -121,8 +121,6 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
 #fields .row{margin-bottom:10px}
 #fields hr{margin:12px 0;border:none;border-top:1px solid var(--line)}
 #fields select{margin:5px 0}
-#fields .mapButton{display:flex;flex-direction:column;gap:6px;font-size:12px;min-height:92px}
-.mapButton img,.mapButton span{width:53px;height:53px;border-radius:50%;object-fit:cover}
 #tip,#message{position:absolute;z-index:4;padding:8px 13px;border:1px solid var(--line);border-radius:10px;background:#102037f5;color:var(--ink);font-size:12px;pointer-events:none}
 #message{top:calc(var(--top) + 68px);left:50%;text-align:center;transform:translateX(-50%);width:max-content;max-width:90vw}
 #loading{position:absolute;inset:0;display:flex;flex-direction:column;gap:18px;align-items:center;justify-content:center;z-index:6;background:#050d19;color:#c5d8ec}
@@ -207,13 +205,7 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
   #panel,#panel[data-page]{inset:6px 10px auto;width:auto;max-width:332px;margin-inline:auto}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-dialog{background:transparent;overflow:auto;max-height:96dvh;max-width:96vw;padding:0;border:0;border-radius:12px}
-dialog::backdrop{background:#010710db}
-dialog img{display:block;max-height:93dvh;max-width:94vw;cursor:zoom-in}
-dialog.large img{max-height:none;max-width:none;cursor:zoom-out}
-dialog button{position:fixed;top:15px;right:15px;background:#0e1e35;border:1px solid var(--line);border-radius:50%}
-#fields .mapButton img{object-fit:cover}
-#fields .mapButton:nth-child(7) img{object-position:left}
+
 #fields label.row input{max-width:74%}
 #fields #googleKey{max-width:62%}
 @media(max-width:770px) and (min-height:551px){#attribution{bottom:calc(var(--bottom) + 207px);right:2vw}}
@@ -242,39 +234,10 @@ dialog button{position:fixed;top:15px;right:15px;background:#0e1e35;border:1px s
   #modes button{padding:0 8px}
   #modes svg{display:none}
 }
-#compare{display:flex;align-items:center;gap:8px;position:absolute;right:var(--gap);bottom:calc(var(--bottom) + 99px);border-radius:16px;padding:3px 11px 3px 3px;font-size:12px}
-#compare input{width:123px;min-height:40px}
-#compare output{width:35px;text-align:right;color:var(--a)}
-#compareMode{padding:0 10px;min-height:40px}
-@media(max-width:770px) and (min-height:551px){
-  #compare{right:50%;transform:translateX(50%);bottom:calc(var(--bottom) + 205px);gap:5px}
-  #compare input{width:clamp(72px,31vw,133px)}
-  #compareMode{white-space:nowrap;min-height:44px}
-  #compare:not([hidden])+#detail:has(#retry[hidden]){display:none}
-  #detail:has(#retry:not([hidden])){bottom:calc(var(--bottom) + 262px)}
-}
-@media(max-height:550px){
-  #compare{bottom:calc(var(--bottom) + 69px);right:72px;font-size:11px}
-  #compare input{width:95px}
-}
-
-#compareMode{padding:0;width:42px}
-#plateSelect{cursor:pointer;min-height:42px;background:#102238;color:#e3f6ff;border:none;border-radius:11px;padding:0 6px;font-size:12px;width:144px}
-#compare{gap:6px}
-#compare input{width:102px}
 #panel[data-page=rare] button{justify-content:flex-start;padding:11px 14px}
-@media(max-width:770px) and (min-height:551px){
- #plateSelect{width:clamp(115px,38vw,155px)}
- #compare input{width:clamp(58px,22vw,115px)}
- #compare{padding:2px 6px 2px 2px;gap:4px}
- #compare output{width:32px}
-}
-@media(max-height:550px){
- #compare input{width:74px}
- #compare:not([hidden])+#detail:has(#retry[hidden]){display:none}
-}
 
-#fields>button[data-do="belt"]{margin-bottom:8px}
+#panel[data-page=layers] #fields>button:has(+button){margin-bottom:8px}
+#panel[data-page=settings] .options [data-do=light]{grid-column:1/-1}
 #panel[data-page=belt] .options{gap:8px}
 #panel[data-page=belt] .options button{padding-inline:6px;text-wrap:balance}
 #panel[data-page=belt] [data-do^="rim-"]{color:var(--realm)}
@@ -318,7 +281,7 @@ dialog button{position:fixed;top:15px;right:15px;background:#0e1e35;border:1px s
 #worldNext svg{transform:rotate(-90deg)}
 #worldName{text-align:center;font-size:13px;min-width:121px;color:var(--ink);white-space:nowrap}
 #worldHome{background:var(--active);color:var(--a);font-weight:580;font-size:13px}
-#fields [data-do=hive]{margin-bottom:8px}
+#panel[data-page=dome] [data-do=hive]{margin-bottom:8px}
 #modes [data-mode=hive] svg{color:var(--a)}
 @media(min-width:771px) and (min-height:551px) and (max-height:705px){
   #hiveNav,#detail{left:calc(var(--gap) + 68px)}
@@ -400,7 +363,7 @@ dialog button{position:fixed;top:15px;right:15px;background:#0e1e35;border:1px s
 
 /* Telescope. The original map stays at the same camera pose behind the lens. */
 #hiveNav #starVisit{color:var(--a)}
-#scope{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;border:0;border-radius:0;margin:0;overflow:hidden;background:#01040a;color:var(--ink)}
+#scope{position:fixed;padding:0;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;border:0;border-radius:0;margin:0;overflow:hidden;background:#01040a;color:var(--ink)}
 #scope::backdrop{background:#01040a}
 #scope button{position:static;inset:auto;border:0;border-radius:11px;background:transparent;color:var(--ink);white-space:nowrap}
 #scope button[aria-pressed=true]{background:#224457;color:#a6edff}
@@ -448,7 +411,7 @@ dialog button{position:fixed;top:15px;right:15px;background:#0e1e35;border:1px s
 #starChoice{max-width:min(55vw,calc(100vw - 176px))}
 #scope #constellations{cursor:grab}
 #scope #constellations:active{cursor:grabbing}
-.observing :is(header,.toolbox,.movement,#compare,#detail,#hiveNav,#provider){visibility:hidden}
+.observing :is(header,.toolbox,.movement,#detail,#hiveNav,#provider){visibility:hidden}
 .observing:not([data-look=flat]) #stage{visibility:hidden}
 #lookout{position:absolute;inset:0;pointer-events:none;--floor:135px}
 #localSky{cursor:grab;touch-action:none;pointer-events:auto}

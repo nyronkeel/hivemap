@@ -1,6 +1,6 @@
 # Working on Hive Map
 
-Hive Map is a static, interactive model of a fictional world. Keep the distinction between imagined geography and real map or astronomy data clear in the interface and documentation.
+Hive Map is an interactive 3D map of the flat Earth and neighboring worlds beyond the ice walls. Keep the project description consistent across the site, translations and README. Ask the maintainer before changing the project’s framing or adding editorial commentary. Explain any concerns about an asset and get approval before replacing, regenerating or removing it as a precaution.
 
 ## Run locally
 

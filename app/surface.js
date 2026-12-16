@@ -968,7 +968,7 @@ async function createSurface(canvas, loadingImages) {
     // only under the central chart. The other meshes cover the approach.
     const probe=draw.probe;
     probe?.poll();
-    const scale=o.atlas&&!o.map?v.flight.scale:0;
+    const scale=o.atlas?v.flight.scale:0;
     if(districts.covers(v,o,scale)){
       history.clear();
       // The street pass owns the horizon. Never trace the same street
@@ -1036,12 +1036,12 @@ async function createSurface(canvas, loadingImages) {
       // before the street renderer takes over the individual light sources.
       const glow=o.lights*.01*(1-.63*ease01((Math.log2(Math.max(1,scale))-5)/2.5));
       gl.uniform4f(locations[3],o.clouds/100,glow,o.brightness/100,o.terrain/100);
-      gl.uniform4f(locations[4],o.cloudShift,o.atmosphere/100,o.glint/100,o.outer&&o.expanded&&o.atlas&&!o.map?1:0);
-      gl.uniform4f(locations[5],o.outer?OUTER_RATIO:1.,o.fog/100,o.grid?1:0,o.atlas&&!o.map?1:0);
+      gl.uniform4f(locations[4],o.cloudShift,o.atmosphere/100,o.glint/100,o.outer&&o.expanded&&o.atlas?1:0);
+      gl.uniform4f(locations[5],o.outer?OUTER_RATIO:1.,o.fog/100,o.grid?1:0,o.atlas?1:0);
       // Same projection as scene.project(). Compute the subsolar point
       // in the rotated plane once per pass, including ocean redistribution.
       if(locations[6]){
-        const adjusted=o.atlas&&!o.map;
+        const adjusted=o.atlas;
         const angle=(adjusted?Carto.forward(sky.sun.lat,sky.sun.lon):sky.sun.lon)*RAD-v.a;
         const orbit=adjusted?Carto.radius(sky.sun.lat):(90-sky.sun.lat)/180;
         gl.uniform2f(locations[6],orbit*Math.sin(angle),orbit*Math.cos(angle));
@@ -1128,7 +1128,7 @@ function hiveHistory(){
   function reuse(eligible,v,o,sun,canvas){
     if(!eligible||o.moving||v.zoom>.16){clear();return false}
     const key=[canvas.width,canvas.height,v.x,v.y,v.r,v.a,v.s,v.c,v.zoom,
-      o.quality,o.atlas,o.map,o.expanded,o.shading,o.terrain,o.brightness,o.lights,o.ocean,o.waterLevel,
+      o.quality,o.atlas,o.expanded,o.shading,o.terrain,o.brightness,o.lights,o.ocean,o.waterLevel,
       o.fog,o.atmosphere,o.volume,o.cloudHeight,o.clouds,o.grid,o.glint,o.foam,o.waves,
       o.nested,o.shells,o.shellHeight,o.shellOpacity,o.dome,o.domeKm,o.radius,o.stars,
       o.sun,o.moon,o.sunSize,o.moonSize,o.bloom,o.autoPhase,o.phase].join('|');

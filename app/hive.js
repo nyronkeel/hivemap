@@ -345,7 +345,7 @@ const Hive=(()=>{
     }
   };
   // The entire spiral, including its cirrus, fits the strait in bays.webp.
-  const storm={x:.664,y:.725,radius:.112};
+  const storm={x:.625,y:.705,radius:.155};
   return {cells,span,sites,nearest,offset,slope,lift,crest,firstRadius,secondRadius,centralRims,chartRadius,
     unbend,perimeter,wall,cliff,passage,storm,
     lens,lensGLSL,frustum,viewportInside};

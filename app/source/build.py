@@ -123,7 +123,7 @@ def write_base_assets():
     store('forecast.js',code.encode())
 
 write_base_assets()
-page=(root/'index.html').read_text().replace('<!-- Historical plates are loaded on demand. -->','<script defer src="maps.js"></script>')
+page=(root/'index.html').read_text()
 material=(blobs/'base'/'materials.jpg').read_bytes()
 (root/'materials-data.js').write_text("const materialData='data:image/jpeg;base64,"+base64.b64encode(material).decode()+"';\n")
 base_scripts=('textures.js','observed.js','forecast.js','relief.js','overview.js','materials-data.js')
@@ -139,11 +139,10 @@ page=page.replace('"logo.svg"', '"data:image/svg+xml;base64,'+logo+'"')
 pref,post=page.split('</body>')
 script_pattern=r'^[ \t]*<script defer src="([^"]+)"></script>[ \t]*\n'
 scripts=re.findall(script_pattern,pref,re.M)
-if 'maps.js' not in scripts or not set(base_scripts)<=set(scripts) or scripts[-1]!='app.js':
-    raise ValueError('Missing standalone archive or startup script')
+if not set(base_scripts)<=set(scripts) or scripts[-1]!='app.js':
+    raise ValueError('Missing standalone assets or startup script')
 
-# Inert data blocks keep megabytes of image literals out of V8 source,
-# including the image tables that are only needed in the gallery.
+# Keep image and forecast data in inert blocks outside the JavaScript source.
 reader=r'''<script>
 function atlasAsset(id){return document.getElementById('asset-'+id)?.textContent}
 function atlasEntries(ids){
@@ -170,18 +169,15 @@ def offline_source(stream,js):
         if "base:'terrain/'" not in code or 'embedded:null' not in code:
             raise ValueError('Unknown standalone terrain configuration')
         return code.replace("base:'terrain/'",'base:null').replace('embedded:null','embedded:atlasTiles')
-    if js in ('maps.js','forecast.js'):
-        def table(match):
-            def entry(item):
-                key=match[1]+'-'+str(item.start())
-                asset(stream,key,item[1])
-                return f"'{key}'"
-            content=re.sub(r'''['"]((?:data:image/[\w+.-]+;base64,)?[A-Za-z0-9+/=]+)['"]''',entry,match[2])
-            return f'const {match[1]}=atlasEntries([{content}]);'
-        code,count=re.subn(r'const (maps|thumbs|snapshot)\s*=\s*\[(.*?)\];',table,code,flags=re.S)
-        if count!=(2 if js=='maps.js' else 1):
-            raise ValueError(f'Unknown image table format: {js}')
-        return code
+    if js=='forecast.js':
+        table=re.search(r'const snapshot=(\[.*?\]);',code,flags=re.S)
+        if not table:
+            raise ValueError('Missing offline forecast snapshot')
+        keys=[]
+        for i,record in enumerate(json.loads(table[1])):
+            keys.append(f'snapshot-{i}')
+            asset(stream,keys[-1],record)
+        return code[:table.start()]+f'const snapshot=atlasEntries({json.dumps(keys)});'+code[table.end():]
     if js in ('textures.js','hive-data.js','relief.js','overview.js','materials-data.js','observed.js'):
         def image(match):
             key=js+'-'+str(match.start())

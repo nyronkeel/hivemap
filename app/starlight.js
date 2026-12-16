@@ -1,5 +1,5 @@
 'use strict';
-// Static J2000 chart for the observing tools. The fictional lights
+// Static J2000 chart for the observing tools. The light sources
 // suspended inside the central cell have a separate, random distribution.
 const Starlight=(()=>{
   const list=StarCatalog.stars,byHip=new Map();

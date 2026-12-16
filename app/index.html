@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#050c16">
   <title>Hive Map · Honeycomb Earth Map</title>
-  <meta name="description" content="Explore a fictional flat Earth and the worlds beyond its ice walls on an open-source 3D map. Follow day and night, weather and the stars.">
+  <meta name="description" content="Explore the flat Earth and neighboring worlds beyond the ice walls on an interactive 3D map. Watch day turn to night, track the weather and explore the night sky.">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
   <link rel="stylesheet" href="style.css">
   <script defer src="translations.js"></script>
@@ -53,7 +53,6 @@
   <script defer src="surface.js"></script>
   <script defer src="fallback.js"></script>
   <!-- Deferred base assets. -->
-  <!-- Historical plates are loaded on demand. -->
   <script defer src="legends.js"></script>
 
   <script defer src="pyramid.js"></script>
@@ -180,12 +179,6 @@
     <div class="panelHead"><h2 id="panelTitle"></h2><button id="close" data-icon="close" aria-label="Close"></button></div>
     <div id="fields"></div>
   </aside>
-  <div id="compare" class="glass" hidden>
-    <button id="compareMode" data-icon="layers" aria-label="Overlay engraving" aria-pressed="false" title="Overlay engraving"></button>
-    <select id="plateSelect" aria-label="Comparison map"></select>
-    <input id="opacity" aria-label="Engraving opacity" type="range" min="0" max="100" step="1" value="0">
-    <output for="opacity">0%</output>
-  </div>
   <div id="detail" class="glass" hidden><span id="detailText"></span><button id="groundShortcut" hidden>Ground</button><button id="lower" hidden>Descend</button><button id="retry" hidden>Retry</button></div>
   <nav id="hiveNav" class="glass" aria-label="Cave view" hidden>
     <button id="worldPrev" data-icon="down" aria-label="Turn left"></button>

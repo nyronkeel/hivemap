@@ -27,7 +27,7 @@ function cellLightField(o){
 // The distant cave doesn't submit even the first point. Inside, use
 // the camera's position relative to the roof, including lateral travel.
 function cellLightVisibility(v,o){
-  if(!o.outer||!o.stars||o.map||v.zoom<=.16||v.zoom>=40)return 0;
+  if(!o.outer||!o.stars||v.zoom<=.16||v.zoom>=40)return 0;
   const f=v.flight;
   const height=(f.z+f.D*v.s)*f.ratio;
   return o.stars*.01*ease01((v.zoom-.16)/.14)*ease01((height-.075)/.14)*

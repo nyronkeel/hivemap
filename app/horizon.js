@@ -13,7 +13,7 @@ const Horizon=(()=>{
     return lerp(data[j&mask],data[(j+1)&mask],x-j);
   }
   // Fill the small angular gaps between the DEM rays with periodic noise.
-  // These fine ridges are illustrative, not a local survey of the skyline.
+  // These ridges add sub-grid detail to the skyline.
   function detail(seed){
     const out=new Float32Array(size);
     const rand=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1;

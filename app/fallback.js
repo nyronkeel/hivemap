@@ -545,7 +545,7 @@ function createFallback(canvas, images) {
     ctx.fillStyle=world.haze;
     ctx.fillRect(-320*extent,-320*extent,640*extent,640*extent);
     ctx.restore();
-    const detailed=o.outer&&o.atlas&&o.expanded&&!o.map;
+    const detailed=o.outer&&o.atlas&&o.expanded;
     if(o.outer&&o.hive){
       if(extent>10){
         plateau??=distantCaverns();
@@ -685,7 +685,7 @@ function createFallback(canvas, images) {
       }else ctx.drawImage(atlas,0,0);
       ctx.restore();
     }
-    if(o.outer&&o.atlas&&!o.map){
+    if(o.outer&&o.atlas){
       ctx.save();ctx.scale(1/OUTER_RATIO,1/OUTER_RATIO);
       ctx.beginPath();ctx.rect(-2,-2,4,4);ctx.moveTo(.79,0);
       ctx.arc(0,0,.79,0,tau);ctx.clip('evenodd');
@@ -775,7 +775,7 @@ function createFallback(canvas, images) {
       ctx.globalAlpha=clamp(o.clouds/140);ctx.drawImage(world.clouds,-1,-1,2,2);
       ctx.restore();
     }
-    if(o.outer&&o.atlas&&o.expanded&&!o.map){
+    if(o.outer&&o.atlas&&o.expanded){
       ctx.save();
       ctx.translate(x,y);ctx.scale(v.r,v.r*s);ctx.rotate(a);
       const veil=ctx.createRadialGradient(0,0,.84,0,0,1.42);
@@ -825,7 +825,7 @@ function createFallback(canvas, images) {
           }
         }
       }
-      if(v.zoom>.104&&!o.map){
+      if(v.zoom>.104){
         updateCellSkies(skies,v,o,sky,Hive.frustum(v,canvas.width,canvas.height,[0,0,0,0]));
         flatNeighbours(ctx,v,o,skies);
       }

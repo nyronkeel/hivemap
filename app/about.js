@@ -4,7 +4,7 @@ const supportURL='';
 function projectInfo(){
   const link=(url,title)=>'<a target="_blank" rel="noopener noreferrer" href="'+url+'">'+tr(title)+'</a>';
   return '<section class="projectInfo">'+
-    '<p>'+tr('Explore a fictional flat Earth and the worlds beyond its ice walls. Follow the daylight, watch the clouds move and find stars in the night sky.')+'</p>'+
+    '<p>'+tr('Explore the flat Earth and neighboring worlds beyond the ice walls on an interactive 3D map. Watch day turn to night, track the weather and explore the night sky.')+'</p>'+
     '<p>'+tr('Hive Map is open source. You can copy, change, share and sell the original code under 0BSD. Maps, data and libraries have their own licenses.')+'</p>'+
     '<div>'+link(repository,'Project on GitHub')+link(repository+'#sources-and-licenses','View licenses')+'</div>'+
     '<h3>'+tr('Support the author')+'</h3>'+

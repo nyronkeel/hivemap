@@ -25,7 +25,7 @@ const skyVolumeGLSL = `
   float outerClouds(vec2 p) {
     return outerNoise(p*2.7+vec2(.52+air.x,.45));
   }
-  // An invented storm in the abyssal sea. Wind the turbulence into spiral
+  // Storm over the abyssal sea. Wind the turbulence into spiral
   // bands with an open eye. The overview and the volume use the same field.
   float vortex(vec2 p) {
     vec2 d=(p-vec2(${Hive.storm.x},${Hive.storm.y}))*${1.32/Hive.storm.radius};

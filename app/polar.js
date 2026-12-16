@@ -1,5 +1,5 @@
 'use strict';
-// The two invented landscapes have no elevations in GEBCO. Use independent
+// The polar and glacier layers use custom heights. Store these in independent
 // linear maps, packed alongside the periodic relief in texture unit 14.
 // G: polar square ±1/16 central radii. B: glacier.js, extending to ±1.125 radii.
 // Black water stays at sea level. The same heights lift the camera and terrain.

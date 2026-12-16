@@ -2,20 +2,20 @@
   <img src="app/logo.svg" width="108" height="108" alt="A sun above a map inside a glass dome and a hexagonal ice wall">
   <h1>Hive Map</h1>
   <p><strong>Honeycomb Earth Map</strong></p>
-  <p>Explore a fictional flat Earth and the worlds beyond its ice walls.<br>Follow the daylight, watch the clouds move and find stars in the night sky.</p>
+  <p>Explore the flat Earth and neighboring worlds beyond the ice walls on an interactive 3D map.<br>Watch day turn to night, track the weather and explore the night sky.</p>
   <p><a href="https://hivemap.coderseed.win/"><strong>Open the map</strong></a> · <a href="https://hivemap.coderseed.win/#hive">Visit the hive</a> · <a href="#run-locally">Run locally</a> · <a href="#support-the-author">Support the author</a></p>
 </div>
 
 ## A world under glass
 
-Start above the polar map. Tilt the camera toward the horizon, then zoom out to see 37 neighboring cells sharing the same ice walls. Each cell has its own landscape and sky. Return to the center to explore cities, compare historical charts or set the clock for a different season.
+Start above the polar map. Tilt the camera toward the horizon, then zoom out to see 37 neighboring cells sharing the same ice walls. Each cell has its own landscape and sky. Return to the center to explore cities or set the clock for a different season.
 
-Hive Map blends historical cartography and imagined geography with real satellite imagery, street data and astronomical calculations. The flat world, domes and outer lands are fictional. Use the model for exploration and storytelling. Distances, directions and skies can differ from real observations.
+Hive Map combines historical cartography with satellite imagery, street data and astronomical calculations. Use the time controls to follow the Sun and Moon above the map, then switch to ground view to see the sky from a point you choose.
 
 | Try this | What to look for |
 | --- | --- |
 | [Beyond the ice](https://hivemap.coderseed.win/#outer) | Find the two outer rings and move between 18 destinations. |
-| [The Arctic](https://hivemap.coderseed.win/#north) | Fade a historical plate over the modern map and compare coastlines. |
+| [The Arctic](https://hivemap.coderseed.win/#north) | Explore the four lands around the pole. Select NASA in Map layers for a satellite view. |
 | [Street level](https://hivemap.coderseed.win/#city-prague) | Descend among the buildings of Prague. Nearby terrain and façades are reconstructions. |
 | [Ground view](https://hivemap.coderseed.win/#ground) | Change the observation point and follow the Sun and Moon across the sky. |
 | [The telescope](https://hivemap.coderseed.win/#stars) | Select a star and try different magnifications. |
@@ -105,7 +105,7 @@ The [0BSD license](LICENSE) covers the project's original code. The libraries, f
 
 ### Satellite imagery, ice and terrain
 
-The renderer reprojects, rescales and shades imagery and combines it with generated relief. See [NASA Earth Science](https://science.nasa.gov/earth/faq/) and [NASA media usage guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/) for reuse and third-party rights. The model is fictional. Do not use it for navigation. Crediting a source does not imply its endorsement.
+The renderer reprojects, rescales and shades imagery and combines it with generated relief. See [NASA Earth Science](https://science.nasa.gov/earth/faq/) and [NASA media usage guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/) for reuse and third-party rights. Crediting a source does not imply its endorsement.
 
 | Layer | Source |
 | --- | --- |
@@ -138,22 +138,13 @@ The surface texture combines eight single-channel contrast samples. Processing r
 - [NOAA NCEP Global Forecast System](https://registry.opendata.aws/noaa-gfs-bdp-pds/) supplies cloud layers and wind.
 - [Open-Meteo](https://open-meteo.com/) provides hourly local weather data under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app selects values for the observation point and simulation time. [Open-Meteo service terms](https://open-meteo.com/en/terms) limit the free hosted API to noncommercial use. For commercial operation, use a suitable plan, replace the service or disable local weather requests.
 
-### Historical maps and imagined geography
+### Polar lands and outer worlds
 
-The map collection contains reduced reproductions of eight works identified as public domain on Wikimedia Commons. The original file pages provide publication and rights information. Geographicus Rare Antique Maps supplied the Colton, Mercator–Hondius and Thomson reproductions. The overlay tool adjusts the scale and alignment of selected maps for comparison.
+The four polar lands follow the layout of Mercator’s Arctic map. The polar texture was generated with OpenAI and color-matched to the surrounding imagery.
 
-- [Joseph Colton, 1855](https://commons.wikimedia.org/wiki/File:1855_Colton_Map_of_the_Arctic_or_North_Pole_-_Geographicus_-_NorthernRegions-colton-1855.jpg)
-- [Gerardus Mercator and Jodocus Hondius, 1606](https://commons.wikimedia.org/wiki/File:1606_Mercator_Hondius_Map_of_the_Arctic_%28First_Map_of_the_North_Pole%29_-_Geographicus_-_NorthPole-mercator-1606.jpg)
-- [Samuel Rowbotham, 1881](https://commons.wikimedia.org/wiki/File:Rowbotham's_flat_Earth_map.jpg)
-- [Orlando Ferguson, 1893](https://commons.wikimedia.org/wiki/File:Orlando-Ferguson-flat-earth-map.jpg)
-- [John George Abizaid, 1920](https://commons.wikimedia.org/wiki/File:New_correct_map_of_the_flat_surface%2C_stationary_earth_LOC_2013585077.jpg)
-- [John Thomson, 1814](https://commons.wikimedia.org/wiki/File:1814_Thomson_Map_of_the_Northern_Hemipshere_%5E_Arctic_-_Geographicus_-_NorthernHemipshere-thomson-1814.jpg)
-- [Robert Stein, 1896](https://commons.wikimedia.org/wiki/File:PSM_V49_D338_Map_of_the_unknown_polar_regions.jpg)
-- [Emanuel Bowen, circa 1747](https://commons.wikimedia.org/wiki/File:A_correct_draught_of_the_North_Pole_and_of_all_the_countries_hitherto_discovered_intercepted_between_the_pole_and_the_parallel_of_50_degrees.jpg)
+The outer coastlines and place names draw on [The World Beyond the Ice Wall 3.0 by Ohawhewhe](https://www.deviantart.com/ohawhewhe/art/THE-WORLD-BEYOND-THE-ICE-WALL-3.0-968699994). Hive Map builds the terrain from coastline coordinates, elevation profiles and surface samples. The original illustration is not bundled. The cave and neighboring worlds use procedural geometry.
 
-The four polar lands are an artistic interpretation of historical cartography. The polar texture was generated with OpenAI and color-matched to the surrounding imagery. The outer lands, cave and neighboring worlds use procedural geometry.
-
-Historical references include [Princeton University on Mercator](https://static-prod.lib.princeton.edu/visual_materials/maps/websites/northwest-passage/mercator), the Library of Congress on [Frisland](https://blogs.loc.gov/maps/2019/10/the-mysterious-island/) and [Hy-Brasil](https://blogs.loc.gov/maps/2020/06/hy-brasil-the-supernatural-island/), and the [Crocker Land expedition maps](https://collections.lib.uwm.edu/digital/collection/agsny/id/3988/). Island shapes and positions are illustrative.
+Historical references include [Princeton University on Mercator](https://static-prod.lib.princeton.edu/visual_materials/maps/websites/northwest-passage/mercator), the Library of Congress on [Frisland](https://blogs.loc.gov/maps/2019/10/the-mysterious-island/) and [Hy-Brasil](https://blogs.loc.gov/maps/2020/06/hy-brasil-the-supernatural-island/), and the [Crocker Land expedition maps](https://collections.lib.uwm.edu/digital/collection/agsny/id/3988/).
 
 The dome concept draws on [Oleg Artemyev's demonstration](https://artemjew.ru/antidelusion/flat-earth-dome-model/) and [Walter Bislin's FE-Dome App](https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App).
 

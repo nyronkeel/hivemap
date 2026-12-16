@@ -38,7 +38,7 @@ const defaults={
   clouds:45,wind:100,cloudHeight:90,volume:true,live:true,airtime:0,borders:true,names:true,lights:115,glint:105,terrain:105,brightness:100,atmosphere:80,stars:100,
   moon:true,sun:true,orbits:true,labels:true,shading:true,grid:false,
   sunSize:129,moonSize:136,bloom:96,autoPhase:true,phase:50,
-  marker:false,rays:false,lat:50.45,lon:30.52,spin:0,quality:1,map:0,atlas:true,polarNames:true,cities:false,overlay:0,lost:true
+  marker:false,rays:false,lat:50.45,lon:30.52,spin:0,quality:1,atlas:true,polarNames:true,cities:false,lost:true
 };
 const startingTilt=()=>innerWidth<=770&&innerHeight>550?39:23;
 const initialCamera={yaw:-12,tilt:startingTilt(),zoom:1,tx:0,ty:0};
@@ -51,16 +51,8 @@ const panel=$('#panel'), fields=$('#fields');
 const scrub=$('#scrub'),dayFormat=new Intl.DateTimeFormat(HiveI18n.language,{day:'numeric', month:'long',year:'numeric',timeZone:'UTC'});
 const fmt=n=>String(n).padStart(2,'0');
 let dpr=1,gpu=false, bodies={}, prevDate, cloudShift=0, lastCloudTime=time;
-const mapList=[
-  [tr("Satellite")],
-  [tr("Colton · 1855"),655,817,604],[tr("Hondius · 1606"),805,756,644],
-  [tr("Rowbotham · 1881"),305,301,253],[tr("Ferguson · 1893"),797,539,533],
-  [tr("Abizaid · 1920"),712,855,664],[tr("Thomson · 1814"),738,831,713],
-  [tr("Stein · 1896"),779,799,752],[tr("Bowen · c. 1747"),965,730,719]
-];
-const mapImages={};
 const atlas=createAtlas(()=>dirty=true);
-const tiled=()=>o.atlas&&!o.map;
+const tiled=()=>o.atlas;
 const minZoom=()=>o.outer&&o.hive ? .022 : .5;
 const maxZoom=()=>tiled()?(gpu?33554432:256):9;
 const meteo=createMeteo(()=>{
@@ -75,10 +67,6 @@ function displayDetail(){
   const focus=tiled()&&(cam.zoom>=3||selectedCode&&!beyondCenter(cam))&&(total>0||!!v.flight.street);
   const hide=!focus&&!errors;
   if(el.hidden!==hide)el.hidden=hide;
-  const show=focus&&!selectedCode&&cam.tilt>89.9&&Math.hypot(cam.tx,cam.ty)<.18&&v.flight.scale<90;
-  const compare=$('#compare');
-  if(compare.hidden===show)compare.hidden=!show;
-  if(show&&+$('#opacity').value!==o.overlay)setOverlay(o.overlay);
   if(el.hidden)return;
   $('#retry').hidden=errors===0;
   const height=v.flight.street?.height??v.flight.alt*MODEL_RADIUS_KM*1000;
@@ -88,8 +76,8 @@ function displayDetail(){
     gpu&&v.flight.scale>160?(tr("Altitude ≈")+" ")+heightText:
     gpu&&v.flight.blend>.98?(v.flight.alt<.00055?tr("Near the surface"):v.flight.alt<.0035*o.cloudHeight/100?tr("Cloud altitude"):tr("Above the map"))+'  ·  '+Math.round(cam.zoom)+'×':
     cam.zoom.toFixed(1).replace('.',HiveI18n.decimal)+(tr("×  ·  Level")+" ")+(level+1);
-  $('#groundShortcut').hidden=!focus||show||!!errors||Math.hypot(cam.tx,cam.ty)>1;
-  $('#lower').hidden=!gpu||errors>0||(show&&innerWidth<771);
+  $('#groundShortcut').hidden=!focus||!!errors||Math.hypot(cam.tx,cam.ty)>1;
+  $('#lower').hidden=!gpu||errors>0;
   const urban=renderer?.districts?.current(),district=urban&&renderer.cityStats().roads;
   const action=v.flight.street||district&&height<12?tr("To the city"):district&&urban.D<2700?tr("Street level"):v.flight.scale>160?(height<12?tr("Ascend"):tr("To the surface")):tr("Descend");
   if($('#lower').textContent!==action)$('#lower').textContent=action;
@@ -107,73 +95,6 @@ $('#lower').onclick=()=>{
     turn(goal.yaw,65);
   }else descend();
 };
-const compareData=[
-  [tr("Hondius · 1606"),2,805,756,21.5,0],[tr("Bowen · 1747"),8,965,730,21.6,-19],
-  [tr("Thomson · 1814"),6,738,831,7.45,0],[tr("Colton · 1855"),1,655,817,18.8,90],
-  [tr("Stein · 1896"),7,779,799,28,80]
-];
-$('#plateSelect').innerHTML=compareData.map(([n],i)=>'<option value="'+i+'">'+n+'</option>').join('');
-$('#plateSelect').onchange=()=>setOverlay(o.overlay||55);
-function setOverlay(value){
-  o.overlay=value;
-  $('#opacity').value=value;track($('#opacity'));
-  $('#compareMode').setAttribute('aria-pressed',String(value>0));
-  $('#compare output').textContent=value+'%';dirty=true;
-}
-$('#compareMode').onclick=()=>setOverlay(o.overlay?0:56);
-$('#opacity').oninput=e=>setOverlay(+e.target.value);
-function compareChart(ctx,v){
-  if(!o.overlay||$('#compare').hidden)return;
-  const [,id,x,y,unit,angle]=compareData[+$('#plateSelect').value];
-  const img=getPlate(id);
-  if(!img.naturalWidth)return;
-  ctx.save();ctx.translate(v.x,v.y);ctx.scale(1,v.s);ctx.rotate(v.a+angle*RAD);
-  const scale=v.r/(180*unit);
-  ctx.scale(scale,scale);ctx.globalAlpha=o.overlay/100;
-  ctx.beginPath();ctx.arc(0,0,mapList[id][3],0,TAU);ctx.clip();
-  ctx.drawImage(img,-x,-y);ctx.restore();
-}
-// Delay the historical image archive until the visitor needs a plate.
-// The standalone build already embeds maps and thumbnails in classic scripts.
-let plateLoader;
-function loadPlates(){
-  if(typeof maps!=='undefined')return Promise.resolve();
-  return plateLoader??=new Promise((resolve,reject)=>{
-    const script=document.createElement('script');
-    script.src='maps.js';
-    script.onload=()=>{script.remove();resolve()};
-    script.onerror=()=>{script.remove();plateLoader=null;reject(Error('maps.js'))};
-    document.head.append(script);
-  });
-}
-function getPlate(id){
-  if(!mapImages[id]){
-    const img=new Image();
-    img.onload=()=>dirty=true;
-    mapImages[id]=img;
-    loadPlates().then(()=>img.src=maps[id]).catch(()=>{
-      delete mapImages[id];notice(tr("Couldn’t open the map collection"));setOverlay(0);
-      if(o.map===id){o.map=0;dirty=true}
-    });
-  }
-  return mapImages[id];
-}
-function drawPlate(ctx,id,r){
-  const img=getPlate(id);
-  if(!img.naturalWidth)return;
-  const [,x,y,size]=mapList[id];
-  ctx.save();ctx.beginPath();ctx.arc(0,0,r,0,TAU);ctx.clip();
-  ctx.drawImage(img,x-size,y-size,size*2,size*2,-r,-r,r*2,r*2);
-  ctx.restore();
-}
-function mapsOnDisk(ctx,v){
-  if(o.map){
-    ctx.save();ctx.translate(v.x,v.y);ctx.scale(1,v.s);ctx.rotate(v.a);
-    drawPlate(ctx,o.map,v.r);
-    ctx.restore();
-  }
-  compareChart(ctx,v);
-}
 // Camera coordinates are CSS pixels. A restored 2D context starts at
 // identity, even if the canvas size and the device pixel ratio never changed.
 function beginOverlay(context,width,height){
@@ -264,7 +185,7 @@ function render(){
   if(stars.chart!==!o.outer)starfield(stars);
   const opacity=String(o.stars/100);
   if(stars.style.opacity!==opacity)stars.style.opacity=opacity;
-  const clearOnly=gpu&&o.outer&&o.hive&&cam.zoom<=Hive.passage.overlay&&!o.map&&!o.overlay&&!Lookout.flat();
+  const clearOnly=gpu&&o.outer&&o.hive&&cam.zoom<=Hive.passage.overlay&&!Lookout.flat();
   if(!clearOnly||!emptyFront)beginOverlay(ctx,innerWidth,innerHeight);
   emptyFront=clearOnly;
   if(renderer.quick)streetFrame(v);
@@ -294,7 +215,7 @@ function render(){
   streetFrame(v);
   // Near Earth, stop submitting the cavern and all neighbouring worlds.
   const hiveFade=o.outer&&o.hive ? 1-ease01((cam.zoom-.35)/.49) : 0;
-  const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive&&!o.map};
+  const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive};
   renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&goal.zoom<.85);
   // The resident 1152px chart already exceeds the projected central disk.
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
@@ -344,7 +265,6 @@ function render(){
   if(detail>0&&(!close||under<1)){
     atmosphere(ctx,v,close?{...o,opacity:o.opacity*(1-under),atmosphere:o.atmosphere*(1-under)}:skyLayer);
   }
-  if(o.map||o.overlay)paintPlane(ctx,v,mapsOnDisk);
   drawCountries(ctx,v,o,detail===1?selectedCode:null);
   bodies=detail===0?{}:foreground(ctx,v,close?{...discs,dome:under<1&&o.dome,opacity:o.opacity*(1-under),sun:!below&&o.sun,moon:!below&&o.moon,orbits:!below&&o.orbits}:discs,sky,moon,elapsed,time);
   if(scene.hive)ctx.restore();
@@ -403,7 +323,7 @@ function tick(t){
   const moving=cameraMoving();
   const currents=gpu&&(o.waves>0&&cam.zoom>30||
     o.ocean&&o.outer&&o.hive&&o.waves>0&&cam.zoom<.415||
-    o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40&&!o.map);
+    o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
   const fps=(moving||pointers.size||dirty||o.spin)?60:Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
   if(dt>=1/fps-.001||dirty||moving){
 
@@ -464,23 +384,20 @@ function selectMode(name,reset=false){
     delete o.beltSky;
   }
   if(reset){goal={...initialCamera,yaw:nearestYaw(initialCamera.yaw,cam.yaw)};o.spin=0}
-  if(name!=='north')setOverlay(0);
   if(name==='hive'){
     if(!o.outer&&!o.dome&&!o.sun&&!o.moon&&tiled()){
       for(const k of ['dome','sun','moon','labels','orbits','shading'])o[k]=defaults[k];
     }
-    Object.assign(o,{atlas:true,map:0,outer:true,hive:true,expanded:true,marker:false,spin:0});
+    Object.assign(o,{atlas:true,outer:true,hive:true,expanded:true,marker:false,spin:0});
     Object.assign(goal,{tx:0,ty:0,yaw:nearestYaw(0,cam.yaw),tilt:54,zoom:.067});
   }
   if(name==='north'){
-    
-    Object.assign(o,{atlas:true,map:0,spin:0,marker:false,polarNames:true});
+    Object.assign(o,{atlas:true,spin:0,marker:false,polarNames:true});
     Object.assign(goal,{zoom:1,tx:0,ty:0,yaw:0,tilt:90});
     const diameter=.105*getView(goal).r*(o.outer?OUTER_RATIO:1);
     const fit=Math.min((innerWidth-(innerWidth<=770?42:168))*.91,
       (innerHeight-(innerHeight<551?134:innerWidth<=770?399:231))*.88);
     goal.zoom=clamp(Math.max(148,fit)/diameter,5,maxZoom());
-    setOverlay(0);
   }
   const angle={'3d':startingTilt(),top:90,side:7}[name];
   if(angle)Object.assign(goal,{tilt:angle,zoom:1,tx:0,ty:0});
@@ -489,7 +406,7 @@ function selectMode(name,reset=false){
 }
 function centralMap(){
   
-  Object.assign(o,{outer:false,atlas:true,map:0,marker:false,spin:0,orbits:false,dome:false,
+  Object.assign(o,{outer:false,atlas:true,marker:false,spin:0,orbits:false,dome:false,
     labels:false,sun:false,moon:false,shading:false});
   selectMode('top',true);goal.yaw=0;
 }
@@ -501,7 +418,7 @@ function matchMode(){
   if(mode!==m){mode=m;all('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===m)))}
 }
 function visitIce(){
-  Object.assign(o,{outer:true,atlas:true,map:0,expanded:true,spin:0,marker:false});
+  Object.assign(o,{outer:true,atlas:true,expanded:true,spin:0,marker:false});
   selectMode('top');
   const radius=centralView(goal).r;
   // Match the Antarctic coast in the 107× reference view. Fit both shores
@@ -618,7 +535,7 @@ stage.onpointerup=e=>{
     if(active)closePanel(false);
     notice(o.realmLabels?tr("Land names shown"):tr("Land names hidden"));return;
   }
-  if(geo&&!o.map){
+  if(geo){
     Object.assign(o,geo,{marker:true});showPanel('observer');dirty=true;
   }else if(geo){showPanel('layers')}
   else closePanel(false);
@@ -702,7 +619,7 @@ $('#photo').onclick=()=>{
   const weather=renderer.districts?.current()?.weather;
   if(weather?.status==='ready'&&o.clouds){
     credit.push('Open-Meteo · '+new Date(weather.time).toISOString().slice(0,16).replace('T',' ')+' UTC · '+weather.temp+(" "+tr("°C · Cloud cover")+" ")+weather.cloud+'%');
-  }else if(o.clouds&&!o.map){
+  }else if(o.clouds){
     const m=meteo.state();
     if(m.sat&&m.valid)credit.push('Contains modified EUMETSAT data · Matt Eason');
     credit.push(m.forecast?'NOAA GFS · '+new Date(m.forecast.time).toISOString().slice(0,16).replace('T',' ')+' UTC'+
@@ -719,7 +636,7 @@ $('#photo').onclick=()=>{
   });
 };
 
-const captions={orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Mysterious lands"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About Hive Map"),date:tr("Date and time"),speed:tr("Playback speed")};
+const captions={orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Island guide"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About Hive Map"),date:tr("Date and time"),speed:tr("Playback speed")};
 function checkbox(key,text){
   return '<label>'+text+'<input type="checkbox" role="switch" data-key="'+key+'" '+(o[key]?'checked':'')+'></label>';
 }
@@ -784,7 +701,7 @@ function panelContent(page){
       (gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):("<p>"+tr("Flight requires WebGL 2. You can still use the 2D view.")+"</p>"))+
       ("<p>"+tr("Drag to move the map. Hold Shift or the right mouse button to look around the terrain.")+"</p>")+
       ("<h3>"+tr("Areas within outlines")+"</h3>")+areaPanel()+localScaleReport()+
-      ("<p class=\"source\">"+tr("Natural Earth · Areas are approximate. The top view shows all countries at the same area scale. The comparison excludes the ice ring and fictional lands.")+"</p>");
+      ("<p class=\"source\">"+tr("Natural Earth · Areas are approximate. The top view shows all countries at the same area scale. The comparison excludes the ice ring and outer lands.")+"</p>");
     case 'weather':return '<div id="weatherReport" role="status"></div>'+control('refreshWx',tr("Refresh data"))+
       checkbox('live',tr("Auto-refresh every 3 hours"))+'<hr>'+range('clouds',tr("Cloud opacity"),0,100)+
       range('cloudHeight',tr("Layer altitude"),0,220)+range('wind',tr("Wind speed"),-200,200)+
@@ -792,7 +709,7 @@ function panelContent(page){
       ("<p>"+tr("The forecast covers the central dome. If data is missing, clouds are based on a previous forecast from the last 72 hours or simulated. Outer clouds and the vortex are simulated separately.")+"</p>")+
       '<p class="source"><a href="https://clouds.matteason.co.uk/" target="_blank" rel="noopener">Matt Eason</a> · Contains modified EUMETSAT data · <a href="https://registry.opendata.aws/noaa-gfs-bdp-pds/" target="_blank" rel="noopener">NOAA GFS</a></p>';
     case 'belt':return control('ocean',icon('horizon')+(" "+tr("Both rings from above")),'chosen')+
-      ("<p>"+tr("Select a fictional land to zoom in on it.")+"</p>")+
+      ("<p>"+tr("Select a land to zoom in on it.")+"</p>")+
       rimGroups.map(({title,places})=>'<h3>'+title+'</h3>'+
         options(places.map(place=>control('rim-'+rimPlaces.indexOf(place),place[0])))).join('')+
       control('back',tr("Back to map layers"));
@@ -801,21 +718,17 @@ function panelContent(page){
     case 'layers':return control('central',icon('map')+(" "+tr("Entire central map")),!o.outer&&tiled()?'chosen':'')+control('belt',icon('horizon')+(" "+tr("Lands beyond the ice")),o.outer&&o.expanded&&tiled()&&mode!=='hive'?'chosen':'')+
       control('hive',icon('hive')+(" "+tr("Hive of worlds")),mode==='hive'?'chosen':'')+
       control('north',icon('mountain')+tr("Mercator’s four lands"))+
-      options([control('arctic',tr("Entire Arctic")),control('match',tr("Align"))])+
-      control('rare',icon('map')+(" "+tr("Mysterious lands")))+
-      (tiled()?checkbox('lost',tr("Legendary islands")):'')+
-      ("<p>"+tr("Historical charts are approximate. Gold labels mark reconstructed islands and white labels mark present-day lands.")+"</p>")+
+      control('arctic',icon('map')+(" "+tr("Entire Arctic")))+
+      control('rare',icon('map')+(" "+tr("Island guide")))+
+      (tiled()?checkbox('lost',tr("Islands on early maps")):'')+
+      ("<p>"+tr("Islands from early maps are labeled in gold. Other labels are white.")+"</p>")+
       options([control('two',tr("Two belts")),control('scheme',tr("As shown in the diagram"))])+("<h3>"+tr("Model")+"</h3>")+checkbox('outer',tr("Outer lands"))+
       (o.outer?checkbox('hive',tr("Neighboring worlds"))+(tiled()?checkbox('expanded',tr("Outer land details")):'')+checkbox('realmLabels',tr("Land names"))+checkbox('currents',tr("Directions of motion"))+checkbox('extra',tr("Outer celestial bodies")):'')+
-      checkbox('grid',tr("Geographic grid"))+(!o.map?checkbox('cities',tr("Cities")):'')+checkbox('labels',tr("Celestial body names"))+
+      checkbox('grid',tr("Geographic grid"))+checkbox('cities',tr("Cities"))+checkbox('labels',tr("Celestial body names"))+
       cityLayers()+("<h3>"+tr("Satellite imagery")+"</h3>")+
-      options([control('atlas',tr("16K map"),tiled()?'chosen':''),control('nasa','NASA',!o.map&&!o.atlas?'chosen':'')])+
-      (!o.map?checkbox('shading',tr("Day and night cycle"))+range('clouds',tr("Cloud cover"),0,100)+range('lights',tr("City lights"),0,200):'')+
-      (tiled()?checkbox('polarNames',tr("Geographic labels"))+("<p>"+tr("NASA satellite basemap. The four central lands and the outer continents are fictional.")+"</p>"):'')+
-      ("<h3>"+tr("Map collection")+"</h3>")+
-      options(mapList.map(([name],i)=>i?control('map-'+i,'<img alt="" loading="lazy" data-plate="'+i+'">'+name,'mapButton'+(o.map===i?' chosen':'')):'').slice(1))+
-      (o.map?control('original',tr("Open original"))+("<p>"+tr("Illustration projected onto the disk. Geographic coordinates apply only to the satellite layer.")+"</p>"):'')+
-      ("<p>"+tr("Choose a basemap to view it from above. Use the view switcher to return to 3D.")+"</p>");
+      options([control('atlas',tr("16K map"),tiled()?'chosen':''),control('nasa','NASA',!o.atlas?'chosen':'')])+
+      checkbox('shading',tr("Day and night cycle"))+range('clouds',tr("Cloud cover"),0,100)+range('lights',tr("City lights"),0,200)+
+      (tiled()?checkbox('polarNames',tr("Geographic labels"))+("<p>"+tr("The 16K map adds the four central lands and the outer continents to the NASA basemap.")+"</p>"):'');
     case 'celestial':return control('telescope',icon('scope')+(" "+tr("Telescope and sky map")))+checkbox('sun',tr("Sun"))+range('sunKm',tr("Sun height"),1000,8500,(" "+tr("km")),100)+range('sunSize',tr("Sun size"),30,250)+range('bloom',tr("Glow"),0,180)+
       '<hr>'+checkbox('moon',tr("Moon"))+range('moonKm',tr("Moon height"),1000,8500,(" "+tr("km")),100)+range('moonSize',tr("Moon size"),30,250)+checkbox('autoPhase',tr("Moon phase by date"))+
       (!o.autoPhase?range('phase',tr("Lunar cycle"),0,100):'')+
@@ -835,8 +748,7 @@ function panelContent(page){
         range('radius',tr("Dome radius"),100,155)+("<p>"+tr("If the radius exceeds 100%, the base may extend beyond the ice belt.")+"</p>"))+
       control('domeReset',tr("Original shape"));
     case 'orloj':return Lookout.help();
-    case 'observer':return o.map?("<p>"+tr("Switch to the satellite map to select coordinates.")+"</p>")+control('sat',tr("Switch to satellite map"),'primary'):
-      control('look',icon('horizon')+(" "+tr("Ground")),'primary')+options([control('globeSky',tr("Sky")),control('orloj',tr("Orloj"))])+
+    case 'observer':return control('look',icon('horizon')+(" "+tr("Ground")),'primary')+options([control('globeSky',tr("Sky")),control('orloj',tr("Orloj"))])+
       ("<p>"+tr("Choose a point on the map or use the sliders. Select the UTC clock to change the time. Automatic weather updates send the selected coordinates and date to Open-Meteo.")+"</p>")+checkbox('marker',tr("Observer marker"))+
       range('lat',tr("Latitude"),-90,90,'°',.01)+range('lon',tr("Longitude"),-180,180,'°',.01)+checkbox('rays',tr("Lines to celestial bodies"))+
       ("<div class=\"data\" id=\"obResult\">"+"</div>"+"<p>"+tr("Altitudes are calculated using the WGS84 ellipsoid without refraction. You can enable atmospheric correction separately in Ground view.")+"</p>")+control('visit',tr("Zoom to point"));
@@ -850,12 +762,11 @@ function panelContent(page){
       zoomInput()+range('tilt',tr("Tilt"),4,90,'°')+range('yaw',tr("Camera longitude"),-180,180,'°')+range('spin',tr("Auto-rotate"),-15,15,tr("°/s"))+
       ("<h3>"+tr("Graphics")+"</h3>"+"<select aria-label=\""+tr("Graphics quality")+"\" data-key=\"quality\">")+[[.7,tr("Eco")],[1,tr("Standard")],[1.4,tr("High")]].map(([n,l])=>'<option value="'+n+'" '+(o.quality===n?'selected':'')+'>'+l+'</option>').join('')+'</select>'+
       range('stars',tr("Starry sky"),0,100)+range('atmosphere',tr("Atmosphere"),0,150)+
-      (!o.map?range('brightness',tr("Map brightness"),50,150)+range('terrain',tr("Terrain"),0,200)+range('glint',tr("Reflections on water"),0,150)+range('wind',tr("Cloud drift"),-100,100):'')+
-      ("<h3>"+tr("Scene presets")+"</h3>")+options([control('cinema',tr("Single dome")),control('north',tr("Four lands")),control('globe',tr("Colton · 1855")),control('light',tr("Full daylight"))])+
+      range('brightness',tr("Map brightness"),50,150)+range('terrain',tr("Terrain"),0,200)+range('glint',tr("Reflections on water"),0,150)+range('wind',tr("Cloud drift"),-100,100)+
+      ("<h3>"+tr("Scene presets")+"</h3>")+options([control('cinema',tr("Single dome")),control('north',tr("Four lands")),control('light',tr("Full daylight"))])+
       '<hr>'+control('reset',tr("Reset all settings"))+("<p>"+tr("Graphics mode ·")+" ")+(gpu?'WebGL 2':'Canvas 2D')+'</p>';
-    case 'help':return projectInfo()+("<p>"+tr("Hive shows the cave entrance. Select Fly inside, then drag to rotate the camera. Choose To Earth or zoom in on the center to hide neighboring cells.")+"</p>"+"<p>"+tr("Open Map layers to visit mysterious lands, compare historical maps and view scans. Pole zooms in on a fictional polar archipelago. Lands beyond the ice opens two rings of fictional lands. The NASA layer restores the actual geography of the Arctic.")+"</p>"+"<p>"+tr("The pole is at the center of the overview map. Lines of latitude form rings. Outlines are adjusted toward the south. The grid preserves the relative areas of present-day countries. Lengths and angles depend on location. Antarctica forms an ice ring around the central map. The outer lands and additional celestial bodies are fictional.")+"</p>")+
-      ("<p>"+tr("In Pole view, choose a map at the bottom of the screen and move the slider. Historical maps share a center and roughly the same scale. The positions of legendary islands are illustrative.")+"</p>")+
-      ("<p>"+tr("The dome is a visual aid. The Sun and Moon are projected onto it using approximate astronomical coordinates. This arrangement does not represent Earth’s physical shape.")+"</p>")+
+    case 'help':return projectInfo()+("<p>"+tr("Hive shows the cave entrance. Select Fly inside, then drag to rotate the camera. Choose To Earth or zoom in on the center to hide neighboring cells.")+"</p>"+"<p>"+tr("Open the Island guide in Map layers to visit individual islands. Pole zooms in on the polar archipelago. Lands beyond the ice opens two rings of outer lands. Select NASA to see satellite imagery of the Arctic.")+"</p>"+"<p>"+tr("The pole is at the center of the overview map. Lines of latitude form rings. Outlines are adjusted toward the south. The grid preserves the relative areas of present-day countries. Lengths and angles depend on location. Antarctica forms an ice ring around the central map.")+"</p>")+
+      ("<p>"+tr("The Sun and Moon are projected onto the dome using approximate astronomical coordinates.")+"</p>")+
       ("<h3>"+tr("Hive")+"</h3>"+"<p>"+tr("Zoom out or choose Hive to see neighboring worlds. Select a cell to zoom in. Choose 3D view to return to the center. Adjust the glass height and transparency under Sky dome.")+"</p>")+
       ("<h3>"+tr("Controls")+"</h3>"+"<p>"+tr("The magnifying glass opens the country list. In the hive and up close, drag to move the map. Hold Shift while dragging to rotate and tilt the camera. On a phone, swipe up or down with two fingers to tilt. Use two fingers to rotate and zoom the map. The cloud button opens weather controls.")+"</p>"+"<p>"+tr("In the overview, drag to rotate the camera. The arrow keys work at any distance. Zoom with the mouse wheel, two fingers or the + and − keys. Use W, A, S and D to move the camera over the map.")+"</p>")+
       ("<p>"+tr("Press G for Ground view or T for the telescope. Select a point on the central map to place the observer, or tap the outer ocean to toggle land names. Space starts or pauses time. R resets the view and Esc closes the panel.")+"</p>")+
@@ -887,9 +798,6 @@ function weatherStatus(){
 function updatePanel(){
   const scroll=fields.scrollTop;
   fields.innerHTML=panelContent(active);
-  if(active==='layers')loadPlates().then(()=>{
-    for(const el of fields.querySelectorAll('img[data-plate]'))el.src=thumbs[el.dataset.plate];
-  }).catch(()=>notice(tr("Couldn’t open the map collection")));
   if(active==='countries')renderSearch();
   if(active==='weather')weatherStatus();
   fields.querySelectorAll('input[type=range]').forEach(track);
@@ -945,30 +853,13 @@ fields.oninput=e=>{
   if(['autoPhase','outer','hive','shells','ocean','iceAnchor'].includes(k)){updatePanel();$('[data-key="'+k+'"]').focus({preventScroll:true})}
   dirty=true;
 };
-function original(src,title=mapList[o.map][0]){
-  if(!src&&typeof maps==='undefined'){notice(tr("Loading map collection…"));return}
-  src??=maps[o.map];
-  const dialog=document.createElement('dialog');
-  dialog.setAttribute('aria-label',title);
-  const img=new Image();img.src=src;img.alt=title;
-  const btn=document.createElement('button');btn.innerHTML=icon('close');btn.ariaLabel=tr("Close original");
-  dialog.append(btn,img);document.body.append(dialog);dialog.showModal();
-  dialog.onclick=e=>e.target===img?dialog.classList.toggle('large'):dialog.close();
-  dialog.onclose=()=>dialog.remove();
-}
-function chooseMap(i){
-  
-  o.outer=false;o.map=i;
-  if(i){getPlate(i);o.marker=false;cam.zoom=Math.min(cam.zoom,maxZoom())}
-  selectMode('top');goal.yaw=0;o.spin=0;
-}
 function visitBelt(index=-1){
   // Hide the sky in this overhead chart only. Keep any changes made in
   // the controls when returning to the angled views.
   const skyKeys=['dome','sun','moon','labels','orbits','shading','clouds','realmLabels'];
   const source=!o.dome&&!o.sun&&!o.moon&&!o.outer&&tiled()?defaults:o;
   o.beltSky??=Object.fromEntries(skyKeys.map(k=>[k,source[k]]));
-  Object.assign(o,{outer:true,atlas:true,map:0,expanded:true,realmLabels:true,currents:false,
+  Object.assign(o,{outer:true,atlas:true,expanded:true,realmLabels:true,currents:false,
     extra:false,marker:false,spin:0,clouds:10,shading:false,orbits:false,
     dome:false,sun:false,moon:false,labels:false});
   selectMode('top');goal.yaw=0;
@@ -1007,26 +898,18 @@ fields.onclick=e=>{
     const radius=dest.r*(o.outer?OUTER_RATIO:1);
     goal.zoom=clamp(Math.min(innerWidth*.48,innerHeight*.43)/(radius*target.size*2),3,200);
     [goal.tx,goal.ty]=Carto.xy(target.lat,target.lon);
-    closePanel(false);notice(target.name+(" "+tr("· reconstruction")));return;
+    closePanel(false);notice(target.name);return;
   }
   if(cmd==='nasa'||cmd==='atlas'){
-    if(cmd==='nasa')setOverlay(0);
-    if(o.map)o.outer=true;o.map=0;o.atlas=cmd==='atlas';
+    o.atlas=cmd==='atlas';
     cam.zoom=Math.min(cam.zoom,maxZoom());
     if(goal.zoom>maxZoom())zoom(maxZoom()/goal.zoom);
     dirty=true;updatePanel();return;
   }
-  if(cmd==='north'||cmd==='match'||cmd==='arctic'){
+  if(cmd==='north'||cmd==='arctic'){
     selectMode('north');
-    if(cmd==='match'||cmd==='arctic')goal.zoom*=.42;
-    if(cmd==='match'){$('#plateSelect').value='0';setOverlay(54)}
+    if(cmd==='arctic')goal.zoom*=.42;
     closePanel(false);return;
-  }
-  if(cmd==='original'){original();return}
-  if(cmd.startsWith('map-')){
-    chooseMap(+cmd.slice(4));updatePanel();fields.querySelector('.mapButton.chosen').focus({preventScroll:true});
-    if(innerWidth<771)closePanel(false);
-    return;
   }
   if(cmd.startsWith('rate:')){setSpeed(+cmd.slice(5));play(true)}
   if(cmd==='date'||cmd.startsWith('season')){
@@ -1040,7 +923,6 @@ fields.onclick=e=>{
     play(false);setTime(Date.parse(di.value+'T'+ti.value+'Z'));clock();
   }
   if(cmd==='now')now();
-  if(cmd==='sat'){o.map=0;o.outer=true;updatePanel();dirty=true;return}
   if(cmd==='visit'){
     flyTo(o.lat,o.lon,.038,62,null);o.marker=true;
   }
@@ -1051,7 +933,7 @@ fields.onclick=e=>{
     for(const k of ['dome','opacity','meridians','domeKm','ocean','waterLevel','iceCover','waves','foam','stars','nested','iceAnchor','radius','fog','shells','shellOpacity','shellHeight'])o[k]=defaults[k];
     updatePanel();dirty=true;return;
   }
-  if(['reset','two','scheme','cinema','globe','light'].includes(cmd)){
+  if(['reset','two','scheme','cinema','light'].includes(cmd)){
     o={...defaults};meteo.auto(o.live);selectMode('3d',true);setSpeed(60);
     setTime(initialTime);cloudShift=0;resolution();if(cmd==='reset')play(!reduced);
     if(cmd==='cinema'){
@@ -1060,7 +942,6 @@ fields.onclick=e=>{
       o.autoPhase=false;o.phase=16;
     }
     if(cmd==='light'){o.shading=false;o.meridians=false;o.orbits=false}
-    if(cmd==='globe')chooseMap(1);
     if(cmd==='scheme'){
       Object.assign(o,{outer:true,expanded:false,currents:true,realmLabels:true,extra:true,clouds:13,shading:false,orbits:false});
       selectMode('top');goal.yaw=0;

@@ -1,12 +1,11 @@
 'use strict';
 const legendsText=typeof tr==="function"?tr:String;
-// Shapes are interpretations of historical motifs. Positions in the polar
-// drawing are artistic choices and do not describe modern land.
+// Locations and outlines for the islands layer, with sources for the info panel.
 const rareIslands=[
   {name:legendsText("Groclant"),lat:83.42,lon:-61.2,size:.0044,source:legendsText("A crescent-shaped island north of Greenland in Mercator’s engraving. Its open side faces the central archipelago.")},
   {name:legendsText("Willoughby Land"),lat:81.69,lon:34.1,size:.009,source:legendsText("An elongated island shown in two editions of Mercator’s map. It lies between Spitsbergen and Franz Josef Land.")},
   {name:legendsText("Matsin"),lat:82.76,lon:51.1,size:.0046,source:legendsText("A small group of islands near Willoughby Land. The reading of the historical name is tentative.")},
-  {name:legendsText("Crocker Land"),lat:82.8,lon:-109,size:.0064,cold:true,source:legendsText("Based on Robert Peary’s 1906 accounts. The model shows a snow-covered ridge northwest of Ellesmere Island. Its shape is illustrative."),shape:'M20 157 L46 100 59 92 65 74 125 73 123 61 165 51 203 71 239 70 229 99 194 104 178 145 142 154 126 186 84 171 64 203 30 180 Z'},
+  {name:legendsText("Crocker Land"),lat:82.8,lon:-109,size:.0064,cold:true,source:legendsText("Based on Robert Peary’s 1906 accounts. The model shows a snow-covered ridge northwest of Ellesmere Island."),shape:'M20 157 L46 100 59 92 65 74 125 73 123 61 165 51 203 71 239 70 229 99 194 104 178 145 142 154 126 186 84 171 64 203 30 180 Z'},
   {name:legendsText("Sannikov Land"),lat:78.9,lon:142,size:.008,cold:true,source:legendsText("A chain of peaks with low saddles north of the New Siberian Islands, reconstructed from descriptions by Sannikov and Toll."),shape:'M21 112 L34 80 82 96 98 68 142 72 160 110 194 100 233 132 224 155 166 171 156 196 104 182 103 162 47 157 Z M212 180 l17 9 -9 14 -14 -15 Z'},
   {name:legendsText("Frisland"),lat:59,lon:-24,size:.012,source:legendsText("The 1558 Zeno map and Mercator’s inset show an island south of Iceland with a deep western bay and small offshore islands."),shape:'M54 43 Q74 23 105 53 L142 45 185 70 182 92 199 116 171 119 195 134 188 161 228 191 210 209 182 192 147 207 85 194 119 171 86 165 72 140 77 103 44 120 31 88 Z M32 148 l21 -9 9 23 -16 6 Z M56 188 l13 -9 13 9 -17 13 Z'},
   {name:legendsText("Hy-Brasil"),lat:52.1,lon:-17.3,size:.0078,source:legendsText("João Teixeira Albernaz’s map of 1630 shows two rounded shores separated by a narrow channel west of Ireland."),shape:'M40 172 A99 99 0 0 1 207 68 Q171 100 123 113 Q69 133 40 172 Z M48 185 Q78 142 128 127 Q166 116 216 85 A99 99 0 0 1 48 185 Z'}

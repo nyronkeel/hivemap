@@ -280,7 +280,7 @@ const Lookout=(()=>{
     $('#lookLines').textContent=flat()?tr("Stars"):tr("Constellations");
     for(const id of ['flat','clock','dome','ground'])pressed('#'+id+'View',name===id);
     if(flat()){
-      Object.assign(o,{outer:false,atlas:true,map:0,shading:true,spin:0,marker:true,rays:true,orbits:false,sun:true,moon:true,labels:true,autoPhase:true});
+      Object.assign(o,{outer:false,atlas:true,shading:true,spin:0,marker:true,rays:true,orbits:false,sun:true,moon:true,labels:true,autoPhase:true});
       selectMode('top');goal.yaw=0;cam={...goal};stage.focus({preventScroll:true});
     }else{
       canvas.focus({preventScroll:true});

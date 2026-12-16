@@ -4,7 +4,7 @@ const wrapX=x=>x-2*Math.floor((x+1)*.5);
 const ease01=x=>{x=Math.max(0,Math.min(x,1));return x*x*(3-2*x)};
 let dem,selectedCode=null, heightAt=()=>0;
 // Seamless ridged noise for the small relief below the resolution of the
-// fictional height grid. The CPU and GPU interpolate the same byte field.
+// terrain height grid. The CPU and GPU interpolate the same byte field.
 let ridgeData;
 function makeRidges(){
   if(ridgeData)return ridgeData;
@@ -216,8 +216,8 @@ function zoom(f,cx,cy){
   constrain();matchMode();dirty=true;
 }
 function flyTo(lat,lon,span,tilt,code){
-  setOverlay(0);selectedCode=code;
-  Object.assign(o,{atlas:true,map:0,spin:0,marker:false});
+  selectedCode=code;
+  Object.assign(o,{atlas:true,spin:0,marker:false});
   const [tx,ty]=Carto.xy(lat,lon),yaw=Carto.forward(lat,lon);
   Object.assign(goal,{tx,ty,tilt,yaw:nearestYaw(yaw,cam.yaw),zoom:1});
   goal.zoom=clamp(Math.min(innerWidth*.78,innerHeight*.55)/(centralView(goal).r*span),1.2,maxZoom());
@@ -227,7 +227,7 @@ function visitCountry(n){
   if(o.borders)prepareCountryPaths();
   o.lat=n.lat;o.lon=n.lon;
   flyTo(n.lat,n.lon,n.span*.0059,90,n.code);
-  if(n.code==='ATA')notice(tr("Ice ring · artistic reconstruction"));
+  if(n.code==='ATA')notice(tr("Ice ring"));
 }
 function descend(){
   if(!gpu)return;
@@ -235,11 +235,11 @@ function descend(){
   if((!other&&goal.zoom<2)||!tiled())flyTo(27.81,86.92,.025,23,null);
   goal.tilt=15;
   goal.zoom=clamp(innerHeight*.95/(centralView({...goal,zoom:1}).r*.00155),1,maxZoom());
-  o.spin=0;setOverlay(0);matchMode();dirty=true;closePanel(false);
+  o.spin=0;matchMode();dirty=true;closePanel(false);
 }
 function landHere(){
   goal.tilt=12;goal.zoom=maxZoom();
-  o.spin=0;setOverlay(0);matchMode();dirty=true;closePanel(false);
+  o.spin=0;matchMode();dirty=true;closePanel(false);
 }
 const cameraMoving=()=>cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty||cam.tilt!==goal.tilt||cam.yaw!==goal.yaw;
 function advanceCamera(dt){

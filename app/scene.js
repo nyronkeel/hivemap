@@ -370,8 +370,8 @@ function callout(ctx,v,p,name,r,dir,color){
 }
 function foreground(ctx,v,o,sky,moon,t,time){
   grid(ctx,v,o);
-  if(o.cities&&!o.map)cityNames(ctx,v);
-  if(o.polarNames&&o.atlas&&!o.map&&v.r>1800&&v.flight.scale<90){
+  if(o.cities)cityNames(ctx,v);
+  if(o.polarNames&&o.atlas&&v.r>1800&&v.flight.scale<90){
     const labels=[[sceneText("Greenland"),79.8,-41],[sceneText("Ellesmere Island"),80.3,-78],[sceneText("Spitsbergen"),78.9,17],[sceneText("Franz Josef Land"),80.5,55],
       [sceneText("Novaya Zemlya"),74,57],[sceneText("Alaska"),67,-151],[sceneText("Canada"),67,-113],[sceneText("Iceland"),65,-19],[sceneText("Siberia"),68,115],[sceneText("Taymyr"),74,99],[sceneText("Chukotka"),67,173],[sceneText("Scandinavia"),68,19]];
     if(v.r>2050){
@@ -382,12 +382,12 @@ function foreground(ctx,v,o,sky,moon,t,time){
     ctx.save();ctx.textAlign='center';ctx.textBaseline='middle';ctx.font='570 12px Inter, sans-serif';
     ctx.fillStyle='#fff';ctx.strokeStyle='#061220ab';ctx.lineWidth=3.5;ctx.lineJoin='round';
     const used=[];
-    for(const [name,lat,lon,imagined] of labels){
+    for(const [name,lat,lon,historical] of labels){
       if(o.names&&selectedCode&&NATIONS.some(n=>n.code===selectedCode&&n.name===name))continue;
-      ctx.fillStyle=imagined?'#ffdb8c':'#f6fcff';ctx.globalAlpha=o.overlay>86?.28:1;
+      ctx.fillStyle=historical?'#ffdb8c':'#f6fcff';
       const p=mapAnchor(v,lat,lon),w=ctx.measureText(name).width+14;
       if(!p)continue;
-      if(imagined)p[1]-=Math.min(38,10+v.r*.0015);
+      if(historical)p[1]-=Math.min(38,10+v.r*.0015);
       const phone=innerWidth<771&&innerHeight>550;
       if(p[0]<w/2||p[0]>innerWidth-w/2||p[1]<(phone?155:85)||p[1]>innerHeight-(phone?260:125))continue;
       if(!phone&&p[1]>innerHeight-185&&p[0]>innerWidth-360)continue;
@@ -416,7 +416,7 @@ function foreground(ctx,v,o,sky,moon,t,time){
     if(isSun)sunlight=p;
     if(!o[key])continue;
     const size=Math.max(7,Math.min(v.r,innerHeight*.83)*(isSun?.042:.036))*o[key+'Size']/100;
-    const col=o.map?(isSun?'#6c2c02':'#163c55'):(isSun?'#ffda92':'#d6ecff');
+    const col=isSun?'#ffda92':'#d6ecff';
     if(o.orbits){
       ctx.save();
       ctx.setLineDash(isSun?[]:[3,5]);
@@ -452,19 +452,23 @@ function foreground(ctx,v,o,sky,moon,t,time){
   return pos;
 }
 
-// Label coordinates follow the same polar layout as realmsMask.
-function chainLabels(names, radius, offset, span) {
-  return names.map((name,i)=>{
-    const a=offset+i*2*Math.PI/names.length;
-    return [name,444+radius*Math.sin(a),447-radius*Math.cos(a),span];
-  });
-}
+// Chart x, y, framing span and optional minimum label radius in pixels.
 const rimGroups=[
-  {title:sceneText("Beyond the first ring"),places:chainLabels([sceneText("Aten"),sceneText("Geminia"),sceneText("Pitatia"),sceneText("Thoth")],177,-.64,146)},
-  {title:sceneText("Beyond the second ring"),places:chainLabels([
-    sceneText("Asgard"),sceneText("Anubis"),sceneText("Lemuria"),sceneText("Formosa Ultima"),sceneText("Eden"),sceneText("Terra Nova"),
-    sceneText("Amun-Ra"),sceneText("Horus"),sceneText("Glaria"),sceneText("Scylla"),sceneText("Veldrom"),sceneText("Aiwass")],322,-.37,142)},
-  {title:sceneText("Far ocean"),places:chainLabels([sceneText("Mu"),sceneText("Atlantis")],414,1.20,80)}
+  {title:sceneText("Beyond the first ring"),places:[
+    [sceneText("Aten"),335,316,130],[sceneText("Geminia"),567,320,100],
+    [sceneText("Pitatia"),609,483,96],[sceneText("Thoth"),335,534,102,255]
+  ]},
+  {title:sceneText("Beyond the second ring"),places:[
+    [sceneText("Asgard"),195,203,228],[sceneText("Anubis"),418,175,90,255],
+    [sceneText("Lemuria"),655,136,140],[sceneText("Formosa Ultima"),715,289,90,490],
+    [sceneText("Eden"),788,393,57,350],[sceneText("Terra Nova"),797,523,158,450],
+    [sceneText("Amun-Ra"),726,527,197],[sceneText("Horus"),630,677,99,255],
+    [sceneText("Glaria"),460,757,108],[sceneText("Scylla"),372,690,117,390],
+    [sceneText("Veldrom"),184,549,108,355],[sceneText("Aiwass"),126,463,112]
+  ]},
+  {title:sceneText("Far ocean"),places:[
+    [sceneText("Mu"),795,651,110,275],[sceneText("Atlantis"),548,827,120,455]
+  ]}
 ];
 const rimPlaces=rimGroups.flatMap(group=>group.places);
 function rimPoint(u,v,r){

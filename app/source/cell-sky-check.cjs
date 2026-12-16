@@ -54,7 +54,7 @@ assert(state.lamps.every(x=>x===0));
 run(.59,{shading:false},()=>false);assert(!state.count&&!state.strength);checkClimate();
 run(1,{hive:false,hiveFade:0,homeSky:true});assert.equal(state.count,5);
 assert(state.central.some(x=>x!==0)&&state.lamps.subarray(32).every(x=>x===0));
-run(.59,{map:1});assert(!state.count&&!state.strength);
+run(.59,{outer:false});assert(!state.count&&!state.strength);
 run(.59);assert.deepEqual(state.points,fixed);
 function within(x,y,edge){
   let inside=false;
