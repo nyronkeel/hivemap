@@ -34,7 +34,10 @@ for(const yaw of [-135,-22,65,167]){
 for(const name of ['ground','ground-shape']){
   const data=fs.readFileSync(root+'terrain/base/'+name+'.webp');
   assert.equal(data.subarray(8,12).toString(),'WEBP');
-  assert(read('terrain/base/'+name).includes(data.toString('base64')));
+  assert.equal(data.readUInt32LE(4)+8,data.length,'truncated '+name);
+  // Only the optional standalone build writes the file:// helpers.
+  const helper='terrain/base/'+name;
+  if(fs.existsSync(root+helper+'.js'))assert(read(helper).includes(data.toString('base64')));
 }
 async function testCache(width){
   const tasks=new Set(),pending=[],textures=new Set(),bindings=[];

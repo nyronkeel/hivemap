@@ -1,6 +1,6 @@
 'use strict';
 // Compares every source vertex and tests all three transports without
-// a network. Run after node source/pack-borders.cjs.
+// a network. A fresh clone includes the binary but no file:// helper.
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const assert=require('node:assert/strict'),Carto=require('../projection.js');
 const root=path.join(__dirname,'..');
@@ -62,7 +62,11 @@ async function check(mode){
     },
     atlasScript:async url=>{
       files.push(url);if(failed)throw Error('missing');
-      vm.runInContext(read(url),context);
+      assert.equal(url,'terrain/base/lines.js');
+      const fixture="globalThis.atlasPackedLines='"+binary.toString('base64')+"';";
+      const script=fs.existsSync(path.join(root,url))?read(url).trim():fixture;
+      assert.equal(script,fixture,'stale lines.js, run node app/source/pack-borders.cjs');
+      vm.runInContext(script,context);
     }
   };
   if(mode==='embedded')env.atlasAsset=key=>{files.push(key);return binary.toString('base64')};
