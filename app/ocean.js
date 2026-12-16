@@ -1,0 +1,226 @@
+'use strict';
+function oceanState(v,o){
+  return {level:4.64*o.waterLevel*.01,
+    film:o.ocean?1-ease01((v.zoom-.128)/.097):0,
+    volume:o.ocean?1-ease01((v.zoom-.222)/.192):0};
+}
+function createOcean(gl,main,batch){
+  const sea=batch.begin('water above shells');
+  const uniforms=`
+    precision highp float;
+    uniform vec4 frame,eye,sea;
+    uniform vec2 size;
+    uniform highp sampler2D depthMap;
+    ${Hive.lensGLSL}
+  `;
+  sea.shader(gl.VERTEX_SHADER,`#version 300 es
+    void main(){
+      vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+      gl_Position=vec4(2.*p-1.,0.,1.);
+    }`);
+  sea.shader(gl.FRAGMENT_SHADER,`#version 300 es
+    ${uniforms}
+    ${waterGLSL}
+    uniform sampler2D scene,ice,grain;
+    uniform highp sampler3D waves;
+    out vec4 color;
+    // Sample one drifting slab per warped cell. Keep a margin around
+    // the boundary so neither the optical foot nor the ice is cut there.
+    float floeField(vec2 p,float t,float ridge,float vein){
+      vec2 drift=p+.076*vec2(sin(t*3.2),cos(t*4.));
+      vec2 grid=mat2(.72,-.37,.37,.72)*drift+.067*(ridge-.41);
+      vec2 cell=floor(grid);
+      vec3 seed=fract(vec3(cell.xyx)*vec3(.1031,.1030,.0973));
+      seed+=dot(seed,seed.yzx+33.33);
+      seed=fract((seed.xxy+seed.yzz)*seed.zyx);
+      vec2 local=fract(grid)-.5;
+      vec2 axis=normalize(seed.xy-vec2(.491,.538));
+      vec2 q=mat2(axis,-axis.y,axis.x)*(local-.23*(seed.yz-.5));
+      float d=max(abs(q.x),max(abs(.54*q.x+1.04*q.y),abs(.64*q.x-1.36*q.y)));
+      float size=sea.w*(.096+.174*seed.z)+.117*(ridge-.37)+.067*(vein-.5);
+      return min(size-d,.38-max(abs(local.x),abs(local.y)));
+    }
+    void main(){
+      vec2 uv=gl_FragCoord.xy/size;
+      vec4 original=textureLod(scene,uv,0.);
+      color=original;
+      if(sea.z==0.)return;
+      vec2 pixel=vec2(gl_FragCoord.x,size.y-gl_FragCoord.y);
+      vec2 slopePx=(pixel-lens.xy)*lens.z;
+      vec3 toEye=normalize(vec3(-slopePx.x,eye.w-eye.z*slopePx.y,eye.z+eye.w*slopePx.y));
+      if(toEye.z<=.001)return;
+      // Use the very same perspective ray for the air-water boundary
+      // and the submerged point, including while flying below the film.
+      float eyeZ=(frame.y-lens.y)*eye.w/frame.z+(lens.w+1./(frame.z*lens.z))*eye.z;
+      vec2 wet=hivePlane(pixel,sea.x,frame.xyz,eye.zw);
+      float film=sea.y*smoothstep(.0,.44,eyeZ-sea.x);
+      if(film>=1.&&dot(wet,wet)>9.68*9.68)return;
+      float d=textureLod(depthMap,uv,0.).r;
+      vec3 hit=d<1.?hiveHit(pixel,d,frame.xyz,eye.zw):
+                   vec3(hivePlane(pixel,0.,frame.xyz,eye.zw),0.);
+      float path=(min(eyeZ,sea.x)-hit.z)/toEye.z;
+      if(path<=0.)return;
+      // Keep every wave and ice floe pinned to the water plane until the
+      // eye crosses it. Only the strength fades, never the texture position.
+      bool above=eyeZ>=sea.x;
+      vec2 q=above?wet:hit.xy;
+      float r=length(q);
+      if(r>9.68)return;
+      vec2 p=mat2(eye.x,-eye.y,eye.y,eye.x)*q;
+      float reach=mix(length(hit.xy),r,smoothstep(.0,.44,eyeZ-sea.x));
+      float amount=sea.z*(1.-smoothstep(8.53,9.68,reach))*smoothstep(.001,.08,toEye.z);
+      vec3 transmission=exp2(-min(3.8,path)*vec3(.21,.105,.057)*amount);
+      vec3 scattering=vec3(.012,.146,.235);
+      vec3 base=original.rgb;
+      float axial=q.y*eye.w+(above?sea.x:hit.z)*eye.z;
+      float pitch=frame.z/max(.04,1.-(axial-lens.w)*frame.z*lens.z);
+      vec4 w=waveField(p,pitch*toEye.z,.57-.17*smoothstep(7.4,9.1,r));
+      // Weak focusing on the submerged ice and the exterior of each dome.
+      base+=vec3(.025,.12,.17)*w.w*w.w*amount*exp2(-.39*path)*smoothstep(.0,.45,abs(eyeZ-sea.x));
+      if(film>0.){
+        float t=frame.w*.014;
+        // The ocean is a perspective plane. Its projected texel density
+        // falls at the far wall and again when the ray grazes the film.
+        float footprint=1./max(4.,pitch*toEye.z);
+        float grainSpan=float(textureSize(grain,0).x)*footprint;
+        float windSpan=float(textureSize(waves,0).x)*footprint;
+        vec3 a=textureLod(waves,vec3(p*.119,t*.41),0.).rgb;
+        vec3 b=textureLod(waves,vec3(p.yx*vec2(.34,.74)-a.rg*.055,t),0.).rgb;
+        vec2 resolved=1.-smoothstep(vec2(.6),vec2(1.75),windSpan*vec2(.119,.74));
+        vec2 n=.72*w.xy+swell.y*((a.rg-.5)*(.28*resolved.x)+(b.gb-.5)*(.30*resolved.y));
+        float chop=textureLod(grain,p.yx*vec2(.52,1.32)+n*.025+t*.19,max(0.,log2(1.32*grainSpan))).r;
+        n+=swell.y*vec2(.22,-.14)*(chop-.37);
+        float edge=smoothstep(.0,.20,path);
+        vec2 slope=mat2(eye.xy,-eye.y,eye.x)*n;
+        vec2 offset=pitch*min(2.,path)*.014*slope/size;
+        // Reject displacements onto dry rock and soften depth discontinuities.
+        float other=textureLod(depthMap,uv+offset,0.).r;
+        vec2 displaced=pixel+offset*vec2(size.x,-size.y);
+        float otherZ=other<1.?hiveHit(displaced,other,frame.xyz,eye.zw).z:0.;
+        float valid=smoothstep(.0,.14,sea.x-otherZ)*(1.-smoothstep(.095,.52,abs(hit.z-otherZ)));
+        vec3 bent=mix(base,textureLod(scene,uv+offset,0.).rgb,valid);
+        vec2 normal=slope*vec2(.75,1.);
+        float facing=clamp(dot(normalize(vec3(.48*normal,1.)),toEye),0.,1.);
+        float graze=1.-facing,g2=graze*graze;
+        float fresnel=.0204+.45*g2*g2*graze;
+        // Reflected wall near the banks and a broken trail of skylight.
+        vec2 ray=p/max(r,.01);
+        vec2 rim=mat2(eye.xy,-eye.y,eye.x)*ray*9.55;
+        vec2 rimPx=frame.xy+frame.z*vec2(rim.x,rim.y*eye.z-3.75*eye.w);
+        vec4 clip=hiveClip(rimPx,rim.y*eye.w+3.75*eye.z,size,frame.z);
+        vec2 mirror=.5+.5*clip.xy/max(.04,clip.w);
+        vec2 sampleUV=mirror+2.6*offset;
+        vec2 border=min(sampleUV,1.-sampleUV);
+        float reflected=smoothstep(.0,.046,min(border.x,border.y))*smoothstep(4.4,8.5,r)*smoothstep(.04,.15,clip.w);
+        vec3 reflection=mix(vec3(.37,.65,.82),textureLod(scene,sampleUV,0.).rgb,reflected);
+        float sun=dot(normal-vec2(-.16,.31),normal-vec2(-.16,.31));
+        float gleam=exp2(-.20*dot(p+vec2(3.3,3.6),p+vec2(3.3,3.6)));
+        float glint=swell.z*(.044+.45*gleam)*(exp2(-sun*14.)*.135+exp2(-sun*156.)*.38);
+        vec3 surface=mix(bent,reflection,fresnel+.023)+glint*vec3(.88,.96,1.);
+        surface+=vec3(.016,.09,.11)*exp2(-path*3.);
+        float foam=w.z*(.08+.22*chop)+.14*swell.w*exp2(-12.*path)*swell.y;
+        surface=mix(surface,vec3(.79,.93,.97),min(.83,foam));
+        if(r>5.48&&sea.w>0.){
+          // Anchored wall shelf and detached drifting slabs, with blue
+          // submerged feet. Thresholds operate in world space, never UV.
+          float ridge=textureLod(grain,p*.143,max(0.,log2(.143*grainSpan))).r;
+          float lod=max(.0,log2(float(textureSize(ice,0).x)*.092*footprint)-.45);
+          vec2 st=abs(fract(p*vec2(.046,.061)+.004*ridge)*2.-1.);
+          float vein=textureLod(ice,st,lod).r;
+          float shelf=r-9.12+1.36*sea.w+1.05*(ridge-.37)+.52*(vein-.44);
+          float pieces=floeField(p,t,ridge,vein);
+          float field=max(shelf,pieces*2.+min(0.,r-6.3));
+          float aa=clamp(.72*footprint,.011,.084);
+          float cover=smoothstep(-aa,aa,field)*smoothstep(0.,.18,sea.w);
+          float keel=smoothstep(-.17-aa,.055,field)*smoothstep(0.,.28,sea.w);
+          float crack=smoothstep(.69,.94,ridge)*smoothstep(.2,.48,1.-vein);
+          float rim=1.-smoothstep(.0,.046+aa,field);
+          float firn=smoothstep(.13,.96,.78*vein+.39*ridge+.08*chop);
+          vec3 frost=mix(vec3(.34,.58,.72),vec3(.91,.966,.985),firn);
+          frost-=vec3(.27,.17,.10)*(rim+.79*crack);
+          surface=mix(surface,vec3(.085,.51,.63),keel*.46);
+          surface=mix(surface,frost,cover);
+          transmission=mix(transmission,vec3(1.),cover*film*amount*edge);
+        }
+        base=mix(base,surface,film*amount*edge);
+      }
+      color.rgb=mix(scattering,base,transmission);
+    }`);
+  let target,depth,colour,width=0,height=0,unavailable=false;
+  const bind=(slot,texture)=>{gl.activeTexture(gl.TEXTURE0+slot);gl.bindTexture(gl.TEXTURE_2D,texture)};
+  batch.afterLink(()=>{
+    gl.useProgram(sea.program);
+    sea.u={};
+    for(const key of ['frame','eye','size','sea','swell','lens'])
+      sea.u[key]=gl.getUniformLocation(sea.program,key);
+    for(const [key,unit] of Object.entries({scene:0,ice:6,grain:14,waves:12,depthMap:13}))
+      gl.uniform1i(gl.getUniformLocation(sea.program,key),unit);
+    gl.useProgram(main);
+  });
+  function attachment(type,format,filter){
+    const tex=gl.createTexture();
+    bind(0,tex);
+    for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,p,filter);
+    for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE);
+    gl.texStorage2D(gl.TEXTURE_2D,1,format,width,height);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,type,gl.TEXTURE_2D,tex,0);
+    return tex;
+  }
+  function discardTarget(){
+    if(!target)return;
+    gl.deleteFramebuffer(target);gl.deleteTexture(depth);gl.deleteTexture(colour);
+    target=depth=colour=null;
+  }
+  function begin(v,o,day){
+    if(unavailable||v.zoom>=.415||(!o.ocean&&!o.fog))return false;
+    if(target&&(width!==gl.drawingBufferWidth||height!==gl.drawingBufferHeight))discardTarget();
+    if(target){gl.bindFramebuffer(gl.FRAMEBUFFER,target);return true}
+    width=gl.drawingBufferWidth;height=gl.drawingBufferHeight;
+    target=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,target);
+    colour=attachment(gl.COLOR_ATTACHMENT0,gl.RGBA8,gl.LINEAR);
+    depth=attachment(gl.DEPTH_ATTACHMENT,gl.DEPTH_COMPONENT24,gl.NEAREST);
+    bind(0,day);
+    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE)return true;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);discardTarget();unavailable=true;return false;
+  }
+  function finish(v,o,day){
+    const {level,film,volume}=oceanState(v,o),u=sea.u;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);bind(13,depth);bind(0,colour);
+    gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
+    gl.useProgram(sea.program);
+    gl.uniform4f(u.frame,v.x,v.y,v.r,o.waveTime);
+    gl.uniform4fv(u.lens,Hive.lens(v));
+    setWater(gl,u.swell,o);
+    gl.uniform4f(u.eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
+    gl.uniform4f(u.sea,level,film,volume,o.iceCover*.01);
+    gl.uniform2f(u.size,gl.drawingBufferWidth,gl.drawingBufferHeight);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    bind(0,day);gl.useProgram(main);
+  }
+  return {begin,finish,release:discardTarget};
+}
+
+function flatOcean(ctx,v,o){
+  const {level,film,volume}=oceanState(v,o);
+  if(!volume)return;
+  ctx.save();
+  ctx.translate(v.x,v.y-level*v.r*v.c);ctx.scale(v.r,v.r*v.s);ctx.rotate(v.a);
+  ctx.beginPath();
+  Hive.perimeter.forEach((r,i)=>{
+    const a=i*TAU/Hive.perimeter.length;ctx.lineTo((r+.22)*Math.cos(a),(r+.22)*Math.sin(a));
+  });
+  ctx.closePath();ctx.clip();
+  const g=ctx.createRadialGradient(-2,-3,0,0,0,9);
+  g.addColorStop(0,'#9de7f174');g.addColorStop(.5,'#08558242');g.addColorStop(1,'#76f3f993');
+  ctx.globalAlpha=volume*(.4+.6*film);ctx.fillStyle=g;ctx.fill();
+  if(film&&o.iceCover){
+    // Isolated floes near the rock, independent of the lights inside the cell.
+    const rand=randomSeries(48716);
+    ctx.globalAlpha=film*.8;ctx.fillStyle='#c9edf5';
+    for(let i=0;i<o.iceCover*1.6;i++){
+      const a=rand()*TAU,r=6.7+rand()*1.65;
+      ctx.fillRect(Math.cos(a)*r,Math.sin(a)*r,.08+rand()*.10,.075);
+    }
+  }
+  ctx.restore();
+}

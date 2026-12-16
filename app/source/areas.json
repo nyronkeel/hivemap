@@ -1,0 +1,112 @@
+{
+  "RUS": {
+    "geodetic": 16946477,
+    "projected": 16946470,
+    "errorPct": 0
+  },
+  "AFR": {
+    "geodetic": 29890076,
+    "projected": 29890074,
+    "errorPct": 0
+  },
+  "GRL": {
+    "geodetic": 2171414,
+    "projected": 2171413,
+    "errorPct": 0
+  },
+  "UKR": {
+    "geodetic": 599009,
+    "projected": 599008,
+    "errorPct": 0
+  },
+  "AUS": {
+    "geodetic": 7691247,
+    "projected": 7691246,
+    "errorPct": 0
+  },
+  "BRA": {
+    "geodetic": 8467105,
+    "projected": 8467105,
+    "errorPct": 0
+  },
+  "CAN": {
+    "geodetic": 9923074,
+    "projected": 9923071,
+    "errorPct": 0
+  },
+  "IND": {
+    "geodetic": 3148259,
+    "projected": 3148257,
+    "errorPct": -0.0001
+  },
+  "ARG": {
+    "geodetic": 2782452,
+    "projected": 2782451,
+    "errorPct": 0
+  },
+  "KAZ": {
+    "geodetic": 2720706,
+    "projected": 2720706,
+    "errorPct": 0
+  },
+  "USA": {
+    "geodetic": 9455758,
+    "projected": 9455755,
+    "errorPct": 0
+  },
+  "CHN": {
+    "geodetic": 9373025,
+    "projected": 9373024,
+    "errorPct": 0
+  },
+  "IDN": {
+    "geodetic": 1863908,
+    "projected": 1863908,
+    "errorPct": 0
+  },
+  "MEX": {
+    "geodetic": 1957879,
+    "projected": 1957878,
+    "errorPct": 0
+  },
+  "NOR": {
+    "geodetic": 386811,
+    "projected": 386811,
+    "errorPct": 0
+  },
+  "ISL": {
+    "geodetic": 101824,
+    "projected": 101824,
+    "errorPct": -0.0001
+  },
+  "JPN": {
+    "geodetic": 370276,
+    "projected": 370276,
+    "errorPct": -0.0001
+  },
+  "ZAF": {
+    "geodetic": 1220035,
+    "projected": 1220035,
+    "errorPct": 0
+  },
+  "CHL": {
+    "geodetic": 737680,
+    "projected": 737680,
+    "errorPct": 0
+  },
+  "NZL": {
+    "geodetic": 267245,
+    "projected": 267245,
+    "errorPct": 0
+  },
+  "DZA": {
+    "geodetic": 2319298,
+    "projected": 2319297,
+    "errorPct": -0.0001
+  },
+  "MDG": {
+    "geodetic": 592829,
+    "projected": 592829,
+    "errorPct": 0
+  }
+}

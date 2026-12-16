@@ -1,0 +1,121 @@
+'use strict';
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const Hive=require('../hive.js'),Carto=require('../projection.js');
+const read=f=>fs.readFileSync(__dirname+'/../'+f+'.js','utf8');
+const {defaults,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,
+  makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}=Function('Hive','Carto',[
+  'const OUTER_RATIO=Carto.OUTER_RATIO;',
+  ...['scene','flight','shells','basins','cell-lights','cell-sky'].map(read),
+  'const defaults='+read('app').match(/const defaults\s*=\s*(\{[\s\S]*?\n\});/)[1],
+  'return {defaults,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}'
+].join('\n'))(Hive,Carto);
+const o={...defaults,hiveFade:1},ratio=123/448;
+const view=zoom=>({zoom,a:0,s:1,c:0,flight:{ratio,ex:0,ey:0,D:3.5/(zoom*ratio),z:0}});
+const state=makeCellSkies(),sky={sun:{lat:0,lon:15},moon:{lat:12,lon:195},phase:.45};
+const run=(zoom,opts={},visible)=>updateCellSkies(state,view(zoom),{...o,...opts},sky,visible);
+assert.equal(state.systems.length,Hive.cells.length);
+assert.equal(state.zones.length,82);
+const cold=state.systems.filter(s=>!s.bodies.some(b=>b.kind===0)).map(s=>s.cell.id);
+assert.deepEqual(cold,[8,11,12,13,14,15,19,24,28,29,32,36]);
+function checkClimate(){
+  for(const {id} of Hive.cells)assert.equal(state.homes[4*id+3],+cold.includes(id));
+}
+checkClimate();
+const id=basinLevels(Hive.cells,Hive.span,256,true),level=basinLevels(Hive.cells,Hive.span,256);
+for(let i=0;i<level.length;i++)assert.equal(state.homes[4*id[i]+2],level[i]);
+function density(z){
+  const v=view(z),budget=cellLightBudget(cellLightDetail(v,o));
+  let sum=0;
+  for(let i=0;i<480;i++)sum+=cellLightWeight(budget,i);
+  return sum*cellLightVisibility(v,o);
+}
+let last=0;
+for(let i=0;i<500;i++){
+  const n=density(.05+.01*i);
+  assert(n>=last-1e-6);
+  last=n;
+}
+assert.equal(density(.16),0);
+assert(density(.26)>0&&density(.26)<=6);
+assert.equal(last,480);
+const {systems}=state,stars=systems.reduce((t,s)=>t+s.stars.length,0);
+const bodies=systems.reduce((t,s)=>t+s.bodies.length,0);
+assert(systems.some(s=>!s.bodies.length));
+assert(systems.slice(1).every(s=>s.stars.length>=5&&s.stars.length<=10));
+const counts=state.zones.filter(z=>z.index!==2).map(z=>[0,1].map(k=>z.bodies.filter(b=>b.kind===k).length).join('/'));
+assert.equal(new Set(counts).size,9);
+run(.067);assert(!state.count&&state.strength);checkClimate();
+run(.16);assert.equal(state.count,bodies+2);
+run(.59);assert.equal(state.count,bodies+stars);
+const fixed=state.points.slice();
+run(.59,{stars:0});assert.equal(state.count,bodies);
+run(.59,{sun:false,moon:false});assert.equal(state.count,stars);checkClimate();
+assert(state.lamps.every(x=>x===0));
+run(.59,{shading:false},()=>false);assert(!state.count&&!state.strength);checkClimate();
+run(1,{hive:false,hiveFade:0,homeSky:true});assert.equal(state.count,5);
+assert(state.central.some(x=>x!==0)&&state.lamps.subarray(32).every(x=>x===0));
+run(.59,{map:1});assert(!state.count&&!state.strength);
+run(.59);assert.deepEqual(state.points,fixed);
+function within(x,y,edge){
+  let inside=false;
+  for(let i=0,j=edge.length-1;i<edge.length;j=i++){
+    const [a,b]=edge[j],[c,d]=edge[i];
+    if((b>y)!==(d>y)&&x<a+(y-b)*(c-a)/(d-b))inside=!inside;
+  }
+  return inside;
+}
+const map=skyRegions(state,Hive.span,2048),pixel=v=>Math.floor(1024+1024*v/Hive.span);
+for(const z of state.zones){
+  if(z.cell.id)assert(map.includes(z.index));
+  for(const body of z.bodies)for(let k=0;k<256;k++){
+    const [x,y]=orbitPoint(body,k*Math.PI/128,o,shellHeights(o));
+    assert(within(x,y,z.edge)&&(!z.hole||!within(x,y,z.hole)),'crossed wall '+[z.cell.id,z.index,k]);
+    if(z.cell.id)assert.equal(map[pixel(x)+2048*pixel(y)],z.index,'light territory '+[z.cell.id,z.index,k]);
+  }
+}
+
+// Intersect each optical centre with both triangle meshes of its actual shell.
+const mesh=shellMesh(Hive.cells),chart=shellMesh(Hive.cells,true);
+let gap=Infinity;
+function check(tri,x,y,z,h,{data,elevation}){
+  for(let i=0;i<tri.length;i+=3){
+    const a=6*tri[i],b=6*tri[i+1],c=6*tri[i+2];
+    const px=x-data[a],py=y-data[a+1];
+    const bx=data[b]-data[a],by=data[b+1]-data[a+1];
+    const cx=data[c]-data[a],cy=data[c+1]-data[a+1],d=bx*cy-cx*by;
+    if(Math.abs(d)<1e-10)continue;
+    const u=(px*cy-py*cx)/d,v=(py*bx-px*by)/d;
+    if(u<0||v<0||u+v>1)continue;
+    const roof=t=>data[t+2]*h+elevation[t/2];
+    const dz=(1-u-v)*roof(a)+u*roof(b)+v*roof(c)-z;
+    gap=Math.min(gap,dz);
+    assert(dz>0,'light above roof at '+[x,y,z,h,dz]);return;
+  }
+  assert.fail('light outside cell');
+}
+for(const shellHeight of [25,100,160])for(let i=0;i<16;i++){
+  sky.sun.lon=22.5*i;sky.moon.lon=22.5*i+180;
+  run(.59,{shellHeight});
+  assert.notDeepEqual(state.points,fixed);
+  const heights=shellHeights({...o,shellHeight}),{indices}=mesh;
+  let k=0;
+  for(const {cell,bodies,stars} of systems){
+    const b=mesh.batches[cell.id],start=b.offset/indices.BYTES_PER_ELEMENT;
+    const tris=[b.coarse,indices.subarray(start,start+b.count)];
+    for(let n=0;n<bodies.length+stars.length;n++,k+=8){
+      const [x,y,z]=state.points.subarray(k,k+3);
+      assert(z>cell.water);
+      for(const tri of tris)check(tri,x,y,z,heights[0],mesh);
+      const depth=bodies[n]?.zone.depth;
+      if(depth){
+        const roof=cell.id?mesh:chart,{indices}=roof;
+        const inner=cell.id?roof.batches.filter(r=>r.kind===1&&r.cell.id===cell.id).at(-depth):roof.batches[0];
+        const start=inner.offset/indices.BYTES_PER_ELEMENT;
+        check(inner.coarse,x,y,z,heights[inner.kind],roof);
+        check(indices.subarray(start,start+inner.count),x,y,z,heights[inner.kind],roof);
+      }
+    }
+  }
+  assert.equal(k,state.count*8);
+}
+console.log('Cell lighting OK',{systems:systems.length,zones:state.zones.length,bodies,stars,gap,combinations:new Set(counts).size});

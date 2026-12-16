@@ -1,0 +1,267 @@
+'use strict';
+// Local plasma used only by the few nearby lights during a flight.
+// p spans [-1,1]². The halo tapers to zero before the edge of a point.
+const plasmaGLSL=`
+float plasmaSurge(float t,float seed){
+  return smoothstep(-.58,.81,sin(2.42*t+seed)+.26*sin(4.31*t-2.*seed));
+}
+vec3 plasmaLight(vec2 p,vec3 hue,float t,float seed){
+  float rr=dot(p,p);
+  if(rr>=1.)return vec3(0.);
+  float burst=plasmaSurge(t,seed);
+  vec3 glow=hue*.80*exp2(-28.*rr)+vec3(.15,.23,.46)*exp2(-5.3*rr);
+  if(rr<.80){
+    // Three slices through the same family of folded wavefronts as
+    // the eyepiece. Bend the core as well as the outline.
+    vec3 phase=vec3(.83,-1.37,1.62)*t+vec3(1.,-1.6,2.4)*seed;
+    vec2 xy=p+.033*sin(p.yx*12.+phase.xy);
+    for(int i=-1;i<=1;i++){
+      vec3 pos=vec3(xy,float(i)*.23);
+      float r=sqrt(dot(pos,pos)+.002);
+      vec3 n=pos/r;
+      vec3 curl=sin(n.zxy*4.6+n.yzx*1.7+phase+pos.yzx*2.);
+      vec3 knot=sin(n*7.2+1.93*curl+vec3(3.4,-2.6,3.8)*r+phase.yzx);
+      float fold=knot.x+.74*knot.y+.43*knot.z;
+      float jet=1./(1.+6.*fold*fold);
+      float edge=.42-.08*burst+.05*curl.x+(.03+.32*burst)*jet;
+      float plume=1.-smoothstep(.49*edge,edge+.11,r);
+      vec3 fringe=mix(vec3(.21,.49,1.),vec3(.96,.27,.68),.5+.5*curl.y);
+      glow+=(hue*.30+fringe*(.21+.53*jet))*plume;
+    }
+  }
+  return glow*(1.-rr*rr);
+}`;
+
+// A small procedural optical pass, created only for the active eyepiece.
+const opticsVertex=`#version 300 es
+out vec2 uv;
+void main(){
+  vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+  uv=p*2.-1.;gl_Position=vec4(uv,0.,1.);
+}`;
+const opticsFragment=`#version 300 es
+precision highp float;
+in vec2 uv;
+uniform vec4 clock; // seconds, phase, ripple amplitude, defocus
+uniform vec3 tint;
+uniform vec2 profile;
+uniform vec2 viewAngle; // yaw, pitch in radians
+out vec4 color;
+${plasmaGLSL}
+const vec4 U=vec4(.961,-.406,.756,.179);
+const vec4 V=vec4(.276,.914,-.655,.984);
+// Sum the slope and Hessian of crossing wave trains. Each channel samples
+// a different refractive strength. A folded ray bundle makes a bright arc.
+void waves(vec2 p,float t,vec4 k,vec4 speed,vec4 amp,inout vec2 slope,inout vec3 h){
+  vec4 f=(p.x*U+p.y*V)*k+speed*t+vec4(.4,2.8,5.,1.4)*clock.y;
+  vec4 g=cos(f)*amp,b=-sin(f)*amp*k;
+  slope+=vec2(dot(g,U),dot(g,V));h+=vec3(dot(b,U*U),dot(b,V*V),dot(b,U*V));
+}
+vec3 spectral(vec3 h,float wave,vec2 p,float t){
+  vec3 d=vec3(.967,1.,1.043)*wave*1.7;
+  vec3 j=(1.+d*h.x)*(1.+d*h.y)-d*d*h.z*h.z;
+  vec3 caustic=1./(1.+27.*j*j);
+  // Stretched, spatially coherent regions of spectral colour under a swell.
+  vec3 col=.53+.47*cos(vec3(0.,2.094,4.188)+
+    (p.x*1.5+p.y*1.1+4.7*sin(t*4.7+.57*p.y)+1.6*cos(t*6.23-.56*p.x)+clock.y*6.));
+  return (vec3(.029)+caustic*.95)*mix(vec3(1.),.12+1.51*col,wave);
+}
+// Inverse camera orbit. The field lives in the body, so the back filaments
+// come into view as the observer turns, even when the animation is paused.
+vec3 local(vec3 p){
+  vec2 c=cos(viewAngle),s=sin(viewAngle);
+  p.yz=mat2(c.y,s.y,-s.y,c.y)*p.yz;
+  p.xz=mat2(c.x,s.x,-s.x,c.x)*p.xz;
+  return p;
+}
+// The emitter has no sphere intersection, shell normal or opaque surface.
+// Integrate the emissive gas along a ray bent by the water in front of it.
+// Directions share a broad wavefront. Local knots on it stretch out into
+// narrow radial jets at the crest of the pulse.
+vec3 plasma(vec2 xy,vec2 slope,vec3 caustic,float t,float wave){
+  float rr=dot(xy,xy),seed=clock.y;
+  if(rr>3.64)return vec3(0.);
+  float surge=plasmaSurge(t,seed);
+  vec3 sky=mix(vec3(.12,.34,1.),vec3(.11,.83,1.),.50+.37*sin(t*1.6+seed));
+  vec3 fuel=mix(vec3(.59,.18,1.),vec3(1.,.26,.55),.45+.32*cos(seed+t*1.9));
+  if(profile.x==2.)fuel=vec3(.06,.64,.98);
+  if(profile.x==3.){sky=vec3(.99,.33,.06);fuel=vec3(1.,.74,.22);}
+  vec3 glow=(.13*sky+.035*fuel)*exp2(-2.2*rr);
+  // A short-volume ray pass only covers the stellar image. The back side
+  // is gently attenuated, so dragging the lens reveals different branches.
+  // Fixed physical spacing keeps the tips sparse; shrinking the sampling
+  // interval toward the edge would create a false circular rim.
+  const float halfZ=1.51;
+  if(rr>3.32)return glow;
+  vec3 ray=refract(vec3(0.,0.,-1.),normalize(vec3(wave*slope,1.)),.75);
+  vec3 delta=local(ray)*(2.*halfZ/11.);
+  vec3 pos=local(vec3(xy,0.))-5.*delta;
+  float trans=1.;
+  vec3 sum=vec3(0.);
+  vec3 phase=vec3(.83,-1.37,1.62)*t+vec3(1.,-1.6,2.4)*seed;
+  // A conservative bound on edge+.14 suppresses empty samples during
+  // contraction, while keeping the spacing of the remaining samples fixed.
+  float reach=1.21+.61*surge;
+  for(int i=0;i<11;i++){
+    float r2=dot(pos,pos)+.002;
+    if(r2>reach*reach){pos+=delta;continue;}
+    float r=sqrt(r2);
+    vec3 n=pos/r;
+    vec3 curl=sin(n.zxy*4.6+n.yzx*1.7+phase+pos.yzx*.94);
+    vec3 fold=sin(n*8.6+2.35*curl+vec3(1.7,-1.3,1.9)*r+phase.yzx);
+    float strand=fold.x+.74*fold.y+.43*fold.z;
+    float flare=1./(1.+13.*strand*strand);
+    float knot=.48+.50*fold.z;
+    float lobe=.88+.094*curl.x+.047*curl.y-.16*surge;
+    float edge=lobe+(.04+.78*surge)*flare*(.27+.72*knot);
+    float gas=1.-smoothstep(edge-.31,edge+.14,r);
+    vec3 twisting=sin(pos*5.7+1.23*sin(pos.yzx*3.1+phase.zxy)+phase);
+    float twist=twisting.x+.95*twisting.y+.65*twisting.z;
+    float arc=1./(1.+88.*twist*twist);
+    float core=exp2(-10.*r2);
+    float plume=gas*(.035+.22*flare*(.42+.86*knot)+.58*arc);
+    vec3 filament=mix(sky,fuel,.5+.49*twisting.z);
+    sum+=trans*(filament*plume+vec3(.76,.87,1.)*core*.47+
+        (.19+.41*knot)*gas*arc*flare+caustic*gas*(.046+.36*arc));
+    trans*=1.-.086*gas;
+    pos+=delta;
+  }
+  return glow+sum*(.75+.15*surge)*halfZ;
+}
+void main(){
+  float t=clock.x*1.19,phase=clock.y,A=clock.z,F=clock.w;
+  float ring=smoothstep(.57,1.,F),blur=smoothstep(0.,.27,F);
+  float type=profile.x;
+  float drift=type==1.?1.85:type==2.?.27:type==4.?.54:1.;
+  vec2 p=uv*1.53;
+  if(dot(p,p)>1.98){color=vec4(0.);return;}
+  vec2 jitter=vec2(sin(4.5*t+phase)+.5*sin(10.3*t),cos(6.6*t+phase)+.62*cos(11.4*t));
+  p-=A*mix(.031*drift,.014,ring)*jitter;
+  vec2 g=vec2(0.);vec3 H=vec3(0.);
+  waves(p,t,vec4(2.7,4.1,5.9,8.2),vec4(6.5,-8.1,12.1,-14.2),vec4(.19,.14,.10,.07),g,H);
+  vec2 q=p+A*g*.71;
+  waves(vec2(-q.y,q.x),t,vec4(10.8,12.4,15.7,21.6),vec4(-15.,19.5,16.6,-22.1),
+        vec4(.034,.029,.019,.013),g,H);
+  vec3 rays=spectral(H,A,q,t);
+  float radius=.16+.86*F+.101*(1.-ring)+.025*A*sin(4.3*t+phase);
+  float energy=.88+A*(.10*sin(t*5.9+phase)+.048*sin(t*11.1));
+  float crossBar=min(abs(p.x+p.y),abs(p.x-p.y));
+  vec3 flowing=vec3(0.);
+  if(ring<1. && blur>0.){
+    vec2 body=(p+.31*A*g)/radius;
+    flowing=plasma(body,g,rays,t,A);
+    if(type==1.)flowing*=1.33+.25*sin(t*8.+q.x*5.);
+    if(type==2.)flowing*=vec3(.39,.75,.91);
+    if(type==4.)flowing*=.60+.49*rays;
+  }
+  // Secondary mirror, vanes, and the broken rim visible out of focus.
+  if(ring>0.){
+    vec2 displaced=p+g*A*mix(.76,.12,ring);
+    vec2 fold=displaced+.082*A*sin(q.yx*15.+vec2(8.1,-5.2)*t);
+    vec2 bands=sin(vec2(5.,7.)*(fold+.29*q.yx)+vec2(1.8,-2.7)*t);
+    float bright=exp(-21.*bands.x*bands.x)+exp(-32.*bands.y*bands.y);
+    float mesh=.57+.43*cos(32.*fold.y+5.*sin(12.*fold.x+t)+3.3*t);
+    float r=length(displaced);
+    float disk=1.-smoothstep(radius*.68,radius*1.07,r);
+    vec3 leftRight=.54+.46*cos(vec3(0.,2.1,4.2)+p.x*2.-p.y+2.7*sin(t*4.2+phase)+4.*g.x);
+    vec3 pool=vec3(.10,.145,.21)+.14*leftRight;
+    float edge=exp(-54.*abs(r-radius))+.38*exp(-94.*abs(r-radius+.052));
+    float hole=smoothstep(.28,.36,r/radius);
+    vec3 grain=.54+.46*sin(vec3(1.,1.13,1.21)*(p.x*74.+p.y*29.+12.*g.y))*
+                         sin(56.*p.y+6.*g.x);
+    vec3 outer=(pool+.19*rays+.035*grain+pool*A*(bright*.55+mesh*.32-.33))*(1.-smoothstep(.91,1.03,r/radius));
+    outer+=pool*(.89*edge+.55*exp(-33.*abs(r-.32*radius)));
+    vec2 shell=(.3*q+.7*displaced)/radius;
+    vec3 film=local(vec3(shell,sqrt(max(0.,1.-dot(shell,shell)))));
+    vec3 filament=sin(16.*film+1.7*sin(9.*film.yzx+vec3(2.1,-4.,3.6)*t)+clock.y);
+    vec2 interference=filament.xy+.65*filament.yz;
+    float net=1./(1.+27.*min(interference.x*interference.x,interference.y*interference.y));
+    float crest=smoothstep(-.31,.7,p.y+.18*sin(3.*t+3.*p.x));
+    outer+=A*vec3(.66,.91,1.)*net*(.07+.97*crest)*(.42+.58*mesh)*(1.-smoothstep(.94,1.03,r/radius));
+    outer*=mix(.67,1.,smoothstep(.0,.062,crossBar))*hole;
+    outer+=.035*rays*disk;
+    flowing=mix(flowing,outer,ring);
+  }
+  float d=length(p);
+  vec3 focused=vec3(1.,1.09,1.14)*(2.1*exp(-d*d*161.)+.29*exp(-9.*d)+
+      .52*exp(-crossBar*69.-d*3.2));
+  vec3 light=mix(focused,flowing,blur);
+  light*=mix(vec3(1.),tint,.52)*energy*profile.y;
+  light+=.034*vec3(.48,.76,1.)*exp(-dot(p,p)*2.);
+  light*=1.-smoothstep(1.16,1.40,length(uv)*1.53);
+  color=vec4(1.-exp(-light*1.73),1.);
+}`;
+
+// Keep the native-size optical surface small even on a high-DPI monitor.
+// The fallback still projects a refracted light if the GPU is unavailable.
+function makeOptics(canvas){
+  const gl=canvas.getContext('webgl2',{alpha:false,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:true});
+  if(!gl)return null;
+  const batch=createShaderBatch(gl),pass=batch.begin('stellar refraction');
+  pass.shader(gl.VERTEX_SHADER,opticsVertex);pass.shader(gl.FRAGMENT_SHADER,opticsFragment);
+  let params,shade,profile,viewAngle,failed=false,disposed=false;
+  batch.afterLink(()=>{
+    gl.useProgram(pass.program);
+    params=gl.getUniformLocation(pass.program,'clock');shade=gl.getUniformLocation(pass.program,'tint');
+    profile=gl.getUniformLocation(pass.program,'profile');
+    viewAngle=gl.getUniformLocation(pass.program,'viewAngle');
+  });
+  batch.ready().catch(error=>{failed=true;if(!disposed)console.warn(error)});
+  return {
+    get failed(){return failed||gl.isContextLost()},
+    draw(p,t,wave,f,yaw=0,pitch=0){
+      if(!params||disposed||this.failed)return false;
+      gl.viewport(0,0,canvas.width,canvas.height);
+      gl.uniform4f(params,t*(p.speed??1),p.hip%139/22,wave,f);
+      gl.uniform2f(profile,p.profile??(p.warmth>.73?3:0),p.strength??1);
+      gl.uniform2f(viewAngle,yaw,pitch);
+      gl.uniform3f(shade,p.rgb[0]/255,p.rgb[1]/255,p.rgb[2]/255);
+      gl.drawArrays(gl.TRIANGLES,0,3);return true;
+    },
+    release(){disposed=true;gl.deleteProgram(pass.program);canvas.width=canvas.height=1}
+  };
+}
+// Project the same kind of emitter into a 2D context if WebGL is absent.
+// Project tilted, branching arcs with variable reach and depth attenuation.
+function drawSoftLight(ctx,p,t,a,f,yaw=0,pitch=0){
+  ctx.save();ctx.globalCompositeOperation='lighter';
+  t*=1.19*(p.speed??1);
+  const seed=p.hip%139/22,phase=t*5+seed,w=ctx.canvas.width/2;
+  const pulse=clamp((Math.sin(2.42*t+seed)+.26*Math.sin(4.31*t-2*seed)+.58)/1.39,0,1);
+  const burst=pulse*pulse*(3-2*pulse);
+  ctx.translate(w,w);ctx.scale(w*.65,w*.65);
+  if(f<.15){
+    glow(ctx,0,0,.42,[[0,'#fff'],[.24,p.color],[1,'#0000']]);
+    ctx.restore();return;
+  }
+  const radius=.26+.76*f+.024*a*Math.sin(phase);
+  ctx.translate(.055*a*Math.sin(phase),.041*a*Math.cos(1.34*phase));
+  ctx.scale(radius,radius);
+  if(f>.74){
+    ctx.beginPath();ctx.arc(0,0,1,0,TAU);ctx.arc(0,0,(f-.74)*1.26,0,TAU);
+    ctx.clip('evenodd');
+  }
+  if(f>.74)glow(ctx,0,0,1.1,[[0,'#bbc5e8'],[.45,'#463764'],[.87,'#163e63'],[.91,'#9ad1ee'],[1,'#0000']]);
+  else glow(ctx,0,0,1.17,[[0,'#fff'],[.24,p.color],[.51,p.warmth>.73?'#ab4220':'#3e5e94'],[1,'#0000']]);
+  const co=Math.cos(yaw),si=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+  for(let i=0;i<18;i++){
+    const ring=.38+.39*Math.sin(i*31)**2,tilt=i*2.4+.27*Math.sin(phase+i);
+    const hue=(p.warmth>.73?35:220)+a*112*Math.cos(i+phase*.34);
+    ctx.strokeStyle='hsl('+hue+',82%,74%)';ctx.beginPath();
+    for(let j=0;j<=64;j++){
+      const u=j*TAU/64,jet=Math.sin(6*u+.57*phase+i+1.23*Math.sin(3*u-phase));
+      const r=ring+(.07+.64*burst)/(1+14*jet*jet),arc=r*Math.sin(u),x=r*Math.cos(u);
+      const y=arc*Math.cos(tilt)+.095*a*Math.sin(5*u+phase+i);
+      const z=arc*Math.sin(tilt)+.089*a*Math.cos(3*u-phase+i);
+      const depth=cp*(z*co-x*si)+y*sp;
+      const k=1/(1.04-.16*depth);
+      ctx.lineTo((x*co+z*si)*k,(y*cp-(z*co-x*si)*sp)*k);
+      if(j%8===0){
+        ctx.globalAlpha=clamp(.19+.11*depth,.03,.35);ctx.lineWidth=.018;ctx.stroke();
+        ctx.globalAlpha*=.28;ctx.lineWidth=.088;ctx.stroke();ctx.beginPath();
+        ctx.moveTo((x*co+z*si)*k,(y*cp-(z*co-x*si)*sp)*k);
+      }
+    }
+  }
+  ctx.restore();
+}

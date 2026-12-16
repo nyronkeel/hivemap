@@ -1,0 +1,63 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('fs'),read=n=>fs.readFileSync(__dirname+'/../'+n+'.js','utf8'),app=read('app')
+const code=['scene','catalog','starlight','sky','observer-math','flight'].map(read).join('\n')+'\n'+app.slice(app.indexOf("function getView"),app.indexOf("function render()"))
+let check=Function('assert','Astronomy','Carto',code+`
+  const innerWidth=375,innerHeight=660, gpu=true, Lookout={flat:()=>true},$=()=>({getBoundingClientRect:()=>({top:463})}),o={outer:false,radius:100,domeKm:16000,terrain:105}, tiled=()=>true
+  let layout
+  const time=Date.UTC(2026,8,26,7,40), lat=-7.741,lon=-33.620,ref=ObserverMath.frame(0,0,time,false)
+  const [tx,ty]=Carto.xy(lat,lon)
+  const ls=Starlight.points.filter(p=>p.mag<=3.1).map(p=>{const b=ref.at(p);return [Math.asin(clamp(b.north,-1,1))/RAD,Math.atan2(b.east,b.up)/RAD]})
+  for(const [tilt,zoom] of [[90,1],[4,2000],[9,4096],[10,2000],[10,33554432],[12,33554432]]){
+    const v=getView({tilt,zoom,tx:zoom===1?0:tx,ty:zoom===1?0:ty,yaw:0});v.adjusted=true
+    const visible=p=>p&&p[0]>=0&&p[0]<375&&p[1]>=0&&p[1]<660;
+    const points=ls.map(pair=>mapAnchor(v,...pair)).filter(visible)
+    if(zoom===1)assert(points.length>100)
+    else assert.equal(points.length,0)
+    if(zoom===4096)assert(ls.map(pair=>project(v,...pair)).filter(visible).length>20)
+  }
+  const [x,y]=Carto.xy(30,-8),view=getView({tilt:7,zoom:157,tx:x,ty:y,yaw:0});view.adjusted=true;
+  assert(mapAnchor(view,30,-8));assert.equal(mapAnchor(view,60,10),null);
+`)
+check(assert,require('../vendor/astronomy.js'),require('../projection.js'))
+// Splitting the same physical point between two adjacent city windows
+// must preserve every phase, including at the extremes of the tile grid.
+const origin=Function(read('waves')+';return setWaterOrigin')();
+function phases(x,y){
+  const p=[],push=(_, ...v)=>p.push(...v);
+  origin({uniform3f:push,uniform4f:push},{},x,y);
+  return p;
+}
+for(const direction of [-1,1]){
+  const x=direction*8189*56,y=-x;
+  const previous=phases(x,y),next=phases(x+56,y-56);
+  const a=phases(73.123,51.356),b=phases(17.123,107.356);
+  assert.equal(previous.length,11);
+  previous.forEach((v,i)=>{
+    assert(Math.abs(v)<2*Math.PI);
+    const diff=v+a[i]-next[i]-b[i];
+    assert(Math.abs(Math.cos(diff)-1)<1e-10);
+  })
+}
+async function cacheTest(){
+  const requested=[],decoded=[]
+  let bad=true,offline=false
+  const get=Function('window','location','fetch','createImageBitmap','Image',
+    read('resources')+'\nreturn hiveImage')({}, {protocol:'http:'},async src=>{
+      requested.push(src);if(offline)throw Error('offline')
+      return {ok:true,blob:async()=>({src,bad})}
+    },async (blob,options)=>{
+      if(blob.bad)throw Error('bad bitmap')
+      decoded.push(options.resizeWidth);return options
+    },class {decode(){return Promise.reject(Error('no fallback'))}})
+  await assert.rejects(get('hive',1024),/no fallback/)
+  bad=false
+  const keys=['hive','basin','ledge']
+  for(const key of keys)await get(key,1024)
+  offline=true
+  for(const key of keys)await get(key,2048)
+  assert.deepEqual(requested,['terrain/hive.webp','terrain/hive.webp','terrain/basin.webp','terrain/ledge.jpg'])
+  assert.deepEqual(decoded,[1024,1024,1024,2048,2048,2048])
+  console.log('Map annotation horizon, failed image retry and offline hive re-entry OK')
+}
+cacheTest().catch(e=>{console.error(e);process.exitCode=1})

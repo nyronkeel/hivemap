@@ -1,0 +1,1224 @@
+'use strict';
+HiveI18n.localizeCountries(NATIONS);
+const $=q=>document.querySelector(q), all=q=>[...document.querySelectorAll(q)];
+const icons={
+  scope:'M3 11 17 3l4 8-15 5z M14 5l4 7 M3 14l-2 1 1 2 3-1 M12 15l-4 7 M12 15l4 7',
+  hive:'M12 2 21 7v10l-9 5-9-5V7z M12 7l4.5 2.5v5L12 17l-4.5-2.5v-5z M12 2v5 M3 17l4.5-2.5 M21 17l-4.5-2.5',
+  search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0M16 16l5 5',
+  weather:'M6 17a4 4 0 0 1-1-7.9 6.5 6.5 0 0 1 12.6-.6 4.3 4.3 0 0 1 .4 8.5H6 M8 21h7',
+  mountain:'M2 19 9 5l4 8 3-6 6 12z M6.5 10l2.5 2 2.5-2 M13 13l1.5 3',
+  cube:'M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5 M12 12v10',
+  map:'M3 5l6-2 6 3 6-2v15l-6 2-6-3-6 2z M9 3v15 M15 6v15',
+  horizon:'M2 16h20 M5 20h14 M6 16a6 6 0 0 1 12 0 M12 3v3 M4 7l2 2 M20 7l-2 2',
+  camera:'M3.5 6.5H7l1.8-3h6.4l1.8 3h3.5A1.5 1.5 0 0 1 22 8v11a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 19V8a1.5 1.5 0 0 1 1.5-1.5z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+  expand:'M3 9V4a1 1 0 0 1 1-1h5 M15 3h5a1 1 0 0 1 1 1v5 M3 15v5a1 1 0 0 0 1 1h5 M15 21h5a1 1 0 0 0 1-1v-5',
+  shrink:'M9 3v6H3 M15 3v6h6 M9 21v-6H3 M15 21v-6h6',
+  tune:'M3 6h3 M10 6h11 M3 12h10 M17 12h4 M3 18h4 M11 18h10 M10 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M17 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+  layers:'M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5',
+  orbit:'M10 4a8 8 0 0 1 10 10 M14 20A8 8 0 0 1 4 10 M5 15C0 23 10 21 17 13S23 1 14 6 M14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M8 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M20 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+  dome:'M2 16a10 10 0 0 1 20 0 M2 16a10 3 0 1 0 20 0 10 3 0 1 0-20 0 M8 16C8 3 16 3 16 16 M4 10q8-2 16 0',
+  pin:'M19.5 10c0 5-7.5 12-7.5 12S4.5 15 4.5 10a7.5 7.5 0 1 1 15 0 M15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  info:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 11v6 M12 7v.5',
+  plus:'M4 12h16 M12 4v16',minus:'M4 12h16',
+  focus:'M2 12h4 M18 12h4 M12 2v4 M12 18v4 M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+  clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2',
+  pause:'M6 5h4v14H6z M14 5h4v14h-4z',play:'M7 4l13 8-13 8Z',
+  prev:'M5 5h1.7v14H5z M19 5 8.5 12 19 19Z',next:'M19 5h-1.7v14H19z M5 5l10.5 7L5 19Z',
+  close:'M5 5l14 14 M5 19 19 5',down:'M6 9l6 6 6-6'
+};
+const icon=k=>'<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path '+(['prev','next','play','pause'].includes(k)?'fill="currentColor" stroke-width="1"':'')+' d="'+icons[k]+'"/></svg>';
+all('[data-icon]').forEach(n=>n.insertAdjacentHTML('afterbegin',icon(n.dataset.icon)));
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const DAY=86400000,demo=/[?&](?:run|demo)=/.test(location.search),initialTime=demo?Date.UTC(2026,8,26,7,40):Date.now();
+const defaults={
+  districts:true,buildings:true,woods:true,streetNames:true,cityOnline:true,
+  domeKm:16000,sunKm:6000,moonKm:5500,iceAnchor:true,radius:100,opacity:83,dome:true,meridians:true,
+  hive:true,ocean:true,waterLevel:50,iceCover:45,waves:82,foam:65,nested:true,shells:true,shellOpacity:80,shellHeight:100,
+  outer:true,expanded:true,realmLabels:false,currents:false,extra:false,fog:94,
+  clouds:45,wind:100,cloudHeight:90,volume:true,live:true,airtime:0,borders:true,names:true,lights:115,glint:105,terrain:105,brightness:100,atmosphere:80,stars:100,
+  moon:true,sun:true,orbits:true,labels:true,shading:true,grid:false,
+  sunSize:129,moonSize:136,bloom:96,autoPhase:true,phase:50,
+  marker:false,rays:false,lat:50.45,lon:30.52,spin:0,quality:1,map:0,atlas:true,polarNames:true,cities:false,overlay:0,lost:true
+};
+const startingTilt=()=>innerWidth<=770&&innerHeight>550?39:23;
+const initialCamera={yaw:-12,tilt:startingTilt(),zoom:1,tx:0,ty:0};
+let o={...defaults}, cam={...initialCamera}, goal={...cam};
+let realtime=!demo&&!reduced,playing=!reduced, time=initialTime, speed=demo?60:1, active='', opener=null,dirty=true;
+let wide, v, renderer,moon,earth=$('#earth'), last,elapsed=0,mistClock=0,mode='3d',ready=false;
+const stars=$('#stars'),stage=$('#stage'),front=$('#front');
+const ctx=front.getContext('2d');
+const panel=$('#panel'), fields=$('#fields');
+const scrub=$('#scrub'),dayFormat=new Intl.DateTimeFormat(HiveI18n.language,{day:'numeric', month:'long',year:'numeric',timeZone:'UTC'});
+const fmt=n=>String(n).padStart(2,'0');
+let dpr=1,gpu=false, bodies={}, prevDate, cloudShift=0, lastCloudTime=time;
+const mapList=[
+  [tr("Satellite")],
+  [tr("Colton · 1855"),655,817,604],[tr("Hondius · 1606"),805,756,644],
+  [tr("Rowbotham · 1881"),305,301,253],[tr("Ferguson · 1893"),797,539,533],
+  [tr("Abizaid · 1920"),712,855,664],[tr("Thomson · 1814"),738,831,713],
+  [tr("Stein · 1896"),779,799,752],[tr("Bowen · c. 1747"),965,730,719]
+];
+const mapImages={};
+const atlas=createAtlas(()=>dirty=true);
+const tiled=()=>o.atlas&&!o.map;
+const minZoom=()=>o.outer&&o.hive ? .022 : .5;
+const maxZoom=()=>tiled()?(gpu?33554432:256):9;
+const meteo=createMeteo(()=>{
+  renderer?.setWeather?.(meteo);dirty=true;
+  if(Lookout.active())Lookout.refresh();
+  if(active==='weather')weatherStatus();
+});
+function displayDetail(){
+  const el=$('#detail'), text=$('#detailText');
+  const {level,loaded,total,errors:missing}=atlas.status();
+  const errors=missing+(dem?.failed()?1:0);
+  const focus=tiled()&&(cam.zoom>=3||selectedCode&&!beyondCenter(cam))&&(total>0||!!v.flight.street);
+  const hide=!focus&&!errors;
+  if(el.hidden!==hide)el.hidden=hide;
+  const show=focus&&!selectedCode&&cam.tilt>89.9&&Math.hypot(cam.tx,cam.ty)<.18&&v.flight.scale<90;
+  const compare=$('#compare');
+  if(compare.hidden===show)compare.hidden=!show;
+  if(show&&+$('#opacity').value!==o.overlay)setOverlay(o.overlay);
+  if(el.hidden)return;
+  $('#retry').hidden=errors===0;
+  const height=v.flight.street?.height??v.flight.alt*MODEL_RADIUS_KM*1000;
+  const heightText=height<10?height.toFixed(1).replace('.',HiveI18n.decimal)+(" "+tr("m")):height<1000?Math.round(height)+(" "+tr("m")):
+      (height/1000).toFixed(1).replace('.',HiveI18n.decimal)+(" "+tr("km"));
+  const msg=errors?tr("Overview map available"):dem?.loading()?tr("Loading terrain…"):loaded<total?(tr("Tiles")+" ")+loaded+' / '+total:
+    gpu&&v.flight.scale>160?(tr("Altitude ≈")+" ")+heightText:
+    gpu&&v.flight.blend>.98?(v.flight.alt<.00055?tr("Near the surface"):v.flight.alt<.0035*o.cloudHeight/100?tr("Cloud altitude"):tr("Above the map"))+'  ·  '+Math.round(cam.zoom)+'×':
+    cam.zoom.toFixed(1).replace('.',HiveI18n.decimal)+(tr("×  ·  Level")+" ")+(level+1);
+  $('#groundShortcut').hidden=!focus||show||!!errors||Math.hypot(cam.tx,cam.ty)>1;
+  $('#lower').hidden=!gpu||errors>0||(show&&innerWidth<771);
+  const urban=renderer?.districts?.current(),district=urban&&renderer.cityStats().roads;
+  const action=v.flight.street||district&&height<12?tr("To the city"):district&&urban.D<2700?tr("Street level"):v.flight.scale>160?(height<12?tr("Ascend"):tr("To the surface")):tr("Descend");
+  if($('#lower').textContent!==action)$('#lower').textContent=action;
+  if(text.textContent!==msg)text.textContent=msg;
+}
+$('#groundShortcut').onclick=()=>Lookout.open('ground',true);
+$('#retry').onclick=()=>{atlas.retry();dem?.retry()};
+$('#cityRetry').onclick=()=>{renderer?.districts?.stop();dirty=true};
+$('#lower').onclick=()=>{
+  if($('#lower').textContent===tr("Street level"))return cityWalk();
+  if($('#lower').textContent===tr("To the city"))return cityVisit(...CityGeo.fromDisk(cam.tx,cam.ty));
+  if($('#lower').textContent===tr("To the surface"))landHere();
+  else if($('#lower').textContent===tr("Ascend")){
+    goal.zoom=innerHeight*12/centralView({...goal,zoom:1}).r;
+    turn(goal.yaw,65);
+  }else descend();
+};
+const compareData=[
+  [tr("Hondius · 1606"),2,805,756,21.5,0],[tr("Bowen · 1747"),8,965,730,21.6,-19],
+  [tr("Thomson · 1814"),6,738,831,7.45,0],[tr("Colton · 1855"),1,655,817,18.8,90],
+  [tr("Stein · 1896"),7,779,799,28,80]
+];
+$('#plateSelect').innerHTML=compareData.map(([n],i)=>'<option value="'+i+'">'+n+'</option>').join('');
+$('#plateSelect').onchange=()=>setOverlay(o.overlay||55);
+function setOverlay(value){
+  o.overlay=value;
+  $('#opacity').value=value;track($('#opacity'));
+  $('#compareMode').setAttribute('aria-pressed',String(value>0));
+  $('#compare output').textContent=value+'%';dirty=true;
+}
+$('#compareMode').onclick=()=>setOverlay(o.overlay?0:56);
+$('#opacity').oninput=e=>setOverlay(+e.target.value);
+function compareChart(ctx,v){
+  if(!o.overlay||$('#compare').hidden)return;
+  const [,id,x,y,unit,angle]=compareData[+$('#plateSelect').value];
+  const img=getPlate(id);
+  if(!img.naturalWidth)return;
+  ctx.save();ctx.translate(v.x,v.y);ctx.scale(1,v.s);ctx.rotate(v.a+angle*RAD);
+  const scale=v.r/(180*unit);
+  ctx.scale(scale,scale);ctx.globalAlpha=o.overlay/100;
+  ctx.beginPath();ctx.arc(0,0,mapList[id][3],0,TAU);ctx.clip();
+  ctx.drawImage(img,-x,-y);ctx.restore();
+}
+// Delay the historical image archive until the visitor needs a plate.
+// The standalone build already embeds maps and thumbnails in classic scripts.
+let plateLoader;
+function loadPlates(){
+  if(typeof maps!=='undefined')return Promise.resolve();
+  return plateLoader??=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.src='maps.js';
+    script.onload=()=>{script.remove();resolve()};
+    script.onerror=()=>{script.remove();plateLoader=null;reject(Error('maps.js'))};
+    document.head.append(script);
+  });
+}
+function getPlate(id){
+  if(!mapImages[id]){
+    const img=new Image();
+    img.onload=()=>dirty=true;
+    mapImages[id]=img;
+    loadPlates().then(()=>img.src=maps[id]).catch(()=>{
+      delete mapImages[id];notice(tr("Couldn’t open the map collection"));setOverlay(0);
+      if(o.map===id){o.map=0;dirty=true}
+    });
+  }
+  return mapImages[id];
+}
+function drawPlate(ctx,id,r){
+  const img=getPlate(id);
+  if(!img.naturalWidth)return;
+  const [,x,y,size]=mapList[id];
+  ctx.save();ctx.beginPath();ctx.arc(0,0,r,0,TAU);ctx.clip();
+  ctx.drawImage(img,x-size,y-size,size*2,size*2,-r,-r,r*2,r*2);
+  ctx.restore();
+}
+function mapsOnDisk(ctx,v){
+  if(o.map){
+    ctx.save();ctx.translate(v.x,v.y);ctx.scale(1,v.s);ctx.rotate(v.a);
+    drawPlate(ctx,o.map,v.r);
+    ctx.restore();
+  }
+  compareChart(ctx,v);
+}
+// Camera coordinates are CSS pixels. A restored 2D context starts at
+// identity, even if the canvas size and the device pixel ratio never changed.
+function beginOverlay(context,width,height){
+  const {canvas}=context;
+  context.resetTransform();
+  context.clearRect(0,0,canvas.width,canvas.height);
+  context.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
+}
+function resize(){
+  if(innerWidth<2||innerHeight<2)return;
+  if(ready&&mode==="3d"&&goal.zoom<=1&&(goal.tilt===23||goal.tilt===39))goal.tilt=startingTilt();
+  dpr=Math.min(devicePixelRatio,2,Math.sqrt(2950000/(innerWidth*innerHeight)));
+  for(const canvas of [stars,front]){
+    canvas.width=Math.round(innerWidth*dpr);canvas.height=Math.round(innerHeight*dpr);
+  }
+  starfield(stars);
+  resolution();dirty=true;
+}
+let activeDraw=false;
+const pacing=framePacer(),fadeDetail=detailFade();
+let fenceBlocked=false,emptyFront=false,refining=false;
+// A short settle interval keeps the full terrain LOD at one sample per CSS
+// pixel between gestures. Supersample only when the camera actually rests.
+// This avoids queuing multiple 3 MP frames just as another flight begins.
+let settle=0,settling=false;
+function settleResolution(afterFlight=false){
+  clearTimeout(settle);
+  settling=gpu&&(afterFlight||dpr>1&&o.quality<=1);
+  if(settling)settle=setTimeout(()=>{
+    if(activeDraw||!ready){settling=false;return}
+    refining=reduced||renderer.keepsFrame?'restore':'capture';dirty=true;
+  },afterFlight?165:900);
+}
+function resolution(capture=false){
+  const refine=settling&&!capture&&o.quality<=1;
+  // Avoid reducing a wide display to a tiny stretched preview. Keep
+  // adaptive pacing on small windows and cap the extra GPU work on 4K.
+  const floor=Math.min(410000,innerWidth*innerHeight*.245);
+  const cap=activeDraw&&!capture?Math.max(floor,pacing.pixels):refine?1100000:4000000;
+  const density=Math.min(refine?Math.min(1,dpr*o.quality):dpr*o.quality,Math.sqrt(cap/(innerWidth*innerHeight)));
+  const w=Math.max(1,Math.round(innerWidth*density)),h=Math.max(1,Math.round(innerHeight*density));
+  if(earth.width!==w||earth.height!==h){earth.width=w;earth.height=h}
+
+}
+// Cache layout across all camera evaluations in the same viewport.
+let layout;
+function resetLayout(){layout=null;dirty=true}
+if(typeof ResizeObserver!=='undefined'){
+  const watch=new ResizeObserver(resetLayout);
+  for(const name of ['#modes','.clock','.lookTools'])if($(name))watch.observe($(name));
+}
+window.addEventListener('resize',resetLayout);
+function getView(camera=cam){
+  const w=innerWidth,h=innerHeight,mobile=w<=770&&h>550, short=h<=550;
+  const observing=Lookout.flat();
+  if(!layout||layout.w!==w||layout.h!==h||layout.observing!==observing){
+    const top=observing?(w<=940&&!short?189:short?51:85):mobile?Math.min(h*.25,190):short?56:$('#modes').getBoundingClientRect().bottom+18;
+    const bottom=observing?h-$('.lookTools').getBoundingClientRect().top+6:mobile?Math.min(h*.30,213):h-$('.clock').getBoundingClientRect().top+(short?5:12);
+    layout={w,h,observing,top,bottom};
+  }
+  const {top,bottom}=layout;
+  const c=Math.cos(camera.tilt*RAD),s=Math.sin(camera.tilt*RAD);
+  const ratio=o.outer?OUTER_RATIO:1;
+  const upper=Math.max(s,ratio*Math.hypot(s*o.radius/100,c*o.domeKm/MODEL_RADIUS_KM)),lower=s;
+  const room=Math.max(138,h-top-bottom);
+  const capacity=Math.max(144,w-(mobile?10:short?120:170))*.5/Math.max(1,o.radius*ratio/100);
+  // Keep the eye on one orbit when tilting around the basin. Previously
+  // the radius changed by up to 2.5× as a function of camera pitch.
+  const field=o.outer&&o.hive?1-ease01((camera.zoom-.4)/.6):0;
+  const framing=room/Math.max(1.05,upper+lower);
+  const base=.96*Math.min(capacity,framing+(room/1.49-framing)*field);
+  const entry=o.hive&&o.outer?1-ease01((camera.zoom-.093)/.14):0;
+  const y=(top+h-bottom)/2+(upper-lower)*base/2+entry*(base*camera.zoom*3.60*c-(mobile?27:0));
+  return viewFrame(camera,base,ratio,w/2,y,s,c);
+}
+function render(){
+  if(Lookout.active()&&!Lookout.flat()){
+    $('#cityCredit').hidden=true;renderer?.districts?.stop();dirty=false;Lookout.draw();return;
+  }
+  if(!renderer.quick)meteo.follow(time,playing?speed:0);
+  wide=getView();wide.zoom=cam.zoom;v={...wide,adjusted:tiled(),r:wide.r*(o.outer?OUTER_RATIO:1)};
+  const sky=Sky.at(time);
+  const d=earth.width/innerWidth;
+  o.moving=activeDraw||settling;
+  o.lowMotion=o.moving&&pacing.preview;
+  o.cloudShift=cloudShift;
+  o.fogTime=mistClock;o.waveTime=elapsed;
+  if(stars.chart!==!o.outer)starfield(stars);
+  const opacity=String(o.stars/100);
+  if(stars.style.opacity!==opacity)stars.style.opacity=opacity;
+  const clearOnly=gpu&&o.outer&&o.hive&&cam.zoom<=Hive.passage.overlay&&!o.map&&!o.overlay&&!Lookout.flat();
+  if(!clearOnly||!emptyFront)beginOverlay(ctx,innerWidth,innerHeight);
+  emptyFront=clearOnly;
+  if(renderer.quick)streetFrame(v);
+  if(renderer.quick&&v.flight.street){
+    displayDetail();displayHive();bodies={};
+    renderer(v,o,sky);cityHud(v);
+    $('#dial').style.transform='rotate('+cam.yaw+'deg)';
+    if(active==='settings')syncCamera();
+    dirty=false;return;
+  }
+  if(renderer.quick){
+    // Keep the last frame visible until the terrain program is ready.
+    ready=false;renderer.release();notice(tr("Loading terrain…"));
+    start(false,true).catch(showLoadError);return;
+  }
+
+  const destination=gpu&&v.adjusted&&selectedCode?(activeDraw?centralView(goal):v):null;
+  if(gpu){atlas.prefetch(destination);dem?.prefetch(destination)}
+  if(o.borders&&destination?.adjusted&&destination.r>1000&&destination.flight.scale<150)prepareCountryPaths();
+  if(dem?.update(v)){
+    // The GPU now sees a different height patch. Re-anchor the eye in
+    // this same frame, even when the clock is paused and no input follows.
+    wide=getView();wide.zoom=cam.zoom;
+    v={...wide,adjusted:tiled(),r:wide.r*(o.outer?OUTER_RATIO:1)};
+  }
+  // The new DEM may have replaced the entire flight record this frame.
+  streetFrame(v);
+  // Near Earth, stop submitting the cavern and all neighbouring worlds.
+  const hiveFade=o.outer&&o.hive ? 1-ease01((cam.zoom-.35)/.49) : 0;
+  const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive&&!o.map};
+  renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&goal.zoom<.85);
+  // The resident 1152px chart already exceeds the projected central disk.
+  // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
+  // The resident plate covers four radii in 1536–2048 texels.
+  // During flight skip redundant mosaic uploads. At rest the atlas refines
+  // individual channels and local details under the still camera.
+  const resident=gpu&&o.outer&&o.moving&&wide.r*d<=384;
+  const useTiles=!resident&&(!scene.hive||(gpu?wide.r*d>111:cam.zoom>.17));
+  const mosaic=atlas.update(v,tiled()&&useTiles,earth,renderer,o.lost,
+    o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,o.moving);
+  displayDetail();
+  displayHive();
+  renderer({...wide,x:wide.x*d,y:wide.y*d,r:wide.r*d,zoom:cam.zoom},scene,sky,mosaic);
+  if(clearOnly){
+    bodies={};
+    cityHud(v);
+    $('#dial').style.transform='rotate('+cam.yaw+'deg)';
+    if(active==='settings')syncCamera();
+    if(active==='observer')observations(sky);
+    dirty=false;return;
+  }
+  // Retire the sky layer as the camera passes into the central dome.
+  const under=ease01((v.flight.scale-.52)/.31);
+  const below=v.flight.scale>.94;
+  // The glass is a shared canvas overlay, including in the 2D fallback.
+  const close=tiled()&&under>0;
+  // Let details on the central map recede as the surrounding cells appear.
+  const detail=o.outer&&o.hive?ease01((cam.zoom-Hive.passage.overlay)/.38):1;
+  // Canvas has no access to the GL depth buffer. Restrict its chart and
+  // lights to the part of the basin already clear of foreground rock.
+  if(scene.hive){
+    ctx.save();ctx.beginPath();
+    ringPath(ctx,v,Hive.passage.clear/OUTER_RATIO);ctx.clip();
+  }
+  const skyLayer=detail===1?o:{...o,labels:false,marker:false,cities:false,orbits:false,grid:false,
+    opacity:o.opacity*detail,atmosphere:o.atmosphere*detail,
+    sunSize:o.sunSize*detail,moonSize:o.moonSize*detail,bloom:o.bloom*detail};
+  // Keep the familiar close Earth discs. From outside, their bloom
+  // must fit inside the little terrestrial dome.
+  const approach=scene.homeSky?1-ease01((cam.zoom-1.18)/1.52):0;
+  const discs=approach?{...skyLayer,bloom:skyLayer.bloom*(1-.59*approach),
+    sunSize:skyLayer.sunSize*(1-.25*approach),moonSize:skyLayer.moonSize*(1-.19*approach)}:skyLayer;
+  if(detail>0){
+    ctx.save();ctx.globalAlpha=detail;
+    outerFeatures(ctx,v,skyLayer,time);ctx.restore();
+  }
+  if(detail>0&&(!close||under<1)){
+    atmosphere(ctx,v,close?{...o,opacity:o.opacity*(1-under),atmosphere:o.atmosphere*(1-under)}:skyLayer);
+  }
+  if(o.map||o.overlay)paintPlane(ctx,v,mapsOnDisk);
+  drawCountries(ctx,v,o,detail===1?selectedCode:null);
+  bodies=detail===0?{}:foreground(ctx,v,close?{...discs,dome:under<1&&o.dome,opacity:o.opacity*(1-under),sun:!below&&o.sun,moon:!below&&o.moon,orbits:!below&&o.orbits}:discs,sky,moon,elapsed,time);
+  if(scene.hive)ctx.restore();
+  cityHud(v);
+  $('#dial').style.transform='rotate('+cam.yaw+'deg)';
+  if(Lookout.flat())Lookout.draw();
+  if(active==='observer')observations(sky);
+  if(active==='settings')syncCamera();
+  dirty=false;
+}
+let lastClock;
+function clock(){
+  const second=Math.floor(time/1000);
+  if(lastClock===second&&!seeking)return;
+  lastClock=seeking?null:second;
+  const dt=new Date(time);
+  const str=[dt.getUTCHours(),dt.getUTCMinutes(),dt.getUTCSeconds()].map(fmt).join(':');
+  if($('#time').textContent!==str)$('#time').textContent=str;
+  if(prevDate!==Math.floor(time/DAY)){
+    prevDate=Math.floor(time/DAY);$('#dateText').textContent=dayFormat.format(dt).replace(/ г\.$/,'');
+  }
+  if(!seeking){
+    scrub.value=Math.floor((time-prevDate*DAY)/1000);
+    scrub.setAttribute('aria-valuetext',str+' UTC');track(scrub);
+  }
+}
+function setTime(ms,auto=false){
+  if(!auto)realtime=false;
+  const bounded=clamp(ms,Date.UTC(1410,0,1),Date.UTC(2101,0,1)-1);
+  if(bounded!==ms)play(false);
+  time=bounded;
+  const delta=time-lastCloudTime;
+  if(Math.abs(delta)<3600000)o.airtime=(o.airtime+delta*.001*o.wind/100)%2400;
+  cloudShift=(cloudShift+delta/DAY*o.wind/500)%1;
+  lastCloudTime=time;dirty=true;
+}
+function tick(t){
+  if(!ready)return;
+  if(!innerWidth||!innerHeight){last=t;requestAnimationFrame(tick);return}
+  if(Telescope.active()){last=t;requestAnimationFrame(tick);return}
+  if(Lookout.active()&&!Lookout.flat()){
+    const step=Math.max(0,(t-(last||t))/1000);
+    if(!document.hidden&&(dirty||playing&&step>=Math.max(.049,.5/Math.max(1,Math.abs(speed))))){
+      if(playing&&!seeking)setTime(realtime?Date.now():time+Math.min(1,step)*speed*1000,true);
+      last=t;render();clock();
+      if(active==='observer')observations(Sky.at(time));
+    }
+    if(document.hidden||!playing)last=t;
+    requestAnimationFrame(tick);return;
+  }
+  if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!activeDraw)){last=t;requestAnimationFrame(tick);return}
+  // Do not queue expensive uploads behind an unfinished GPU frame.
+  if(renderer.busy?.()){fenceBlocked=true;return requestAnimationFrame(tick)}
+  if(!last)last=t;
+  const dt=Math.min(1,(t-last)/1000);
+  const moving=cameraMoving();
+  const currents=gpu&&(o.waves>0&&cam.zoom>30||
+    o.ocean&&o.outer&&o.hive&&o.waves>0&&cam.zoom<.415||
+    o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40&&!o.map);
+  const fps=(moving||pointers.size||dirty||o.spin)?60:Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
+  if(dt>=1/fps-.001||dirty||moving){
+
+    const interactive=gpu&&(moving||pointers.size>0||!!o.spin);
+    if(activeDraw!==interactive){
+      activeDraw=interactive;pacing.begin();
+      refining=false;fadeDetail.cancel();
+      if(!interactive)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
+      document.body.classList.toggle('travelling',activeDraw);
+      if(interactive)resolution();
+      // The final camera pose was already submitted on the last moving
+      // frame. Keep that image until refinement unless the clock advances.
+      if(interactive)dirty=true;
+    }
+    else if(interactive&&pacing.update(dt*1000,fenceBlocked))resolution();
+    fenceBlocked=false;
+    last=t;
+    if(playing&&!seeking){
+      elapsed+=dt;mistClock+=dt*o.wind*.01;setTime(realtime?Date.now():time+dt*speed*1000,true);
+    }
+    if(o.spin&&!pointers.size)turn(goal.yaw+dt*o.spin,goal.tilt);
+    if(moving||o.spin)advanceCamera(dt);
+    if(dirty||moving){
+      if(refining&&!interactive){
+        if(refining==='capture'){
+          // A transient back buffer must be copied in the frame that
+          // draws it. Let the next RAF handle the full resolution.
+          render();
+          if(ready){fadeDetail.hold(earth);refining='restore';dirty=true}
+        }else{
+          if(!reduced&&renderer.keepsFrame)fadeDetail.hold(earth);
+          settling=refining=false;
+          resolution();render();
+          if(ready)fadeDetail.reveal(renderer.lastFrameReady?.());
+        }
+      }else render();
+      clock();
+    }
+  }
+  requestAnimationFrame(tick);
+}
+function play(flag){
+  dirty=true;
+  if(!flag)realtime=false;
+  playing=flag;
+  $('#play').innerHTML=icon(flag?'pause':'play');
+  $('#play').setAttribute('aria-label',flag?tr("Pause"):tr("Play"));
+  $('#tip').hidden=true;
+}
+function setSpeed(n){
+  if(n!==1)realtime=false;
+  speed=n;$('#speed span').textContent=n+'×';
+}
+function selectMode(name,reset=false){
+  selectedCode=null;mode=name;
+  if(o.beltSky&&(name==='3d'||name==='side'||name==='hive')){
+    Object.assign(o,o.beltSky);
+    delete o.beltSky;
+  }
+  if(reset){goal={...initialCamera,yaw:nearestYaw(initialCamera.yaw,cam.yaw)};o.spin=0}
+  if(name!=='north')setOverlay(0);
+  if(name==='hive'){
+    if(!o.outer&&!o.dome&&!o.sun&&!o.moon&&tiled()){
+      for(const k of ['dome','sun','moon','labels','orbits','shading'])o[k]=defaults[k];
+    }
+    Object.assign(o,{atlas:true,map:0,outer:true,hive:true,expanded:true,marker:false,spin:0});
+    Object.assign(goal,{tx:0,ty:0,yaw:nearestYaw(0,cam.yaw),tilt:54,zoom:.067});
+  }
+  if(name==='north'){
+    
+    Object.assign(o,{atlas:true,map:0,spin:0,marker:false,polarNames:true});
+    Object.assign(goal,{zoom:1,tx:0,ty:0,yaw:0,tilt:90});
+    const diameter=.105*getView(goal).r*(o.outer?OUTER_RATIO:1);
+    const fit=Math.min((innerWidth-(innerWidth<=770?42:168))*.91,
+      (innerHeight-(innerHeight<551?134:innerWidth<=770?399:231))*.88);
+    goal.zoom=clamp(Math.max(148,fit)/diameter,5,maxZoom());
+    setOverlay(0);
+  }
+  const angle={'3d':startingTilt(),top:90,side:7}[name];
+  if(angle)Object.assign(goal,{tilt:angle,zoom:1,tx:0,ty:0});
+  all('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===name)));
+  dirty=true;
+}
+function centralMap(){
+  
+  Object.assign(o,{outer:false,atlas:true,map:0,marker:false,spin:0,orbits:false,dome:false,
+    labels:false,sun:false,moon:false,shading:false});
+  selectMode('top',true);goal.yaw=0;
+}
+function beyondCenter(camera){
+  return o.outer&&o.hive&&(camera.zoom<.69);
+}
+function matchMode(){
+  const m=beyondCenter(goal)?'hive':goal.tilt>89?(!selectedCode&&tiled()&&goal.zoom>=10&&Math.hypot(goal.tx,goal.ty)<.205?'north':'top'):goal.tilt<=8?'side':'3d';
+  if(mode!==m){mode=m;all('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===m)))}
+}
+function visitIce(){
+  Object.assign(o,{outer:true,atlas:true,map:0,expanded:true,spin:0,marker:false});
+  selectMode('top');
+  const radius=centralView(goal).r;
+  // Match the Antarctic coast in the 107× reference view. Fit both shores
+  // on narrow screens and approach over the shortest angle.
+  const zoom=clamp(Math.min(107,innerWidth*5.4/radius),1,maxZoom());
+  Object.assign(goal,{zoom,tx:innerWidth<700?-.985:-.966,ty:0,
+                     yaw:cam.yaw+wrapX((-12-cam.yaw)/180)*180});
+  matchMode();dirty=true;
+}
+function visitHive(){selectMode('hive')}
+function enterHive(){
+  Object.assign(goal,{tx:0,ty:0,zoom:.224,tilt:44});
+  matchMode();dirty=true;
+}
+function displayHive(){
+  const nav=$('#hiveNav');
+  const hidden=!beyondCenter(cam)||!$('#detail').hidden;
+  if(nav.hidden!==hidden)nav.hidden=hidden;
+  if(nav.hidden)return;
+  const label=goal.zoom<.14?tr("Fly inside"):tr("To exit");
+  if($('#worldName').textContent!==label)$('#worldName').textContent=label;
+}
+$('#worldPrev').onclick=()=>turn(goal.yaw-30,goal.tilt);
+$('#worldNext').onclick=()=>turn(goal.yaw+30,goal.tilt);
+$('#worldName').onclick=()=>{
+  if(goal.zoom<.14)enterHive();
+  else{Object.assign(goal,{zoom:.067,tilt:54,tx:0,ty:0});matchMode();dirty=true}
+};
+$('#worldHome').onclick=()=>{homeView();stage.focus({preventScroll:true})};
+
+let lastWorldTap=-Infinity;
+function pickWorld(x,y){
+  if(!beyondCenter(cam))return false;
+  const hit=screenToDisk(v,x,y);
+  if(!hit)return false;
+  const [u,w]=Hive.unbend(hit[0]*OUTER_RATIO,hit[1]*OUTER_RATIO,v);
+  if(Math.hypot(u,w)>9)return false;
+  lastWorldTap=performance.now();
+  if(cam.zoom<.14)enterHive();
+  else if(Math.hypot(u,w)<1.5)homeView();
+  else{
+    const cell=Hive.nearest(u,w);
+    Object.assign(goal,{tx:cell.x/OUTER_RATIO,ty:cell.y/OUTER_RATIO,zoom:.26});
+    constrain();matchMode();dirty=true;
+  }
+  return true;
+}
+const pointers=new Map();
+let moved=false,drag=false,hiveGesture=null;
+function point(e){return {x:e.clientX,y:e.clientY}}
+stage.onpointerdown=e=>{
+  stage.setPointerCapture(e.pointerId);
+  const panDefault=!onStreet()&&goal.zoom>1.1&&(mode==='top'||mode==='north'||goal.zoom>2.2);
+  moved=pointers.size>0;drag=panDefault?!(e.shiftKey||e.altKey||e.button===2):e.shiftKey||e.button===2;
+  pointers.set(e.pointerId,point(e));$('#tip').hidden=true;
+  hiveGesture=pointers.size===2&&o.outer&&o.hive&&goal.zoom<.84?
+    {...pinch(),pose:{...goal},twist:0}:null;
+};
+function pinch(){
+  const [a,b]=pointers.values();
+  return {a:Math.atan2(a.y-b.y,a.x-b.x),d:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y)),x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+}
+stage.onpointermove=e=>{
+  if(!pointers.has(e.pointerId)||!v)return;
+  const old=pointers.get(e.pointerId),dx=e.clientX-old.x,dy=e.clientY-old.y;
+  if(!moved&&Math.hypot(dx,dy)<3)return;
+  moved=true;
+  const p=pointers.size===2?pinch():null;
+  pointers.set(e.pointerId,point(e));
+  if(p&&hiveGesture){
+    // Pointer events arrive one finger at a time. Measure from the start
+    // of the gesture so that spreading fingers cannot walk the orbit away.
+    const q=pinch(),start=hiveGesture;
+    start.twist+=wrapX((q.a-p.a)/Math.PI)*180;
+    Object.assign(goal,start.pose);
+    zoom(q.d/start.d);
+    const move=1-ease01((Math.abs(q.d-start.d)-4)/16);
+    const x=(q.x-start.x)*move,y=(q.y-start.y)*move;
+    const vertical=Math.abs(y)>Math.abs(x);
+    turn(goal.yaw+start.twist,goal.tilt+(vertical?y*.32:0));
+    if(!vertical&&move)pan(x,y);
+  }else if(p){
+    const q=pinch();zoom(q.d/p.d,p.x,p.y);
+    turn(goal.yaw+wrapX((q.a-p.a)/Math.PI)*180,goal.tilt);
+    if(Math.abs(q.y-p.y)>Math.abs(q.x-p.x)&&Math.abs(q.d-p.d)<6)turn(goal.yaw,goal.tilt+(q.y-p.y)*.32);
+    else pan(q.x-p.x,q.y-p.y);
+  }else if(drag){
+    pan(dx,dy);
+  }else{
+    turn(goal.yaw-dx*150/Math.max(360,innerWidth*.65),goal.tilt+dy*90/Math.max(320,innerHeight*.66));
+  }
+  dirty=true;
+};
+stage.onpointercancel=stage.onlostpointercapture=e=>{pointers.delete(e.pointerId);hiveGesture=null;dirty=true};
+stage.onpointerup=e=>{
+  pointers.delete(e.pointerId);hiveGesture=null;
+  if(!v||moved||e.button!==0)return;
+  const {x,y}=point(e);
+  if(Lookout.flat()){
+    if(active){closePanel(false);return}
+    const pos=pickPoint(v,x,y);
+    if(pos){Object.assign(o,pos,{marker:true});dirty=true}
+    return;
+  }
+  if(active&&active!=='observer'){closePanel(false);return}
+  if(pickWorld(x,y))return;
+  if(Object.values(bodies).some(([cx,cy,r])=>Math.hypot(x-cx,y-cy)<Math.max(20,r+5))){
+    showPanel('celestial');return;
+  }
+  const geo=pickPoint(v,x,y);
+  const outerHit=!geo&&o.outer&&screenToDisk(v,x,y,true);
+  if(outerHit&&Math.hypot(...outerHit)*OUTER_RATIO<=1){
+    o.realmLabels=!o.realmLabels;dirty=true;
+    if(active)closePanel(false);
+    notice(o.realmLabels?tr("Land names shown"):tr("Land names hidden"));return;
+  }
+  if(geo&&!o.map){
+    Object.assign(o,geo,{marker:true});showPanel('observer');dirty=true;
+  }else if(geo){showPanel('layers')}
+  else closePanel(false);
+};
+stage.oncontextmenu=e=>e.preventDefault();
+stage.ondblclick=e=>{
+  if(!tiled()||performance.now()-lastWorldTap<450)return;
+  closePanel(false);o.marker=false;zoom(2,e.clientX,e.clientY);
+};
+stage.addEventListener('wheel',e=>{
+  if(e.ctrlKey&&Math.abs(e.deltaY)>60)return;
+  e.preventDefault();zoom(Math.exp(-clamp(e.deltaY,-240,240)*.0016),e.clientX,e.clientY);
+},{passive:false});
+let seeking=false,seekDay;
+scrub.onpointerdown=()=>{seeking=true;seekDay=Math.floor(time/DAY)*DAY};
+scrub.oninput=()=>{
+  const seconds=Math.min(+scrub.value,86399);
+  setTime((seeking?seekDay:Math.floor(time/DAY)*DAY)+seconds*1000);
+  track(scrub);
+};
+function endSeek(){seeking=false;dirty=true}
+scrub.onchange=endSeek;scrub.onpointerup=endSeek;scrub.onpointercancel=endSeek;
+function track(el){el.style.setProperty('--pos',(el.value-el.min)*100/(el.max-el.min)+'%')}
+$('#ticks').innerHTML='<i></i>'.repeat(97);
+$('#prev').onclick=()=>setTime(time-3600000);
+$('#next').onclick=()=>setTime(time+3600000);
+$('#play').onclick=()=>play(!playing);
+$('#plus').onclick=()=>zoom(1.25);
+$('#minus').onclick=()=>zoom(.8);
+$('#compass').onclick=()=>{o.spin=0;turn(360*Math.round(goal.yaw/360),goal.tilt)};
+function homeView(){
+  if(!o.dome&&!o.sun&&!o.moon&&!o.outer&&tiled()){
+    for(const k of ['outer','dome','sun','moon','labels','orbits','shading'])o[k]=defaults[k];
+  }
+  selectMode('3d',true);
+}
+$('#resetView').onclick=homeView;
+function angleButton(name){
+  closePanel(false);
+  // An angle change in the hive must not send the viewer through the
+  // water to the map. Retain the orbit target, distance and current yaw.
+  const tilt={'3d':54,top:90,side:23}[name];
+  if(tilt&&beyondCenter(goal)){
+    turn(goal.yaw,tilt);
+    mode=name;
+    all('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===name)));
+  }else selectMode(name);
+}
+all('[data-mode]').forEach(b=>b.onclick=()=>angleButton(b.dataset.mode));
+function now(){setTime(Date.now());setSpeed(1);play(true);realtime=true;closePanel(false);notice(tr("Time set to current UTC"))}
+$('#now').onclick=now;
+function notice(message){
+  $('#message').textContent=message;$('#message').hidden=false;
+  clearTimeout(notice.timer);notice.timer=setTimeout(()=>$('#message').hidden=true,2600);
+}
+$('#fullscreen').onclick=async()=>{
+  try{
+    if(document.fullscreenElement)await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  }catch{notice(tr("This browser doesn’t support full screen"))}
+};
+document.onfullscreenchange=()=>{
+  $('#fullscreen').innerHTML=icon(document.fullscreenElement?'shrink':'expand');
+  $('#fullscreen').setAttribute('aria-label',document.fullscreenElement?tr("Exit full screen"):tr("Full screen"));
+};
+$('#photo').onclick=()=>{
+  if(!ready)return;
+  refining=false;fadeDetail.cancel();
+  if(activeDraw||settling){activeDraw=false;settling=false;clearTimeout(settle);document.body.classList.remove('travelling');resolution(true)}
+  const queue=atlas.status();
+  if(dem?.loading()){notice(tr("Wait for the terrain to load"));return}
+  if(tiled()&&queue.loaded+queue.errors<queue.total){notice(tr("Wait for the tiles to load"));return}
+  const shot=layer(front.width,front.height);
+  render();shot.fillStyle='#030814';shot.fillRect(0,0,front.width,front.height);
+  for(const canvas of [stars,earth,front]){
+    shot.globalAlpha=canvas===stars?o.stars/100:1;
+    shot.drawImage(canvas,0,0,front.width,front.height);
+  }
+  const credit=[];
+  if(renderer.districts?.current())credit.push('OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · Mapzen Terrain Tiles');
+  const weather=renderer.districts?.current()?.weather;
+  if(weather?.status==='ready'&&o.clouds){
+    credit.push('Open-Meteo · '+new Date(weather.time).toISOString().slice(0,16).replace('T',' ')+' UTC · '+weather.temp+(" "+tr("°C · Cloud cover")+" ")+weather.cloud+'%');
+  }else if(o.clouds&&!o.map){
+    const m=meteo.state();
+    if(m.sat&&m.valid)credit.push('Contains modified EUMETSAT data · Matt Eason');
+    credit.push(m.forecast?'NOAA GFS · '+new Date(m.forecast.time).toISOString().slice(0,16).replace('T',' ')+' UTC'+
+      (m.valid?'':(" "+tr("· previous forecast"))):tr("Simulated clouds"));
+  }
+  shot.font='12px sans-serif';shot.fillStyle='#fff';shot.shadowColor='#000';shot.shadowBlur=5;
+  credit.forEach((s,i)=>shot.fillText(s,12,front.height-12-16*i,front.width-24));
+  shot.canvas.toBlob(blob=>{
+    if(!blob){notice(tr("Couldn’t create snapshot"));return}
+    const link=document.createElement('a');link.href=URL.createObjectURL(blob);
+    link.download='HiveMap-'+new Date(time).toISOString().slice(0,19).replaceAll(':','-')+'.png';
+    link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);
+    notice(tr("Map snapshot created"));
+  });
+};
+
+const captions={orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Mysterious lands"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About Hive Map"),date:tr("Date and time"),speed:tr("Playback speed")};
+function checkbox(key,text){
+  return '<label>'+text+'<input type="checkbox" role="switch" data-key="'+key+'" '+(o[key]?'checked':'')+'></label>';
+}
+function range(key,text,min,max,unit='%',step=1){
+  const n=Number((camValue(key)??o[key]).toFixed(2));
+  return '<label class="range"><span class="value">'+text+'<output data-unit="'+unit+'">'+rangeText(n,unit)+'</output></span><input aria-label="'+text+'" type="range" min="'+min+'" max="'+max+'" step="'+step+'" value="'+n+'" data-key="'+key+'"></label>';
+}
+function zoomInput(){
+  const v=clamp(goal.zoom,minZoom(),maxZoom());
+  return ("<label class=\"range\">"+"<span class=\"value\">"+tr("Scale")+"<output data-unit=\"×\">")+Number(v.toFixed(2))+("×"+"</output>"+"</span>"+"<input aria-label=\""+tr("Scale")+"\" type=\"range\" min=\"")+Math.log2(minZoom())+'" max="'+Math.log2(maxZoom())+'" step="any" value="'+Math.log2(v)+'" data-key="zoom"></label>';
+}
+function camValue(key){
+  return key==='yaw'?((goal.yaw%360+540)%360-180):['tilt','zoom'].includes(key)?goal[key]:null;
+}
+function control(cmd,label,className=''){
+  return '<button data-do="'+cmd+'" class="'+className+'">'+label+'</button>';
+}
+const options=items=>'<div class="options">'+items.join('')+'</div>';
+function rangeText(n,unit){
+  return (unit===(" "+tr("km"))?Math.round(n).toLocaleString(HiveI18n.language):Number(Number(n).toFixed(2)))+unit;
+}
+function camRead(input,n){
+  const output=input.parentElement.querySelector('output');
+  output.textContent=rangeText(n,output.dataset.unit);input.setAttribute("aria-valuetext",output.textContent);track(input);
+}
+function syncCamera(){
+  for(const key of ['yaw','tilt','zoom']){
+    const el=fields.querySelector('[data-key='+key+']');
+    if(el&&document.activeElement!==el){
+      el.value=key==='zoom'?Math.log2(goal.zoom):camValue(key);camRead(el,camValue(key));
+    }
+  }
+}
+function observations(sky){
+  const d=$('#obResult');if(!d)return;
+  const result=['sun','moon'].map(k=>{
+    const pos=Sky.observe(sky[k],o.lat,o.lon);
+    return '<h3>'+(k==='sun'?tr("Sun"):tr("Moon"))+("</h3>"+tr("Azimuth")+" ")+pos.az.toFixed(1)+(tr("° · Altitude")+" ")+pos.alt.toFixed(1)+'°';
+  }).join('');
+  if(d.innerHTML!==result)d.innerHTML=result;
+}
+function localScaleReport(){
+  const place=NATIONS.find(n=>n.code===selectedCode);
+  const {lat,lon,name}=place||{lat:o.lat,lon:o.lon,name:tr("Observation point")};
+  if(Math.abs(lat)>89.98||place?.code==='ATA')return '';
+  const {east,north,area}=Carto.localScale(lat,lon);
+  const ratio=n=>n.toLocaleString(HiveI18n.language,{minimumFractionDigits:2,maximumFractionDigits:3})+'×';
+  return ("<h3>"+tr("Local scale")+"</h3>"+"<p>")+name+' · '+lat.toFixed(2)+'°, '+lon.toFixed(2)+("°"+"<br>"+tr("Along the parallel")+" ")+ratio(east)+(" "+tr("· along the meridian")+" ")+ratio(north)+("<br>"+tr("By area")+" ")+ratio(area)+("</p>"+"<p class=\"source\">"+tr("1× is the original scale. These factors describe the area around the selected point on the flat map.")+"</p>");
+}
+function areaPanel(){
+  const codes=selectedCode&&selectedCode!=='ATA'&&AREAS[selectedCode]?[selectedCode,'AFR','RUS','GRL']:['AFR','RUS','GRL'];
+  return [...new Set(codes)].map(code=>{
+    const a=AREAS[code].geodetic;
+    const label=code==='AFR'?tr("Africa"):NATIONS.find(n=>n.code===code).name;
+    return '<div class="areaRow"><span>'+label+'</span><b>'+a.toLocaleString(HiveI18n.language)+(" "+tr("km²")+"</b>"+"<i style=\"width:")+100*a/AREAS.AFR.geodetic+'%"></i></div>';
+  }).join('');
+}
+function panelContent(page){
+  switch(page){
+    case 'countries':return cityInputs()+
+      '<div id="results"></div>'+control('central',icon('map')+(" "+tr("Entire central map")),'chosen')+checkbox('borders',tr("Borders"))+checkbox('names',tr("Country names"))+
+      (gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):("<p>"+tr("Flight requires WebGL 2. You can still use the 2D view.")+"</p>"))+
+      ("<p>"+tr("Drag to move the map. Hold Shift or the right mouse button to look around the terrain.")+"</p>")+
+      ("<h3>"+tr("Areas within outlines")+"</h3>")+areaPanel()+localScaleReport()+
+      ("<p class=\"source\">"+tr("Natural Earth · Areas are approximate. The top view shows all countries at the same area scale. The comparison excludes the ice ring and fictional lands.")+"</p>");
+    case 'weather':return '<div id="weatherReport" role="status"></div>'+control('refreshWx',tr("Refresh data"))+
+      checkbox('live',tr("Auto-refresh every 3 hours"))+'<hr>'+range('clouds',tr("Cloud opacity"),0,100)+
+      range('cloudHeight',tr("Layer altitude"),0,220)+range('wind',tr("Wind speed"),-200,200)+
+      (gpu?checkbox('volume',tr("Volumetric lighting")):("<p>"+tr("Canvas 2D · flat cloud layer")+"</p>"))+
+      ("<p>"+tr("The forecast covers the central dome. If data is missing, clouds are based on a previous forecast from the last 72 hours or simulated. Outer clouds and the vortex are simulated separately.")+"</p>")+
+      '<p class="source"><a href="https://clouds.matteason.co.uk/" target="_blank" rel="noopener">Matt Eason</a> · Contains modified EUMETSAT data · <a href="https://registry.opendata.aws/noaa-gfs-bdp-pds/" target="_blank" rel="noopener">NOAA GFS</a></p>';
+    case 'belt':return control('ocean',icon('horizon')+(" "+tr("Both rings from above")),'chosen')+
+      ("<p>"+tr("Select a fictional land to zoom in on it.")+"</p>")+
+      rimGroups.map(({title,places})=>'<h3>'+title+'</h3>'+
+        options(places.map(place=>control('rim-'+rimPlaces.indexOf(place),place[0])))).join('')+
+      control('back',tr("Back to map layers"));
+    case 'rare':return ("<p>"+tr("Select a land to visit. The islands were reconstructed from engravings and travelers’ accounts. Their coordinates are approximate.")+"</p>")+
+      rareIslands.map((island,i)=>control('island-'+i,island.name)+'<p>'+island.source+'</p>').join('')+control('back',tr("Back to map layers"));
+    case 'layers':return control('central',icon('map')+(" "+tr("Entire central map")),!o.outer&&tiled()?'chosen':'')+control('belt',icon('horizon')+(" "+tr("Lands beyond the ice")),o.outer&&o.expanded&&tiled()&&mode!=='hive'?'chosen':'')+
+      control('hive',icon('hive')+(" "+tr("Hive of worlds")),mode==='hive'?'chosen':'')+
+      control('north',icon('mountain')+tr("Mercator’s four lands"))+
+      options([control('arctic',tr("Entire Arctic")),control('match',tr("Align"))])+
+      control('rare',icon('map')+(" "+tr("Mysterious lands")))+
+      (tiled()?checkbox('lost',tr("Legendary islands")):'')+
+      ("<p>"+tr("Historical charts are approximate. Gold labels mark reconstructed islands and white labels mark present-day lands.")+"</p>")+
+      options([control('two',tr("Two belts")),control('scheme',tr("As shown in the diagram"))])+("<h3>"+tr("Model")+"</h3>")+checkbox('outer',tr("Outer lands"))+
+      (o.outer?checkbox('hive',tr("Neighboring worlds"))+(tiled()?checkbox('expanded',tr("Outer land details")):'')+checkbox('realmLabels',tr("Land names"))+checkbox('currents',tr("Directions of motion"))+checkbox('extra',tr("Outer celestial bodies")):'')+
+      checkbox('grid',tr("Geographic grid"))+(!o.map?checkbox('cities',tr("Cities")):'')+checkbox('labels',tr("Celestial body names"))+
+      cityLayers()+("<h3>"+tr("Satellite imagery")+"</h3>")+
+      options([control('atlas',tr("16K map"),tiled()?'chosen':''),control('nasa','NASA',!o.map&&!o.atlas?'chosen':'')])+
+      (!o.map?checkbox('shading',tr("Day and night cycle"))+range('clouds',tr("Cloud cover"),0,100)+range('lights',tr("City lights"),0,200):'')+
+      (tiled()?checkbox('polarNames',tr("Geographic labels"))+("<p>"+tr("NASA satellite basemap. The four central lands and the outer continents are fictional.")+"</p>"):'')+
+      ("<h3>"+tr("Map collection")+"</h3>")+
+      options(mapList.map(([name],i)=>i?control('map-'+i,'<img alt="" loading="lazy" data-plate="'+i+'">'+name,'mapButton'+(o.map===i?' chosen':'')):'').slice(1))+
+      (o.map?control('original',tr("Open original"))+("<p>"+tr("Illustration projected onto the disk. Geographic coordinates apply only to the satellite layer.")+"</p>"):'')+
+      ("<p>"+tr("Choose a basemap to view it from above. Use the view switcher to return to 3D.")+"</p>");
+    case 'celestial':return control('telescope',icon('scope')+(" "+tr("Telescope and sky map")))+checkbox('sun',tr("Sun"))+range('sunKm',tr("Sun height"),1000,8500,(" "+tr("km")),100)+range('sunSize',tr("Sun size"),30,250)+range('bloom',tr("Glow"),0,180)+
+      '<hr>'+checkbox('moon',tr("Moon"))+range('moonKm',tr("Moon height"),1000,8500,(" "+tr("km")),100)+range('moonSize',tr("Moon size"),30,250)+checkbox('autoPhase',tr("Moon phase by date"))+
+      (!o.autoPhase?range('phase',tr("Lunar cycle"),0,100):'')+
+      '<hr>'+checkbox('orbits',tr("Celestial paths"))+checkbox('labels',tr("Celestial body names"))+
+      ("<p>"+tr("Heights are measured in model kilometers. Orbits run beneath the dome. Near the edge, the space under the dome limits their height. Celestial bodies are enlarged for visibility.")+"</p>");
+    case 'dome':return control('hive',icon('hive')+(" "+tr("Show entire hive")),mode==='hive'?'chosen':'')+
+      control('ice',icon('dome')+(" "+tr("To the ice ring")))+
+      ("<h3>"+tr("Hive ocean")+"</h3>")+checkbox('ocean',tr("Water above the domes"))+
+      (o.ocean?range('waterLevel',tr("Cave water level"),50,70)+range('iceCover',tr("Floating ice"),0,100):'')+
+      range('waves',tr("Wave intensity"),0,130)+range('foam',tr("Wave crest foam"),0,120)+
+      range('fog',tr("Fog density"),0,150)+("<h3>"+tr("Cells")+"</h3>")+checkbox('shells',tr("Cell domes"))+
+      (o.shells?checkbox('nested',tr("Ring domes"))+range('shellOpacity',tr("Glass opacity"),0,100)+range('shellHeight',tr("Dome height"),25,160):'')+
+      range('stars',tr("Stars beneath the domes"),0,100)+control('telescope',icon('scope')+(" "+tr("Open telescope")))+
+      ("<h3>"+tr("Central dome")+"</h3>")+checkbox('dome',tr("Show dome"))+checkbox('meridians',tr("Dome grid"))+range('opacity',tr("Dome opacity"),0,100)+
+      range('domeKm',tr("Vault height"),12000,20000,(" "+tr("km")),100)+checkbox('iceAnchor',tr("Base on ice"))+
+      (o.iceAnchor?("<p>"+tr("The dome rests on the Antarctic ridge. As you descend, the glass gradually fades from view.")+"</p>"):
+        range('radius',tr("Dome radius"),100,155)+("<p>"+tr("If the radius exceeds 100%, the base may extend beyond the ice belt.")+"</p>"))+
+      control('domeReset',tr("Original shape"));
+    case 'orloj':return Lookout.help();
+    case 'observer':return o.map?("<p>"+tr("Switch to the satellite map to select coordinates.")+"</p>")+control('sat',tr("Switch to satellite map"),'primary'):
+      control('look',icon('horizon')+(" "+tr("Ground")),'primary')+options([control('globeSky',tr("Sky")),control('orloj',tr("Orloj"))])+
+      ("<p>"+tr("Choose a point on the map or use the sliders. Select the UTC clock to change the time. Automatic weather updates send the selected coordinates and date to Open-Meteo.")+"</p>")+checkbox('marker',tr("Observer marker"))+
+      range('lat',tr("Latitude"),-90,90,'°',.01)+range('lon',tr("Longitude"),-180,180,'°',.01)+checkbox('rays',tr("Lines to celestial bodies"))+
+      ("<div class=\"data\" id=\"obResult\">"+"</div>"+"<p>"+tr("Altitudes are calculated using the WGS84 ellipsoid without refraction. You can enable atmospheric correction separately in Ground view.")+"</p>")+control('visit',tr("Zoom to point"));
+    case 'date':return ("<label class=\"row\">"+tr("Date")+"<input id=\"dayInput\" type=\"date\" min=\"1410-01-01\" max=\"2100-12-31\" required value=\"")+new Date(time).toISOString().slice(0,10)+'"></label>'+
+      '<label class="row">UTC<input id="hourInput" type="time" step="1" required value="'+new Date(time).toISOString().slice(11,19)+'"></label>'+
+      control('date',tr("Apply"),'primary')+("<h3>"+tr("Events in the selected year")+"</h3>")+options([tr("Equinox · March"),tr("Solstice · June"),tr("Equinox · September"),tr("Solstice · December")].map((l,i)=>control('season-'+i,l)))+
+      control('now',tr("Current time"))+("<p>"+tr("1410–2100 · Gregorian calendar, UTC. Celestial positions are approximate for dates in the distant past.")+"</p>");
+    case 'speed':return options([-3600,-60,1,30,60,300,900,3600,7200,86400].map(n=>control('rate:'+n,n+'×',n===speed?'chosen':'')))+
+      ("<p>"+tr("A negative speed runs time backward.")+"</p>");
+    case 'settings':return HiveI18n.selector()+("<h3>"+tr("Camera")+"</h3>")+(gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):'')+
+      zoomInput()+range('tilt',tr("Tilt"),4,90,'°')+range('yaw',tr("Camera longitude"),-180,180,'°')+range('spin',tr("Auto-rotate"),-15,15,tr("°/s"))+
+      ("<h3>"+tr("Graphics")+"</h3>"+"<select aria-label=\""+tr("Graphics quality")+"\" data-key=\"quality\">")+[[.7,tr("Eco")],[1,tr("Standard")],[1.4,tr("High")]].map(([n,l])=>'<option value="'+n+'" '+(o.quality===n?'selected':'')+'>'+l+'</option>').join('')+'</select>'+
+      range('stars',tr("Starry sky"),0,100)+range('atmosphere',tr("Atmosphere"),0,150)+
+      (!o.map?range('brightness',tr("Map brightness"),50,150)+range('terrain',tr("Terrain"),0,200)+range('glint',tr("Reflections on water"),0,150)+range('wind',tr("Cloud drift"),-100,100):'')+
+      ("<h3>"+tr("Scene presets")+"</h3>")+options([control('cinema',tr("Single dome")),control('north',tr("Four lands")),control('globe',tr("Colton · 1855")),control('light',tr("Full daylight"))])+
+      '<hr>'+control('reset',tr("Reset all settings"))+("<p>"+tr("Graphics mode ·")+" ")+(gpu?'WebGL 2':'Canvas 2D')+'</p>';
+    case 'help':return projectInfo()+("<p>"+tr("Hive shows the cave entrance. Select Fly inside, then drag to rotate the camera. Choose To Earth or zoom in on the center to hide neighboring cells.")+"</p>"+"<p>"+tr("Open Map layers to visit mysterious lands, compare historical maps and view scans. Pole zooms in on a fictional polar archipelago. Lands beyond the ice opens two rings of fictional lands. The NASA layer restores the actual geography of the Arctic.")+"</p>"+"<p>"+tr("The pole is at the center of the overview map. Lines of latitude form rings. Outlines are adjusted toward the south. The grid preserves the relative areas of present-day countries. Lengths and angles depend on location. Antarctica forms an ice ring around the central map. The outer lands and additional celestial bodies are fictional.")+"</p>")+
+      ("<p>"+tr("In Pole view, choose a map at the bottom of the screen and move the slider. Historical maps share a center and roughly the same scale. The positions of legendary islands are illustrative.")+"</p>")+
+      ("<p>"+tr("The dome is a visual aid. The Sun and Moon are projected onto it using approximate astronomical coordinates. This arrangement does not represent Earth’s physical shape.")+"</p>")+
+      ("<h3>"+tr("Hive")+"</h3>"+"<p>"+tr("Zoom out or choose Hive to see neighboring worlds. Select a cell to zoom in. Choose 3D view to return to the center. Adjust the glass height and transparency under Sky dome.")+"</p>")+
+      ("<h3>"+tr("Controls")+"</h3>"+"<p>"+tr("The magnifying glass opens the country list. In the hive and up close, drag to move the map. Hold Shift while dragging to rotate and tilt the camera. On a phone, swipe up or down with two fingers to tilt. Use two fingers to rotate and zoom the map. The cloud button opens weather controls.")+"</p>"+"<p>"+tr("In the overview, drag to rotate the camera. The arrow keys work at any distance. Zoom with the mouse wheel, two fingers or the + and − keys. Use W, A, S and D to move the camera over the map.")+"</p>")+
+      ("<p>"+tr("Press G for Ground view or T for the telescope. Select a point on the central map to place the observer, or tap the outer ocean to toggle land names. Space starts or pauses time. R resets the view and Esc closes the panel.")+"</p>")+
+      ("<h3>"+tr("Sources")+"</h3>"+"<p>"+"<a href=\"https://artemjew.ru/antidelusion/flat-earth-dome-model/\" target=\"_blank\" rel=\"noopener\">"+tr("Dome model")+"</a>"+" · "+"<a href=\"https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App\" target=\"_blank\" rel=\"noopener\">"+"Walter Bislin"+"</a>"+"</p>")+
+      ("<p>"+tr("Satellite data from NASA, GEBCO and VIIRS. Moon and clouds ·")+" "+"<a href=\"https://www.solarsystemscope.com/textures/\" target=\"_blank\" rel=\"noopener\">"+"Solar System Scope"+"</a>"+" (CC BY 4.0)."+"</p>");
+  }
+}
+function renderSearch(query=''){
+  const q=query.toLocaleLowerCase(HiveI18n.language).replaceAll('ё','е').trim();
+  const names=NATIONS.filter(n=>(n.name+' '+n.searchNames+' '+n.code).toLowerCase().replaceAll('ё','е').includes(q));
+  names.sort((a,b)=>a.name.localeCompare(b.name,HiveI18n.language));
+  cityFind(q);
+  const box=$('#results');
+  box.innerHTML=names.map(n=>control('country-'+n.code,'<span>'+n.name+'</span><small>'+n.code+'</small>','country'+(selectedCode===n.code?' chosen':''))).join('')||(gpu&&(!$('#addressBox').hidden||$('#nearby button'))?'':("<p>"+tr("No matches. Enter a country name or coordinates.")+"</p>"));
+  box.scrollTop=0;
+}
+function weatherStatus(){
+  const m=meteo.state(),stamp=t=>t?new Date(t).toLocaleString(HiveI18n.language,{timeZone:'UTC',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})+' UTC':'…';
+  const wx=$('#weatherReport');if(!wx)return;
+  wx.replaceChildren();
+  const status=document.createElement('strong');
+  status.textContent=m.timeStatus||tr("Checking data…");wx.append(status);
+  if(m.satTime&&m.valid)wx.append(document.createElement('br'),(tr("Image loaded ·")+" ")+stamp(m.satTime));
+  if(m.forecast)wx.append(document.createElement('br'),(m.valid&&m.gfsLive?(tr("GFS forecast ·")+" "):(tr("Saved GFS data ·")+" "))+stamp(m.forecast.time));
+  if(m.detail)wx.append(document.createElement('br'),m.detail);
+  if(m.error)wx.append(document.createElement('br'),m.error);
+  $('[data-do=refreshWx]').disabled=m.busy||!m.canRefresh;
+}
+function updatePanel(){
+  const scroll=fields.scrollTop;
+  fields.innerHTML=panelContent(active);
+  if(active==='layers')loadPlates().then(()=>{
+    for(const el of fields.querySelectorAll('img[data-plate]'))el.src=thumbs[el.dataset.plate];
+  }).catch(()=>notice(tr("Couldn’t open the map collection")));
+  if(active==='countries')renderSearch();
+  if(active==='weather')weatherStatus();
+  fields.querySelectorAll('input[type=range]').forEach(track);
+  fields.scrollTop=scroll;
+  if(active==='observer')observations(Sky.at(time));
+}
+function showPanel(page){
+  opener=$('[data-panel="'+(['belt','rare'].includes(page)?'layers':page)+'"]');
+  active=page;panel.dataset.page=page;
+  $('#panelTitle').textContent=captions[page];
+  all('[data-panel]').forEach(n=>n.setAttribute('aria-expanded',String(n===opener)));
+  $('#tip').hidden=true;panel.hidden=false;
+  fields.scrollTop=0;updatePanel();$(page==='countries'?'#countryQuery':'#close').focus({preventScroll:true});
+}
+function closePanel(focus=true){
+  cityRequest?.abort();cityResults=[];
+  if(!active)return;
+  active='';panel.hidden=true;fields.replaceChildren();
+  opener?.setAttribute('aria-expanded','false');
+  if(focus)opener?.focus({preventScroll:true});
+}
+$('#close').onclick=()=>closePanel();
+all('[data-panel]').forEach(n=>{
+  n.setAttribute('aria-controls','panel');n.setAttribute('aria-expanded','false');
+  n.onclick=()=>active===n.dataset.panel?closePanel():showPanel(n.dataset.panel);
+});
+fields.onkeydown=e=>{
+  if(e.target.id==='countryQuery'&&e.key==='Enter'){e.preventDefault();const hit=$('#nearby button')||$('#results button');if(hit)hit.click();else if(gpu)addressLookup()}
+};
+fields.addEventListener('change',event=>{
+  if(event.target.id==='language')HiveI18n.change(event.target.value);
+});
+fields.oninput=e=>{
+  if(e.target.id==='countryQuery'){renderSearch(e.target.value);return}
+  const n=e.target,k=n.dataset.key;if(!k)return;
+  const val=n.type==='checkbox'?n.checked:k==='zoom'?Math.pow(2,+n.value):+n.value;
+  if(n.type==='range')camRead(n,val);
+  if(k==='zoom')zoom(val/goal.zoom);
+  else if(camValue(k)!==null){turn(k==='yaw'?val:goal.yaw,k==='tilt'?val:goal.tilt);if(k==='yaw'){o.spin=0;const rot=$('[data-key=spin]');rot.value=0;camRead(rot,0)}matchMode()}
+  else{
+    o[k]=val;
+    if(o.beltSky&&Object.hasOwn(o.beltSky,k))o.beltSky[k]=val;
+  }
+  if(k==='iceAnchor'&&val)o.radius=defaults.radius;
+  if(k==='quality')resolution();
+  if(k==='live')meteo.auto(val);
+  if(k==='lat'||k==='lon'){o.marker=true;$('[data-key=marker]').checked=true}
+  if(k==='outer'||k==='hive'){
+    if(!val&&(mode==='hive'||beyondCenter(cam)))selectMode('3d',true);
+    else if(k==='outer'&&goal.zoom>1)goal.zoom=clamp(goal.zoom*(val?1/OUTER_RATIO:OUTER_RATIO),1,maxZoom());
+    goal.zoom=Math.max(goal.zoom,minZoom());constrain();matchMode();
+  }
+  if(['autoPhase','outer','hive','shells','ocean','iceAnchor'].includes(k)){updatePanel();$('[data-key="'+k+'"]').focus({preventScroll:true})}
+  dirty=true;
+};
+function original(src,title=mapList[o.map][0]){
+  if(!src&&typeof maps==='undefined'){notice(tr("Loading map collection…"));return}
+  src??=maps[o.map];
+  const dialog=document.createElement('dialog');
+  dialog.setAttribute('aria-label',title);
+  const img=new Image();img.src=src;img.alt=title;
+  const btn=document.createElement('button');btn.innerHTML=icon('close');btn.ariaLabel=tr("Close original");
+  dialog.append(btn,img);document.body.append(dialog);dialog.showModal();
+  dialog.onclick=e=>e.target===img?dialog.classList.toggle('large'):dialog.close();
+  dialog.onclose=()=>dialog.remove();
+}
+function chooseMap(i){
+  
+  o.outer=false;o.map=i;
+  if(i){getPlate(i);o.marker=false;cam.zoom=Math.min(cam.zoom,maxZoom())}
+  selectMode('top');goal.yaw=0;o.spin=0;
+}
+function visitBelt(index=-1){
+  // Hide the sky in this overhead chart only. Keep any changes made in
+  // the controls when returning to the angled views.
+  const skyKeys=['dome','sun','moon','labels','orbits','shading','clouds','realmLabels'];
+  const source=!o.dome&&!o.sun&&!o.moon&&!o.outer&&tiled()?defaults:o;
+  o.beltSky??=Object.fromEntries(skyKeys.map(k=>[k,source[k]]));
+  Object.assign(o,{outer:true,atlas:true,map:0,expanded:true,realmLabels:true,currents:false,
+    extra:false,marker:false,spin:0,clouds:10,shading:false,orbits:false,
+    dome:false,sun:false,moon:false,labels:false});
+  selectMode('top');goal.yaw=0;
+  if(index<0)return;
+  const [name,x,y,width]=rimPlaces[index];
+  const dest=getView(goal);
+  const room=Math.max(140,Math.min(innerWidth*.81,innerHeight*.63,dest.r*1.76));
+  goal.zoom=clamp(room*448/(dest.r*width),2,Math.min(16,maxZoom()));
+  [goal.tx,goal.ty]=rimPosition(x,y);
+  notice(name+' · '+rimGroups.find(g=>g.places.includes(rimPlaces[index])).title.toLowerCase());
+}
+fields.onclick=e=>{
+  const b=e.target.closest('button');if(!b)return;
+  const cmd=b.dataset.do;
+  if(!cmd||cityGo(cmd))return;
+  if(['look','globeSky','orloj'].includes(cmd)){
+    Lookout.open({look:'ground',globeSky:'dome',orloj:'clock'}[cmd]);return;
+  }
+  if(cmd==='visit'&&Lookout.active())Lookout.exit();
+  if(cmd==='telescope'){closePanel(false);Telescope.open();return}
+  if(cmd==='descent'){descend();return}
+  if(cmd==='central'){centralMap();closePanel(false);return}
+  if(cmd==='refreshWx'){meteo.refresh();return}
+  if(cmd.startsWith('country-')){visitCountry(NATIONS.find(n=>n.code===cmd.slice(8)));return}
+  if(cmd==='back'){showPanel('layers');return}
+  if(cmd==='rare'){showPanel('rare');return}
+  if(cmd==='belt'){showPanel('belt');return}
+  if(cmd==='hive'){visitHive();closePanel(false);stage.focus({preventScroll:true});return}
+  if(cmd==='ocean'||cmd.startsWith('rim-')){
+    visitBelt(cmd==='ocean'?-1:Number(cmd.slice(4)));closePanel(false);stage.focus({preventScroll:true});return;
+  }
+  if(cmd.startsWith('island-')){
+    const target=rareIslands[+cmd.slice(7)];
+    selectMode('north');o.lost=true;
+    const dest=getView({...goal,zoom:1});
+    const radius=dest.r*(o.outer?OUTER_RATIO:1);
+    goal.zoom=clamp(Math.min(innerWidth*.48,innerHeight*.43)/(radius*target.size*2),3,200);
+    [goal.tx,goal.ty]=Carto.xy(target.lat,target.lon);
+    closePanel(false);notice(target.name+(" "+tr("· reconstruction")));return;
+  }
+  if(cmd==='nasa'||cmd==='atlas'){
+    if(cmd==='nasa')setOverlay(0);
+    if(o.map)o.outer=true;o.map=0;o.atlas=cmd==='atlas';
+    cam.zoom=Math.min(cam.zoom,maxZoom());
+    if(goal.zoom>maxZoom())zoom(maxZoom()/goal.zoom);
+    dirty=true;updatePanel();return;
+  }
+  if(cmd==='north'||cmd==='match'||cmd==='arctic'){
+    selectMode('north');
+    if(cmd==='match'||cmd==='arctic')goal.zoom*=.42;
+    if(cmd==='match'){$('#plateSelect').value='0';setOverlay(54)}
+    closePanel(false);return;
+  }
+  if(cmd==='original'){original();return}
+  if(cmd.startsWith('map-')){
+    chooseMap(+cmd.slice(4));updatePanel();fields.querySelector('.mapButton.chosen').focus({preventScroll:true});
+    if(innerWidth<771)closePanel(false);
+    return;
+  }
+  if(cmd.startsWith('rate:')){setSpeed(+cmd.slice(5));play(true)}
+  if(cmd==='date'||cmd.startsWith('season')){
+    const di=$('#dayInput'),ti=$('#hourInput');
+    if(!di.reportValidity())return;
+    if(cmd!=='date'){
+      const moment=new Date(Math.ceil(Sky.events(+di.value.slice(0,4))[+cmd.slice(-1)]/1000)*1000).toISOString();
+      di.value=moment.slice(0,10);ti.value=moment.slice(11,19);
+    }
+    if(!di.reportValidity()||!ti.reportValidity())return;
+    play(false);setTime(Date.parse(di.value+'T'+ti.value+'Z'));clock();
+  }
+  if(cmd==='now')now();
+  if(cmd==='sat'){o.map=0;o.outer=true;updatePanel();dirty=true;return}
+  if(cmd==='visit'){
+    flyTo(o.lat,o.lon,.038,62,null);o.marker=true;
+  }
+  if(cmd==='ice'){
+    visitIce();closePanel(false);stage.focus({preventScroll:true});return;
+  }
+  if(cmd==='domeReset'){
+    for(const k of ['dome','opacity','meridians','domeKm','ocean','waterLevel','iceCover','waves','foam','stars','nested','iceAnchor','radius','fog','shells','shellOpacity','shellHeight'])o[k]=defaults[k];
+    updatePanel();dirty=true;return;
+  }
+  if(['reset','two','scheme','cinema','globe','light'].includes(cmd)){
+    o={...defaults};meteo.auto(o.live);selectMode('3d',true);setSpeed(60);
+    setTime(initialTime);cloudShift=0;resolution();if(cmd==='reset')play(!reduced);
+    if(cmd==='cinema'){
+      Object.assign(o,{meridians:false,opacity:46,labels:false,orbits:false,bloom:42,outer:false,domeKm:12000,clouds:20,moonSize:145,sunSize:145,stars:45});
+      goal.tilt=16;setTime(Date.UTC(2026,8,26,7,30));
+      o.autoPhase=false;o.phase=16;
+    }
+    if(cmd==='light'){o.shading=false;o.meridians=false;o.orbits=false}
+    if(cmd==='globe')chooseMap(1);
+    if(cmd==='scheme'){
+      Object.assign(o,{outer:true,expanded:false,currents:true,realmLabels:true,extra:true,clouds:13,shading:false,orbits:false});
+      selectMode('top');goal.yaw=0;
+    }
+    if(cmd==='reset'){setSpeed(1);setTime(Date.now());realtime=playing}
+    if(cmd==='reset')notice(tr("Default settings restored"));
+  }
+  dirty=true;closePanel(false);
+};
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||$('dialog[open]'))return;
+  if(e.key==='Escape'){if(active)closePanel();else if(Lookout.active())Lookout.exit();return}
+  if(e.target.matches('input,select,textarea')||e.target.matches('button')&&[' ','Enter'].includes(e.key))return;
+  if(Lookout.active()&&Lookout.key(e))return;
+  switch(e.key){
+    case 'g':case 'G':case 'п':Lookout.open('ground',!o.marker);break;
+    case ' ':play(!playing);break;
+    case 't':case 'T':case 'е':Telescope.open();break;
+    case '+':case '=':zoom(1.25);break;
+    case '-':zoom(.8);break;
+    case 'w':case 'W':case 'ц':moveByKey(0,1);break;
+    case 's':case 'S':case 'ы':moveByKey(0,-1);break;
+    case 'a':case 'A':case 'ф':moveByKey(1,0);break;
+    case 'd':case 'D':case 'в':moveByKey(-1,0);break;
+    case 'ArrowLeft':turn(goal.yaw-6,goal.tilt);break;
+    case 'ArrowRight':turn(goal.yaw+6,goal.tilt);break;
+    case 'ArrowUp':turn(goal.yaw,goal.tilt+4);break;
+    case 'ArrowDown':turn(goal.yaw,goal.tilt-4);break;
+    default:if(e.code==='KeyR')homeView();else return;
+  }
+  matchMode();dirty=true;e.preventDefault();
+});
+for(const button of all('button[aria-label]')){
+  button.addEventListener('pointerenter',e=>{
+    if(e.pointerType!=='mouse'||button.innerText.trim()||active||innerWidth<771)return;
+    const tip=$('#tip'),r=button.getBoundingClientRect();tip.textContent=button.ariaLabel;
+    tip.hidden=false;
+    const side=button.closest('.toolbox,.movement');
+    const x=side?(r.x<innerWidth/2?r.right+15:r.left-tip.offsetWidth-15):r.left+r.width/2-tip.offsetWidth/2;
+    const y=side?r.y+5:r.top<80?r.bottom+10:r.top-tip.offsetHeight-9;
+    tip.style.left=clamp(x,5,innerWidth-tip.offsetWidth-5)+'px';tip.style.top=y+'px';
+  });
+  button.onpointerleave=()=>$('#tip').hidden=true;
+}
+window.addEventListener('resize',()=>{
+  fadeDetail.cancel();
+  if(settling){clearTimeout(settle);refining=settling=false}
+  if(ready)resize();
+});
+// A context can be restored while playback is paused. Redraw the affected
+// layer without resetting the camera or reallocating the other canvases.
+front.addEventListener('contextrestored',()=>{dirty=true});
+stars.addEventListener('contextrestored',()=>{starfield(stars);dirty=true});
+document.addEventListener('visibilitychange',()=>last=null);
+let startupId=0;
+async function start(recover=false,expand=false){
+  const id=++startupId;
+  const fallback=recover||location.search.includes('canvas=1');
+  const small=fallback||innerWidth<700||navigator.deviceMemory<=4;
+  const quick=!fallback&&!expand&&location.hash.startsWith('#view=')&&parseStreetPose(location.hash.slice(6))&&startStreetLayer(earth);
+  const loading=quick?{}:loadSurfaceImages(small,!fallback);
+  const drawing=quick||(fallback?null:createSurface(earth,loading).catch(error=>{console.warn(error);return null}));
+  let [images,initial]=await Promise.all([loading,drawing]);
+  // A context loss during the transition from a direct street link may
+  // have started a replacement renderer on another canvas.
+  if(id!==startupId){
+    for(const image of Object.values(images))image.close?.();
+    return;
+  }
+  renderer=initial;
+  gpu=!!renderer;
+  if(gpu&&!quick){
+    const sample=await readElevation(images.elevation,images.realms);
+    if(id===startupId){heightAt=sample;dem=elevationPatch(renderer,()=>dirty=true)}
+  }
+  if(id===startupId&&!gpu){
+    // A late driver/link failure can follow a partial texture upload.
+    // In that case recover a small, complete set for the Canvas path.
+    if(!images.day){
+      for(const image of Object.values(images))image.close?.();
+      images=await loadSurfaceImages(true,false);
+      if(id!==startupId){for(const image of Object.values(images))image.close?.();return}
+    }
+    const c=earth.cloneNode(false);earth.replaceWith(c);earth=c;
+    images.hive=await hiveImage("hive",1024);
+    renderer=createFallback(earth,images);
+    earth.addEventListener('contextrestored',()=>{dirty=true});
+  }
+  for(const key of Object.keys(images)){
+    const img=images[key];
+    if(img instanceof HTMLCanvasElement)img.width=1;
+    img.close?.();delete images[key];
+  }
+  if(id!==startupId)return;
+  if(gpu&&!expand)earth.addEventListener('webglcontextlost',e=>{
+    refining=settling=fenceBlocked=false;clearTimeout(settle);fadeDetail.cancel();
+    e.preventDefault();ready=false;gpu=false;renderer?.districts?.stop();renderer=null;
+    dem?.dispose();atlas.clear();dem=null;heightAt=()=>0;
+    $('#loading').hidden=false;
+    $('#loading').textContent=tr("Switching to lightweight mode…");
+    activeDraw=false;document.body.classList.remove('travelling');
+    start(true).catch(showLoadError);
+  },{once:true});
+  if(recover){
+    cam.zoom=Math.min(cam.zoom,maxZoom());goal.zoom=Math.min(goal.zoom,maxZoom());
+    resize();renderer.setWeather?.(meteo);dirty=true;render();
+    ready=true;$('#loading').hidden=true;
+    if(active)updatePanel();
+    notice(tr("2D map · WebGL unavailable"));
+    requestAnimationFrame(tick);return;
+  }
+  resize();
+  if(location.hash==='#antarctica'){visitIce();cam={...goal}}
+  if(location.hash==='#center'){centralMap();cam={...goal}}
+  const code=location.hash.match(/^#country-([a-z]{3})$/i)?.[1]?.toUpperCase();
+  const entry=code&&NATIONS.find(n=>n.code===code);
+  if(entry){visitCountry(entry);cam={...goal}}
+  const city=CityGeo.samples.find(a=>'#city-'+a[0]===location.hash);
+  if(city&&gpu){cityVisit(city[2],city[3]);cam={...goal}}
+  if(!expand&&location.hash.startsWith('#view=')&&streetPose(location.hash.slice(6)))cam={...goal};
+  if(location.hash==='#flight'){descend();cam={...goal}}
+  if(location.hash==='#outer'){visitBelt();cam={...goal}}
+  if(['#hive','#stars'].includes(location.hash)){visitHive();cam={...goal}}
+  if(location.hash==='#north'||location.hash==='#arctic'){
+    selectMode('north');if(location.hash==='#arctic')goal.zoom*=.42;cam={...goal};
+  }
+  // Distribute costly first-use work over idle slices before the first flight.
+  const tasks=rareIslands.filter(i=>i.shape).map(i=>()=>{i.image??=makeLostIsland(i)});
+  const schedule=window.requestIdleCallback||((cb)=>setTimeout(cb,45));
+  function warm(){
+    if(!ready||document.hidden||activeDraw){setTimeout(warm,220);return}
+    if(tasks.length)tasks.shift()();
+    else return;
+    schedule(warm);
+  }
+  if(!quick){
+    schedule(warm);
+    const prewarm=()=>{
+      if(ready&&gpu&&o.hive&&!document.hidden&&!activeDraw)renderer.warmHive?.();
+    };
+    const hiveButton=$('[data-mode="hive"]');
+    hiveButton.onpointerenter=hiveButton.onfocus=prewarm;
+    if(o.hive&&gpu&&!(navigator.deviceMemory<=2))setTimeout(()=>schedule(prewarm),450);
+  }
+  renderer.setWeather?.(meteo);
+  if(!quick)startLocalWeather(meteo,()=>o.live);
+  pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
+  settleResolution();resolution();
+  setSpeed(speed);play(playing);clock();render();
+  ready=true;$('#loading').hidden=true;markAtlasReady();
+  if(location.hash==='#about'||location.hash==='#support')showPanel('help');
+  if(location.hash==='#stars')Telescope.open();
+  if(location.hash==='#ground')Lookout.open('ground');
+  if(location.hash==='#orloj'){o.lat=50.08696;o.lon=14.42076;Lookout.open('clock')}
+  requestAnimationFrame(tick);
+}
+function showLoadError(e){
+  console.error(e);$('#loading').innerHTML=(tr("Map failed to load.")+"<button class=\"glass\" onclick=\"location.reload()\">"+tr("Retry")+"</button>");
+}
+Telescope.bind();Lookout.bind();
+start().catch(showLoadError);

@@ -1,0 +1,188 @@
+'use strict';
+// Tile indices are defined in the same square as the polar disk.
+// The two finer scales cover the central 1/8 of its width and height.
+const ATLAS_TILES = {
+  size:512, pad:2, max:7, ext:'webp', base:'terrain/', sidecars:true,
+  coverage:{6:[28,28,36,36],7:[56,56,72,72]}, embedded:null
+};
+
+// A new tile only changes its footprint (including the filter overlap).
+// The WebGL mosaic is axis-aligned even when the camera rotates.
+function tileRegion(changes,v,width,height){
+  let x=width,y=height,right=0,bottom=0;
+  for(const tile of changes){
+    const r=v.r*tile.factor,side=2*r/2**tile.z;
+    const a=v.x-r+tile.x*side,b=v.y-r+tile.y*side;
+    x=Math.min(x,Math.floor(a)-4);y=Math.min(y,Math.floor(b)-4);
+    right=Math.max(right,Math.ceil(a+side)+4);bottom=Math.max(bottom,Math.ceil(b+side)+4);
+  }
+  x=Math.max(0,x);y=Math.max(0,y);
+  const w=Math.min(width,right)-x,h=Math.min(height,bottom)-y;
+  return w>0&&h>0&&w*h<.68*width*height ? {x,y,w,h}:null;
+}
+
+function createAtlas(invalidate){
+  let changed=true, key='',visible=false,ringVisible=false,hiveVisible=false;
+  let changes=null;
+  function refresh(tile){
+    if(tile&&changes){
+      const factor=tile.id.startsWith('ring/')?1/OUTER_RATIO:tile.id.startsWith('hive/')?Hive.span/OUTER_RATIO:1;
+      changes.push({...tile,factor});
+    }else changes=null;
+    changed=true;invalidate();
+  }
+  const pyramid=createPyramid(refresh);
+  const ring=createPyramid(refresh,{prefix:'ring/',max:4,coverage:null,inner:OUTER_RATIO-.003,hole:OUTER_RATIO-.012});
+  const hive=createPyramid(refresh,{prefix:'hive/',max:4,coverage:null,inner:.991/Hive.span,hole:.97/Hive.span,residentLevel:2});
+  const buffer=layer(1,1);
+  buffer.canvas.addEventListener('contextrestored',()=>refresh());
+  let destination='';
+  function prefetch(v){
+    const f=v?.flight;
+    if(!v||!v.adjusted||Math.hypot(f.tx,f.ty)>.87||f.scale<1){
+      if(destination){destination='';pyramid.prefetch(null,null)}
+      return;
+    }
+    // Use the exact quantization of the settled view, not the transient
+    // lower-resolution flight canvas. Only the four central tiles are queued.
+    const size=navigator.deviceMemory<=4||innerWidth<700?1280:1792;
+    const limit=Math.hypot(f.tx,f.ty)<.14?32768:8192;
+    const r=Math.min(limit,Math.max(256,Math.pow(2,Math.round(Math.log2(v.r)*3)/3)));
+    const x=size/2-Math.round(f.tx*r/128)*128,y=size/2-Math.round(f.ty*r/128)*128;
+    const next=[size,r,x,y].join('/');
+    if(destination===next)return;
+    destination=next;
+    const target={canvas:{width:size,height:size},getTransform:()=>({a:1})};
+    pyramid.prefetch(target,{x,y,r,s:1,a:0});
+  }
+  function clear(){
+    pyramid.clear();ring.clear();hive.clear();
+    buffer.canvas.width=buffer.canvas.height=1;
+    destination=key='';visible=ringVisible=hiveVisible=false;
+    changes=null;changed=true;
+  }
+  function update(v,enabled,earth,renderer,extraIslands,ringView,borders,gpu,neighbors,moving=false){
+    // A tile is located in the map plane, independently of camera rotation.
+    // Quantise the origin so small pans never re-upload a full texture.
+    const size=navigator.deviceMemory<=4||innerWidth<700?1280:1792;
+    // The motion buffer can be several times smaller than the window.
+    // At half-octave precision 2^.25 samples cover one output pixel even
+    // when the nearest cached level rounds down. Do not waste bandwidth
+    // sampling at the screen density when the active framebuffer is smaller.
+    const density=gpu&&moving?Math.min(1,Math.max(.5625,1.20*earth.width/innerWidth)):1;
+    const target=Math.ceil(size*density/64)*64;
+    let width=gpu?target:earth.width,height=gpu?target:earth.height;
+    const distance=Math.hypot(v.flight.tx,v.flight.ty)*OUTER_RATIO;
+    const contour=gpu&&borders&&v.r>1060&&distance<.65&&v.flight.scale<150;
+    // Below a quarter of a cell per viewport the resident overview already
+    // exceeds screen resolution. Do not fetch or retain distant tiles.
+    const useHive=enabled&&neighbors&&v.r*density/OUTER_RATIO>140;
+    if(hiveVisible&&!useHive)hive.clear();
+    hiveVisible=useHive;
+    if(gpu&&enabled){
+      const f=v.flight;
+      const limit=neighbors&&distance>1.3?512:Math.hypot(f.tx,f.ty)<.14?32768:8192;
+      const divisions=moving?2:3;
+      const full=Math.min(limit,Math.max(neighbors?(useHive?64:48):ringView?160:256,
+        Math.pow(2,Math.round(Math.log2(v.r)*divisions)/divisions)));
+      const r=full*target/size;
+      // Centre the tile window on the same inverse lookup as the shader.
+      // In the outer belts a few percent of a radius can exceed a whole
+      // screen at high zoom. Keep quantization in the original tile frame.
+      const sample=distance>.835*OUTER_RATIO&&distance<1?
+        Hive.chartRadius(f.tx,f.ty,distance,true)/distance:1;
+      const dx=Math.round(f.tx*sample*full/128)*128*target/size,dy=Math.round(f.ty*sample*full/128)*128*target/size;
+      // Tighten the texture around the *entire* visible chart at low zoom.
+      // Keep r, tile density, seam padding and the outer 10.5% blend unchanged.
+      if(!useHive){
+        const extent=r/(ringView?OUTER_RATIO:1)+Math.max(Math.abs(dx),Math.abs(dy))+4;
+        if(extent<.39*512)width=height=512;
+        else if(width>1024&&extent<.39*1024)width=height=1024;
+      }
+      const x=width/2-dx,y=height/2-dy;
+      v={x,y,r,a:0,s:1,c:0,adjusted:true};
+      if(ringView)ringView={...v,r:r/OUTER_RATIO};
+    }
+    if(ringVisible&&(!enabled||!ringView))ring.clear();
+    ringVisible=!!(enabled&&ringView);
+    if(!enabled){
+      if(visible){
+        pyramid.clear();renderer.setAtlas?.(null);key=destination='';
+        buffer.canvas.width=buffer.canvas.height=1;
+      }
+      visible=false;
+      return null;
+    }
+    visible=true;
+    const id=[contour,contour&&countryLines.version,extraIslands,v.x,v.y,v.r,v.a,v.s,ringVisible,hiveVisible,
+      ringView?.x,ringView?.y,ringView?.r,ringView?.a,ringView?.s,
+      width,height,gpu?0:innerWidth,gpu?0:innerHeight].join('/');
+    if(!changed&&id===key)return buffer.canvas;
+    const region=gpu&&id===key&&changes?.length?tileRegion(changes,v,width,height):null;
+    key=id;changed=false;changes=[];
+    const canvas=buffer.canvas;
+    if(canvas.width!==width||canvas.height!==height){
+      canvas.width=width;canvas.height=height;
+    }
+    buffer.setTransform(1,0,0,1,0,0);
+    if(region){
+      buffer.save();buffer.beginPath();buffer.rect(region.x,region.y,region.w,region.h);buffer.clip();
+    }
+    buffer.clearRect(0,0,canvas.width,canvas.height);
+    let output=v;
+    if(!gpu){
+      const rx=canvas.width/innerWidth,ry=canvas.height/innerHeight;
+      buffer.scale(rx,ry);
+      // On the CPU the mosaic is already projected into the viewport.
+      // Keep the source below the camera inside the fetched tile window.
+      if(distance>.835*OUTER_RATIO&&distance<1&&v.r>.5*Math.min(innerWidth,innerHeight)){
+        const {tx,ty,x0,y0}=v.flight,k=Hive.chartRadius(tx,ty,distance,true)/distance-1;
+        const shiftX=Math.round((v.x-x0)*k*rx),shiftY=Math.round((v.y-y0)*k*ry);
+        const x=v.x+shiftX/rx,y=v.y+shiftY/ry;
+        output={...v,shiftX,shiftY};
+        v={...v,x,y};
+        if(ringView)ringView={...ringView,x,y};
+      }
+    }
+    // Let the central coast cover the shared ice strip.
+    if(ringVisible){
+      ring.draw(buffer,ringView,region);
+      if(!gpu){
+        // Blend streamed tiles into the larger overview before drawing
+        // the cloud veil. The tile coverage circle must never be visible.
+        const {x,y,r,s}=ringView;
+        buffer.save();
+        buffer.translate(x,y);buffer.scale(r,r*s);
+        const fade=buffer.createRadialGradient(0,0,.934,0,0,1);
+        fade.addColorStop(0,'black');fade.addColorStop(1,'transparent');
+        buffer.fillStyle=fade;buffer.globalCompositeOperation='destination-in';
+        buffer.fillRect(-1.01,-1.01,2.02,2.02);
+        buffer.restore();
+      }
+    }
+    if(hiveVisible)hive.draw(buffer,{...v,r:v.r*Hive.span/OUTER_RATIO},region);
+    pyramid.draw(buffer,v,region);
+    if(extraIslands&&distance<1.1)paintRareIslands(buffer,v);
+    if(contour)countryLines(buffer,v,width,height);
+    if(region)buffer.restore();
+    renderer.setAtlas?.(canvas,output,region);
+    return canvas;
+  }
+  function status(){
+    const a=pyramid.status();
+    for(const p of [ringVisible&&ring,hiveVisible&&hive]){
+      if(!p)continue;
+      const b=p.status();
+      a.level=Math.max(a.level,b.level);a.loaded+=b.loaded;
+      a.total+=b.total;a.errors+=b.errors;
+    }
+    return a;
+  }
+  function retry(){
+    pyramid.retry();
+    if(ringVisible)ring.retry();
+    if(hiveVisible)hive.retry();
+    refresh();
+  }
+  return {update,status,retry,prefetch,clear};
+}

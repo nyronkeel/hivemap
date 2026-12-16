@@ -1,0 +1,269 @@
+'use strict';
+// All positions refer to the unrotated central disk, +Y towards Greenwich, +Z up.
+const wrapX=x=>x-2*Math.floor((x+1)*.5);
+const ease01=x=>{x=Math.max(0,Math.min(x,1));return x*x*(3-2*x)};
+let dem,selectedCode=null, heightAt=()=>0;
+// Seamless ridged noise for the small relief below the resolution of the
+// fictional height grid. The CPU and GPU interpolate the same byte field.
+let ridgeData;
+function makeRidges(){
+  if(ridgeData)return ridgeData;
+  const rand=randomSeries(785543),values=Float32Array.from({length:65536},()=>rand()*2-1);
+  function sample(x,y,n){
+    x*=n;y*=n;
+    const ix=Math.floor(x),iy=Math.floor(y);
+    const a=ix&(n-1),b=(ix+1)&(n-1),c=(iy&(n-1))*256,d=((iy+1)&(n-1))*256;
+    const u=ease01(x-ix),v=ease01(y-iy);
+    return ((1-u)*values[c+a]+u*values[c+b])*(1-v)+((1-u)*values[d+a]+u*values[d+b])*v;
+  }
+  ridgeData=new Uint8Array(512*512);
+  for(let j=0;j<512;j++)for(let i=0;i<512;i++){
+    const x=i/512,y=j/512;
+    const u=x+.023*sample(y,x,8)+.004*sample(x,y,32);
+    const v=y+.034*sample(x,y,8)+.005*sample(y,x,32);
+    let h=0,amp=.5;
+    for(let n=16;n<=256;n*=2){
+      const r=1-Math.abs(sample(u,v,n));
+      h+=amp*r*r;
+      amp*=.55;
+    }
+    ridgeData[512*j+i]=255*clamp((h-.21)*1.36,0,1);
+  }
+  return ridgeData;
+}
+function ridgesAt(x,y){
+  const u=x*32*512-.5,v=y*32*512-.5,i=Math.floor(u),j=Math.floor(v);
+  const a=i&511,b=(i+1)&511,c=(j&511)*512,d=((j+1)&511)*512;
+  const p=u-i,q=v-j,t=makeRidges();
+  return ((1-q)*(t[a+c]*(1-p)+t[b+c]*p)+q*(t[a+d]*(1-p)+t[b+d]*p))/255;
+}
+// Keep at most 1 MiB of temporary RGBA pixels per strip, including
+// the optional relief. Lower readback overhead and yield to input.
+async function heightChannel(img){
+  const w=img.width,h=img.height,rows=Math.max(1,Math.floor(262144/w));
+  const data=new Uint8Array(w*h),stripe=layer(w,rows,true);
+  let slice=performance.now();
+  try{
+    for(let y=0;y<h;y+=rows){
+      const n=Math.min(rows,h-y);
+      stripe.clearRect(0,0,w,n);
+      stripe.drawImage(img,0,y,w,n,0,0,w,n);
+      const rgba=stripe.getImageData(0,0,w,n).data;
+      for(let i=0;i<n*w;i++)data[y*w+i]=rgba[i*4];
+      if(y+n<h&&performance.now()-slice>6){
+        await yieldToInput();slice=performance.now();
+      }
+    }
+    return data;
+  }finally{stripe.canvas.width=1}
+}
+async function readElevation(img,relief){
+  const n=relief.width,rim=await heightChannel(relief);
+  function iceHeight(x,y,d){
+    const r=d*OUTER_RATIO,far=r>=1;
+    if(!o.outer||d<=1||far)return 0;
+    const data=rim,ratio=OUTER_RATIO;
+    const u=clamp(n*(.5+.5*x*ratio)-.5,0,n-1.001);
+    const v=clamp(n*(.5+.5*y*ratio)-.5,0,n-1.001);
+    const k=(u|0)+(v|0)*n,t=u-(u|0),s=v-(v|0);
+    const h=(1-s)*((1-t)*data[k]+t*data[k+1])+s*((1-t)*data[k+n]+t*data[k+n+1]);
+    const height=h/255*(.55+.45*ridgesAt(x,y))*ease01(Math.abs(1-r)*40);
+    if(r<.455||r>.57)return height;
+    const [sx,sy,z]=secondShelf(x*ratio,y*ratio,r);
+    const cover=ease01((z-.845)/.068)*(1-ease01((z-1.05)/.062));
+    return height+cover*(glacierHeight(sx,sy)-height);
+  }
+  const w=img.width,h=img.height,a=await heightChannel(img);
+  return (x,y,lat,lon)=>{
+    let d=Math.hypot(x,y);
+    // Match chartPoint in the surface shader. Keep the surveyed latitudes
+    // untouched and resolve both height fields in the same source frame.
+    if(d>.835&&d*OUTER_RATIO<1){
+      const scale=Hive.chartRadius(x,y,d*OUTER_RATIO,true)/(d*OUTER_RATIO);
+      x*=scale;y*=scale;d*=scale;
+    }
+    if(d>=.87){
+      if(d>=1.112)return iceHeight(x,y,d);
+      const h=glacierHeight(x,y);
+      return d<=1.05?h:h+(iceHeight(x,y,d)-h)*ease01((d-1.05)/.062);
+    }
+    lat??=Carto.latitude(d);lon??=Carto.inverse(lat,Math.atan2(x,y)/RAD);
+    const u=(lon/360+1.5)*w-.5,v=clamp((.5-lat/180)*h-.5,0,h-1.001);
+    const i=Math.floor(u)%w,j=(v|0)*w,t=u-Math.floor(u),s=v-(v|0),k=(i+1)%w;
+    const coarse=((1-s)*(a[i+j]*(1-t)+a[k+j]*t)+s*(a[i+j+w]*(1-t)+a[k+j+w]*t))/255;
+    let elevation=dem?.sample(lon,lat,coarse)??coarse;
+    if(d<.062){
+      const island=polarRelief.sample(x,y);
+      if(island>0)elevation=Math.max(elevation,island*(.84+.23*ridgesAt(x,y)));
+    }
+    return elevation*(1-ease01((d-.827)/.023));
+  };
+}
+function viewFrame(camera,base,ratio,x0,y0,s,c){
+  const a=camera.yaw*RAD,sa=Math.sin(a),ca=Math.cos(a);
+  const tx=camera.tx,ty=camera.ty;
+  let R=base*camera.zoom*ratio;
+  // The final octave ends at eye level at any tilt, including on mobile.
+  // Keep the projection and picking radius in sync as the field of view narrows.
+  const metres=MODEL_RADIUS_KM*1000;
+  const descent=gpu&&tiled()?clamp(Math.log2(camera.zoom/16384)/11,0,1):0;
+  if(descent>0){
+    const end=innerHeight*.95*s*metres/1.8;
+    R*=Math.pow(end/(33554432*base*ratio),descent);
+  }
+  const r=R/ratio;
+  const scale=R/Math.min(innerWidth,innerHeight);
+  const blend=gpu&&tiled()?ease01((Math.log2(scale)+.28)/2.75):0;
+  // Perspective never switches off. Blend only controls ground detail
+  // and a continuous change of focal length on approach to street level.
+  const survey=Math.max(innerHeight*1.48,innerWidth*.78);
+  const D=(survey+blend*(innerHeight*.95-survey))/R;
+  // The target follows the DEM. Lift the eye on steep slopes before intersecting terrain.
+  const gain=.00104*o.terrain/100*blend*ease01((scale-4)/13)*ease01(c*8);
+  const tz=gain?heightAt(tx,ty)*gain:0;
+  const ex=tx+sa*D*c,ey=ty+ca*D*c;
+  const floor=gain?heightAt(ex,ey)*gain:0;
+  const lift=ease01((Math.log2(scale)-8)/4);
+  const clearance=.000048+lift*(Math.min(.000048,Math.max(1.8/metres,.65*D*s))-.000048);
+  const local=ease01((Math.log2(scale)-13)/5);
+  const z=Math.max(tz+local*(floor-tz),floor+clearance-D*s);
+  const flight={tx,ty,z,D,gain,blend,x0,y0,R,ratio,scale,alt:z+D*s-floor,ex,ey,floor};
+  return {r,x:x0-R*(ca*tx-sa*ty),y:y0-R*s*(sa*tx+ca*ty),s,c,a,flight};
+}
+function screenToDisk(v,x,y,pick=false){
+  const {tx,ty,x0,y0,D,gain,z}=v.flight;
+  const a=Math.sin(v.a),b=Math.cos(v.a),f=1/D;
+  const dx=(x-x0)/v.r,dy=(y-y0)/v.r,den=v.s+dy*v.c*f;
+  if(den<=.001)return;
+  let h=pick&&gain?heightAt(tx,ty)*gain:z,u,w;
+  for(let i=0;i<(pick&&gain?6:1);i++){
+    w=(dy+(h-z)*(v.c-v.s*dy*f))/den;
+    const right=dx*(1-f*(w*v.c+(h-z)*v.s));
+    u=tx+b*right+a*w;
+    const north=ty-a*right+b*w;
+    if(!pick||!gain||i===5)return [u,north];
+    h=heightAt(u,north)*gain;
+  }
+}
+function centralView(cam){
+  const v=getView(cam);
+  return {...v,adjusted:tiled(),r:v.r*(o.outer?OUTER_RATIO:1)};
+}
+// Keep the full orbit at a neighbour's viewing distance. Finish steering
+// before the overview controls disappear and hold centre until the last
+// outside shell has faded. The map then regains its own pan/zoom anchor.
+const hiveOrbit=z=>ease01((.69-z)/.43);
+const nearestYaw=(angle,from)=>from+wrapX((angle-from)/180)*180;
+function constrain(){
+  if(o.outer&&o.hive){
+    const fan=3.55*ease01((goal.zoom-.102)/.145)*hiveOrbit(goal.zoom);
+    const max=(fan+1.04*ease01((goal.zoom-.84)/.38))/OUTER_RATIO;
+    if(!max){goal.tx=goal.ty=0;return}
+    const k=Math.min(1,max/Math.max(.00001,Math.hypot(goal.tx,goal.ty)));
+    goal.tx*=k;goal.ty*=k;return;
+  }
+  if(goal.zoom<=1){goal.tx=goal.ty=0;return}
+  const dist=Math.hypot(goal.tx,goal.ty);
+  const k=Math.min(1,(o.outer?1.061/OUTER_RATIO:1.04)*Math.min(1,1.3*(goal.zoom-1))/Math.max(.00001,dist));
+  goal.tx*=k;goal.ty*=k;
+}
+function onStreet(){
+  return o.districts&&goal.zoom===maxZoom()&&renderer?.districts?.current()&&renderer.cityStats().roads>0;
+}
+function turn(yaw,tilt){
+  const eye=onStreet()&&centralView(goal).flight;
+  goal.yaw=yaw;goal.tilt=clamp(tilt,o.outer&&o.hive&&goal.zoom<.84?23:4,90);
+  if(eye){
+    const next=centralView(goal).flight;
+    goal.tx+=eye.ex-next.ex;goal.ty+=eye.ey-next.ey;
+  }
+  matchMode();dirty=true;
+}
+function moveByKey(dx,dy){
+  if(!onStreet())return pan(dx*75,dy*75);
+  const view=centralView(goal),step=1.65*view.r/20000000;
+  pan(dx*step,dy*step*view.s);
+}
+function pan(dx,dy){
+  const {r,a,s}=centralView(goal),c=Math.cos(a),b=Math.sin(a);
+  goal.tx-=(dx*c+dy*b/s)/r;
+  goal.ty-=(dy*c/s-dx*b)/r;
+  constrain();matchMode();dirty=true;
+}
+function zoom(f,cx,cy){
+  const prev=goal.zoom,next=clamp(prev*f,minZoom(),maxZoom());
+  const guided=o.outer&&o.hive&&Math.min(prev,next,cam.zoom)<.84;
+  const v=cx==null||guided?null:centralView(goal);
+  const p=v&&screenToDisk(v,cx,cy);
+  goal.zoom=next;
+  if(guided&&next>prev&&prev<.69&&next>.26){
+    // Ratios of residual weights telescope across wheel/touch events.
+    // A single large gesture and a series of small ones follow one course.
+    const keep=hiveOrbit(next)/hiveOrbit(prev);
+    if(keep){goal.tx*=keep;goal.ty*=keep}
+    else goal.tx=goal.ty=0;
+    goal.tilt+=(startingTilt()-goal.tilt)*(1-keep);
+    const heading=nearestYaw(initialCamera.yaw,goal.yaw);
+    goal.yaw=nearestYaw(goal.yaw+(heading-goal.yaw)*(1-keep),cam.yaw);
+  }
+  if(o.hive&&o.outer&&goal.zoom<.84)goal.tilt=Math.max(23,goal.tilt);
+  if(p){
+    const q=screenToDisk(centralView(goal),cx,cy);
+    if(q&&Math.hypot(p[0]-q[0],p[1]-q[1])*v.r<innerHeight*1.35){
+      goal.tx+=p[0]-q[0];goal.ty+=p[1]-q[1];
+    }
+  }
+  constrain();matchMode();dirty=true;
+}
+function flyTo(lat,lon,span,tilt,code){
+  setOverlay(0);selectedCode=code;
+  Object.assign(o,{atlas:true,map:0,spin:0,marker:false});
+  const [tx,ty]=Carto.xy(lat,lon),yaw=Carto.forward(lat,lon);
+  Object.assign(goal,{tx,ty,tilt,yaw:nearestYaw(yaw,cam.yaw),zoom:1});
+  goal.zoom=clamp(Math.min(innerWidth*.78,innerHeight*.55)/(centralView(goal).r*span),1.2,maxZoom());
+  matchMode();dirty=true;closePanel(false);stage.focus({preventScroll:true});
+}
+function visitCountry(n){
+  if(o.borders)prepareCountryPaths();
+  o.lat=n.lat;o.lon=n.lon;
+  flyTo(n.lat,n.lon,n.span*.0059,90,n.code);
+  if(n.code==='ATA')notice(tr("Ice ring · artistic reconstruction"));
+}
+function descend(){
+  if(!gpu)return;
+  const other=o.outer&&o.hive&&Math.hypot(goal.tx,goal.ty)*OUTER_RATIO>1.1;
+  if((!other&&goal.zoom<2)||!tiled())flyTo(27.81,86.92,.025,23,null);
+  goal.tilt=15;
+  goal.zoom=clamp(innerHeight*.95/(centralView({...goal,zoom:1}).r*.00155),1,maxZoom());
+  o.spin=0;setOverlay(0);matchMode();dirty=true;closePanel(false);
+}
+function landHere(){
+  goal.tilt=12;goal.zoom=maxZoom();
+  o.spin=0;setOverlay(0);matchMode();dirty=true;closePanel(false);
+}
+const cameraMoving=()=>cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty||cam.tilt!==goal.tilt||cam.yaw!==goal.yaw;
+function advanceCamera(dt){
+  const overview=o.hive&&o.outer&&Math.min(cam.zoom,goal.zoom)<.84;
+  const t=reduced?1:1-Math.exp(-Math.min(dt,.19)*(overview?7.8:9.5));
+  // Large wheel bursts can request the entire approach in a single frame.
+  // Limit angular travel even if the previous frame was unusually long.
+  const steering=overview&&goal.zoom>cam.zoom&&goal.zoom>.26;
+  const remaining=steering?Math.max(Math.abs(goal.yaw-cam.yaw),2*Math.abs(goal.tilt-cam.tilt)):0;
+  const angle=remaining?Math.min(t,Math.min(24,240*dt)/remaining):t;
+  let speed=overview?Math.min(.28,dt*2.45):dt*5;
+  // Keep enough of the approach in front of us to finish a large turn.
+  if(remaining>24)speed=Math.min(speed,Math.log(.84/cam.zoom)*angle);
+  const dist=Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty);
+  const clearance=dist?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
+  const destination=Math.min(goal.zoom,clearance);
+  // Ease out first when jumping across continents, then descend on the same axis.
+  const travel=(steering?Math.min(.34,t):t)*Math.min(1,clearance/cam.zoom);
+  for(const k of ['tx','ty','zoom','tilt','yaw']){
+    const b=k==='zoom'?destination:goal[k];
+    const epsilon=(k==='tx'||k==='ty') ? .00005/Math.max(1,goal.zoom,cam.zoom) :
+      k==='zoom'?Math.max(.000001,goal.zoom*.00006):.001;
+    if(reduced||Math.abs(cam[k]-goal[k])<epsilon)cam[k]=goal[k];
+    else if(k==='zoom')cam[k]*=Math.exp(clamp(Math.log(b/cam[k])*t,-speed,speed));
+    else cam[k]+=(b-cam[k])*(k==='tx'||k==='ty'?travel:angle);
+  }
+}

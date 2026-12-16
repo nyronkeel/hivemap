@@ -1,0 +1,580 @@
+'use strict';
+
+// The free, equal-pressure films have radius R. Pin the partition 45%
+// lower, keeping the ice socket and the apex fixed. Each meridian is now
+// a circular arc through the pinned edge with a horizontal crown tangent.
+const contact=.085,capRows=10,shellAltitude=1.14,shellShapes=new WeakMap();
+function shellProfile(R,d2){
+  const sag=R-Math.sqrt(Math.max(0,R*R-d2));
+  const drop=.55*sag+.45*shellAltitude*(1-contact);
+  return .5*(d2/drop+drop);
+}
+// Axial clearance for orbit planning. Store one half-plane per side, not
+// the whole mesh. In the straight roof polygon, max(dot(edge,p)) = r/a,
+// where a is the distance from the cell centre to the joint on this ray.
+const shellPlanes=new WeakMap();
+function shellRoofZ(cell,x,y,o){
+  let planes=shellPlanes.get(cell);
+  if(!planes){
+    const rim=cell.edge,n=rim.length;
+    planes=new Float64Array(n/6);
+    for(let i=0;i<n;i+=12){
+      const [a,b]=rim[i],[u,v]=rim[(i+12)%n];
+      const [dx,dy]=Hive.offset(a,b),[du,dv]=Hive.offset(u,v);
+      const nx=v+dv-b-dy,ny=a+dx-u-du;
+      const h=nx*(a+dx-cell.x)+ny*(b+dy-cell.y);
+      planes[i/6]=nx/h;planes[i/6+1]=ny/h;
+    }
+    shellPlanes.set(cell,planes);
+  }
+  const dx=x-cell.x,dy=y-cell.y,d2=dx*dx+dy*dy;
+  let rise=shellAltitude;
+  if(d2>0){
+    let s=0;
+    for(let i=0;i<planes.length;i+=2)s=Math.max(s,planes[i]*dx+planes[i+1]*dy);
+    const rho=shellProfile(cell.filmRadius,d2/(s*s));
+    rise+=Math.sqrt(Math.max(0,rho*rho-d2))-rho;
+  }
+  const z=.160+Hive.slope*(x*x+y*y)+rise*o.shellHeight*.01;
+  return z>2.14?2.30-.16*Math.exp((2.14-z)/.16):z;
+}
+function shellShape(cell){
+  if(shellShapes.has(cell))return shellShapes.get(cell);
+  const {edge:rim,x:cx,y:cy}=cell;
+  const R=cell.filmRadius;
+  const base=(x,y)=>.160+Hive.slope*(x*x+y*y);
+  const circle=rim.map(([x,y])=>{
+    // Undo the salt-flat warp only above the ice. Rounding at 1e-7 scene
+    // units keeps opposite copies exactly coincident in the GPU buffers.
+    const [dx,dy]=Hive.offset(x,y);
+    return [Math.round((x+dx)*1e7)*1e-7,Math.round((y+dy)*1e7)*1e-7];
+  });
+  let radius=0,extent=0;
+  for(let i=0;i<rim.length;i++){
+    const d=Math.hypot(circle[i][0]-cx,circle[i][1]-cy);
+    radius+=d/rim.length;
+    extent=Math.max(extent,d,Math.hypot(rim[i][0]-cx,rim[i][1]-cy));
+  }
+  const rows=[],bases=[];
+  const seamDistance2=circle.map(([x,y])=>{
+    // Both sides of a bisector, including a triple junction, must use
+    // the same radius even after rounding their shared coordinates.
+    let d2=Infinity;
+    for(const site of Hive.sites)d2=Math.min(d2,(x-site.x)**2+(y-site.y)**2);
+    return d2;
+  });
+  const radii=seamDistance2.map(d2=>shellProfile(R,d2));
+  const angles=circle.map(([x,y],i)=>Math.asin(Math.hypot(x-cx,y-cy)/radii[i]));
+  for(let j=1;j<=capRows;j++){
+    // Sample by angle so even the moving LOD resolves the steep shoulder.
+    const row=circle.map(([u,v],i)=>{
+      const f=Math.sin(angles[i]*j/capRows)/Math.sin(angles[i]);
+      const x=j===capRows?u:cx+(u-cx)*f,y=j===capRows?v:cy+(v-cy)*f;
+      const d2=j===capRows?seamDistance2[i]:(x-cx)**2+(y-cy)**2;
+      const rho=radii[i];
+      return [x,y,1+(Math.sqrt(rho*rho-d2)-rho)/shellAltitude];
+    });
+    rows.push(row);
+    bases.push(Float32Array.from(row,([x,y])=>base(x,y)));
+  }
+  // A short bevel separates the arc normals from the vertical faces.
+  // The straight seam at the top still belongs to the cap. The lower
+  // edge of the pane and its buried socket BOTH sit on the ice centreline.
+  // Extend the socket vertically through the actual rasterised crest even
+  // at the lowest roof setting. Both neighbours use identical endpoints.
+  rows.push(rows.at(-1).map(([x,y,z])=>[x,y,z-.012]),
+            rim.map(([x,y])=>[x,y,contact]),
+            rim.map(([x,y])=>[x,y,0]));
+  bases.push(bases.at(-1),Float32Array.from(rim,([x,y])=>Hive.lift(x,y)+.145),
+             Float32Array.from(rim,([x,y])=>Hive.lift(x,y)+.025));
+  const shape={rows,apex:[cx,cy,1],radius,extent,bases,crown:base(cx,cy),R,radii};
+  shellShapes.set(cell,shape);
+  return shape;
+}
+// The offline ice and these rims share the very same chord endpoints.
+function beltRims(cell){
+  return cell.bands;
+}
+
+// The pressure on each inner cap rounds the crest while leaving its base
+// pinned to its own ice ridge. Gently relax deviations near the pole.
+function innerCap(cell,band,kind,n,rings){
+  const centre=kind>1;
+  const x0=band?.x0??0,y0=band?.y0??0;
+  const span=kind===2?233/448:123/448;
+  const base=centre?0:cell.water;
+  const nodes=[];
+  let radius=0,extent=0,smallest=Infinity;
+  for(let i=0;i<n;i++){
+    const a=i*Math.PI*2/n,x=Math.cos(a),y=Math.sin(a);
+    const point=band?.rim[i];
+    const r=point?Math.hypot(point[0]-x0,point[1]-y0):kind===2?Hive.secondRadius(x,y):Hive.firstRadius(x,y);
+    nodes.push([x,y,r]);
+    radius+=r/n;
+    smallest=Math.min(smallest,r);
+    extent=Math.max(extent,Math.hypot(x0+x*r-cell.x,y0+y*r-cell.y));
+  }
+  const height=centre?span*(kind===2?.885:1)/shellAltitude:radius*.78/shellAltitude;
+  // A spherical segment of rise h and mean footprint a has R=(a²+h²)/2h.
+  // Keep the calibrated polar sky on the inner chart. Relax noncircular
+  // footprints into the spherical segment progressively away from the pole.
+  const h=height*shellAltitude,theta=kind===3?Math.PI/2:2*Math.atan(h/radius);
+  // d/ds [s*(core+(r-core)*s²)] must stay positive at every inset.
+  const core=Math.min(radius,1.35*smallest);
+  const rows=[],bases=[];
+  for(let j=1;j<=rings;j++){
+    const a=j*theta/rings,s=Math.sin(a)/Math.sin(theta);
+    const z=j===rings?0:(Math.cos(a)-Math.cos(theta))/(1-Math.cos(theta));
+    rows.push(nodes.map(([x,y,r])=>{
+      const t=s*(core+(r-core)*s*s);
+      return [x0+t*x,y0+t*y,height*z];
+    }));
+    bases.push(new Float32Array(n).fill(base));
+  }
+  return {cell,kind,rows,apex:[x0,y0,height],radius,extent,bases,crown:base};
+}
+function shellRecords(cells,chartOnly=false){
+  const list=[];
+  if(!chartOnly){
+    for(const cell of cells)list.push({cell,kind:0,...shellShape(cell)});
+    for(const cell of cells){
+      for(const band of beltRims(cell))list.push(innerCap(cell,band,1,band.rim.length,8));
+    }
+  }
+  const center=cells.find(c=>!c.id);
+  if(center&&chartOnly){
+    list.push(innerCap(center,null,2,144,24),innerCap(center,null,3,112,20));
+  }
+  return list;
+}
+function shellMesh(cells,chartOnly=false) {
+  const records=shellRecords(cells,chartOnly);
+  let vertices=0,faces=0;
+  for(const {rows} of records){
+    const n=rows[0].length;
+    vertices+=1+n*rows.length;
+    faces+=n*(2*rows.length-1);
+  }
+  const data=new Float32Array(6*vertices);
+  // Both distances travel with the worker's existing buffer. Corners are
+  // the actual three-cell intersections, not a projected hexagon pattern.
+  const support=new ArrayBuffer(14*vertices);
+  const elevation=new Float32Array(support,0,3*vertices);
+  const profile=new Uint8Array(support,elevation.byteLength,vertices);
+  const corner=new Uint8Array(support,elevation.byteLength+vertices,vertices);
+  const Index=vertices>65535?Uint32Array:Uint16Array;
+  const indices=new Index(3*faces);
+  const bounds=new Int32Array([vertices,vertices,vertices]);
+  let cursor=0,offset=0;
+  const batches=records.map(({cell,kind,rows,apex,extent,bases,crown,radius,radii},serial)=>{
+    const rings=rows.length,n=rows[0].length;
+    const first=offset,top=cursor/6;
+    // Both sides traverse a common wall in reverse. For a nonplanar
+    // quad use the same physical diagonal on both sides, even in motion.
+    // Otherwise the two pieces separate into overlapping wedges.
+    function strip(target,k,prev,base,j){
+      for(let i=0;i<n;i++){
+        const next=(i+1)%n,u=base+i,v=base+next;
+        if(prev===top){
+          target[k++]=top;target[k++]=u;target[k++]=v;continue;
+        }
+        const a=prev+i,b=prev+next;
+        const reverse=!kind&&j>=capRows&&
+          (data[u*6]>data[v*6]||data[u*6]===data[v*6]&&data[u*6+1]>data[v*6+1]);
+        target[k++]=a;target[k++]=u;target[k++]=reverse?b:v;
+        target[k++]=reverse?u:a;target[k++]=v;target[k++]=b;
+      }
+      return k;
+    }
+    for(let k=0;k<kind;k++)bounds[k]=Math.min(bounds[k],top);
+    elevation[3*top]=crown;
+    if(!kind){
+      elevation[3*top+1]=-2*Hive.slope*apex[0];
+      elevation[3*top+2]=-2*Hive.slope*apex[1];
+    }
+    data.set([...apex,0,0,1],cursor);cursor+=6;
+    for(let j=0;j<rings;j++){
+      const row=rows[j],base=cursor/6;
+      for(let i=0;i<n;i++){
+        const left=row[(i+n-1)%n],right=row[(i+1)%n];
+        const tx=right[0]-left[0],ty=right[1]-left[1];
+        const above=j===0?apex:rows[j-1][i];
+        const bottom=j>=rings-(kind?1:2)?j:j+1;
+        const below=rows[bottom][i];
+        const k=cursor/2;
+        elevation[k]=bases[j][i];
+        // 0 at the crown, 120 along the shared roof edge, 240 at the
+        // socket. Inner shells have no flat pane and use Fresnel alone.
+        if(!kind)profile[base+i]=j<capRows?Math.round(120*(j+1)/capRows):
+          j===capRows?123:j===capRows+1?219:240;
+        if(!kind&&j>=capRows-1){
+          const end=row[i%12<6?i-i%12:(i-i%12+12)%n];
+          corner[base+i]=Math.min(255,Math.round(255*Math.hypot(row[i][0]-end[0],row[i][1]-end[1])));
+        }
+        data.set(row[i],cursor);cursor+=3;
+        if(!kind&&j<capRows){
+          // The exact radial derivative and the circumferential tangent
+          // give one smooth normal, shared by both levels of detail.
+          const x=row[i][0],y=row[i][1],dx=x-apex[0],dy=y-apex[1];
+          const d2=dx*dx+dy*dy,radial=d2/(shellAltitude*Math.sqrt(radii[i]**2-d2));
+          const dz=left[2]-right[2],det=dx*ty-dy*tx;
+          const a=(radial*ty-dy*dz)/det,b=(dx*dz-radial*tx)/det;
+          const m=1/Math.hypot(a,b,1);
+          elevation[k+1]=-2*Hive.slope*x*m;
+          elevation[k+2]=-2*Hive.slope*y*m;
+          data[cursor++]=a*m;data[cursor++]=b*m;data[cursor++]=m;
+        }else{
+          const a=(above[2]-below[2])*ty,b=(below[2]-above[2])*tx;
+          const c=(below[0]-above[0])*ty-(below[1]-above[1])*tx;
+          const m=1/Math.hypot(a,b,c);
+          // Separate fixed offsets from inflation, avoiding a mesh update
+          // when the height slider changes.
+          const dz=(j?bases[j-1][i]:crown)-bases[bottom][i];
+          const ds=bases[j][(i+1)%n]-bases[j][(i+n-1)%n];
+          elevation[k+1]=(dz*ty+(below[1]-above[1])*ds)*m;
+          elevation[k+2]=(-dz*tx-(below[0]-above[0])*ds)*m;
+          data[cursor++]=a*m;data[cursor++]=b*m;data[cursor++]=c*m;
+        }
+      }
+      offset=strip(indices,offset,j?base-n:top,base,j);
+    }
+    // Drop horizontal rows in motion, never the contacts along the rim.
+    const levels=[];
+    for(let j=1;j<(kind?rings:capRows);j+=2)levels.push(j);
+    if(!kind)levels.push(capRows,capRows+1,capRows+2);
+    const coarse=new Index(3*(2*levels.length-1)*n);
+    let prev=top,k=0;
+    for(const j of levels){
+      const base=top+1+j*n;
+      k=strip(coarse,k,prev,base,j);
+      prev=base;
+    }
+    return {cell,kind,radius,extent,serial,offset:first*indices.BYTES_PER_ELEMENT,count:offset-first,coarse};
+  });
+  return {data,elevation,indices,batches,bounds};
+}
+
+function shellHeights(o){
+  const alt=shellAltitude*o.shellHeight/100,inner=(o.domeKm??16000)/20000;
+  const medium=Math.max(alt,shellAltitude*(inner*123/448+.065)/(.885*233/448));
+  return [alt,alt,medium,shellAltitude*inner];
+}
+function shellPose(v,o,w,h){
+  if(!o.outer||!o.shells||!o.shellOpacity||!o.shellHeight||v.zoom>=2.35)return;
+  const hive=o.hive?(o.hiveFade??1):0;
+  const middle=o.nested?1-ease01((v.zoom-.95)/1.4):0;
+  // At the central disk hand off to the sky in scene.js at exactly the
+  // same zoom and height, without layering a second copy over it.
+  const inside=o.hive&&o.nested&&o.dome?1-ease01((v.zoom-Hive.passage.overlay)/.38):0;
+  if(!hive&&!middle&&!inside)return;
+  const weights=[hive,o.nested?hive:0,middle,inside];
+  const heights=shellHeights(o);
+  const ca=Math.cos(v.a),sa=Math.sin(v.a);
+  return {ca,sa,heights,weights,innerRadius:(o.radius??100)/100,opacity:o.shellOpacity*.01,
+    along:(sa*v.flight.tx+ca*v.flight.ty)*OUTER_RATIO,w,h};
+}
+
+function shellVisible(batch,v,p){
+  const {cell,kind}=batch;
+  const extent=batch.extent*(kind===3?p.innerRadius:1);
+  if(p.weights[kind]<=.001)return false;
+  const x=p.ca*cell.x-p.sa*cell.y,y=p.sa*cell.x+p.ca*cell.y;
+  batch.depth=y;
+  // The compressed crown never reaches 2.30. Clip the entire prism in
+  // homogeneous space, including panels that cross the camera plane.
+  return p.visible(x,y,extent,extent,0,2.30);
+}
+
+function createChartCaps(gl,main,shaders){
+  return createShells(gl,main,null,shaders,true);
+}
+// Shared angular clearance for transparent films and aerial lights.
+// In scaled coordinates the Earth cap is the upper unit hemisphere.
+const skyClearanceGLSL=`
+    uniform vec3 eyePosition;
+    uniform vec2 inverseRadius;
+    float skyDistance(vec3 site){
+      vec3 ray=site*inverseRadius.xxy-eyePosition;
+      float along=max(0.,-dot(ray,eyePosition)/max(.000001,dot(ray,ray)));
+      if(ray.z<0.)along=min(along,-eyePosition.z/ray.z);
+      return length(eyePosition+along*ray);
+    }`;
+function setSkyClearance(gl,eyePosition,inverseRadius,v,o){
+  const f=v.flight,r=1/Math.max(1,o.radius*.01),h=MODEL_RADIUS_KM/o.domeKm;
+  gl.uniform2f(inverseRadius,r/f.ratio,h/f.ratio);
+  gl.uniform3f(eyePosition,f.ex*r,f.ey*r,(f.z+f.D*v.s)*h);
+}
+function createShells(gl,main,preparedScene,shaders,chartOnly=false){
+  const {program,shader}=shaders.begin(chartOnly?'chart caps':'shells');
+  shader(gl.VERTEX_SHADER,`#version 300 es
+    layout(location=0) in vec3 position;
+    layout(location=1) in vec3 normal;
+    layout(location=2) in vec3 elevation;
+    layout(location=3) in float profile;
+    layout(location=4) in float corner;
+    ${Hive.lensGLSL}
+    ${skyClearanceGLSL}
+    uniform vec4 frame; // center in pixels, scene radius, central chart weight
+    uniform vec4 pose;  // yaw cosine & sine, opacity and inner radius scale
+    uniform ivec3 bounds;
+    uniform vec4 heights,weights;
+    uniform vec4 eye;   // tilt sine & cosine, viewport dimensions
+    out vec3 N,toEye;
+    out float transmission;
+    out float arc;
+    out vec3 wall;
+    void main(){
+      mat2 rot=mat2(pose.x,pose.y,-pose.y,pose.x);
+      int kind=gl_VertexID<bounds.x?0:gl_VertexID<bounds.y?1:gl_VertexID<bounds.z?2:3;
+      float scale=kind==3?pose.w:1.;
+      vec2 q=rot*position.xy*scale;
+      transmission=pose.z*weights[kind];
+      if(kind<2)transmission*=1.-smoothstep(8.87,9.13,length(position.xy));
+      float z=position.z*heights[kind]+elevation.x;
+      // Leave a film of liquid over the tallest cap even at 160% inflation.
+      // A continuous slope keeps the highlights smooth across the limit.
+      float compression=1.;
+      if(z>2.14){
+        compression=exp((2.14-z)/.16);
+        z=2.30-.16*compression;
+      }
+      vec2 px=frame.xy+frame.z*vec2(q.x,q.y*eye.x-z*eye.y);
+      gl_Position=hiveClip(px,q.y*eye.y+z*eye.x,eye.zw,frame.z);
+      toEye=vec3((lens.xy-px)*lens.z,gl_Position.w);
+      transmission*=smoothstep(.08,.26,gl_Position.w);
+      // The near wall of a neighbouring cell can span the chart as
+      // the eye descends. Soften those panels before revealing the grid.
+      if(kind<3&&frame.w>0.){
+        float distanceFromChart=skyDistance(vec3(position.xy,z));
+        transmission*=mix(1.,smoothstep(1.22,2.02,distanceFromChart),frame.w);
+      }
+      vec2 n=rot*(normal.xy*heights[kind]+elevation.yz)*(compression/scale);
+      N=normalize(vec3(n.x,n.y*eye.x-normal.z*eye.y,n.y*eye.y+normal.z*eye.x));
+      arc=profile/120.;
+      wall=vec3(corner,eye.y,eye.x);
+    }`);
+  shader(gl.FRAGMENT_SHADER,`#version 300 es
+    precision highp float;
+    in vec3 N,toEye;
+    in float transmission;
+    in float arc;
+    in vec3 wall;
+    out vec4 color;
+    void main(){
+      vec3 n=normalize(N),v=normalize(toEye);
+      // Interpolated normals can cross the eye plane within one facing
+      // triangle. Preserve a narrow glint instead of a solid white wedge.
+      float mu=min(1.,abs(dot(n,v)));
+      vec3 ray=2.*mu*n-v;
+      // Grazing-angle reflection outlines the curved silhouette. Where
+      // neighbouring bubbles meet, catch a narrower glint along their
+      // actual roof edge, softened by the pixel footprint in distant views.
+      float g=1.-mu,g2=g*g;
+      float fresnel=.04+.96*g2*g2*g;
+      float rim=1.-smoothstep(.0,.17+min(.32,fwidth(mu)),mu);
+      float panel=smoothstep(1.,1.045,arc);
+      float joint=1.-smoothstep(.0,.023+min(.13,1.32*fwidth(arc)),abs(arc-1.));
+      // Reconstruct the elevation of the reflected ray. Two soft bands
+      // suggest the ice cliffs and a skylight without a second scene pass.
+      // Preserve transmission through the middle even on moonless worlds.
+      float altitude=ray.z*wall.z-ray.y*wall.y;
+      float sky=smoothstep(-.48,.93,altitude-.18*ray.x);
+      float cool=clamp(.45-.51*n.y-.19*n.x,0.,1.);
+      float shoulder=smoothstep(.42,.99,arc)*(1.-panel);
+      float blur=min(fwidth(altitude),.14);
+      float horizon=1.-smoothstep(.0,.24+blur,abs(altitude+.12));
+      float glint=(1.-smoothstep(.0,.18+blur,abs(altitude-.48+.24*ray.x)))*smoothstep(.0,.79,-ray.x);
+      vec3 tint=mix(vec3(.025,.092,.183),vec3(.28,.565,.79),sky);
+      float glow=.15*horizon+.22*glint+.14*sky*shoulder+.85*rim+.88*joint;
+      tint=mix(tint,vec3(.73,.917,1.),min(1.,glow));
+      float alpha=.044+.027*sky+.56*fresnel+.31*rim+
+                  (.074+.04*sky)*shoulder+.058*horizon+.08*glint;
+      alpha=alpha*mix(1.,.24,panel)+joint*(.51+.22*cool);
+      float w=min(.074,.66*fwidth(wall.x));
+      float side=panel*smoothstep(.035,.46,wall.y);
+      if(side>0.){
+        float edge=1.-smoothstep(.002,.015+w,wall.x);
+        float shoulder=1.-smoothstep(.0,.066+w,wall.x);
+        float foot=smoothstep(1.70,1.98,arc);
+        float facing=smoothstep(-.83,.91,n.x-.23*n.y);
+        float depth=smoothstep(1.08,1.94,arc);
+        float facet=clamp(.23+.51*facing+.17*sky-.15*depth,.0,1.);
+        vec3 film=mix(vec3(.016,.095,.205),vec3(.41,.736,.922),facet);
+        float sparkle=min(1.,.93*edge+.24*shoulder+.48*foot+.27*rim+.48*joint);
+        film=mix(film,vec3(.72,.91,1.),sparkle);
+        float density=.256+.114*depth+.10*fresnel+.16*foot+.46*edge+.1*shoulder;
+        tint=mix(tint,film,side);
+        alpha=mix(alpha,density,side);
+      }
+      float coverage=min(.93,alpha)*transmission;
+      if(coverage<.001)discard;
+      color=vec4(tint,coverage);
+    }`);
+  let frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius;
+  shaders.afterLink(()=>{
+    [frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius]=
+      ['frame','pose','eye','bounds','heights','weights','lens','eyePosition','inverseRadius'].map(key=>gl.getUniformLocation(program,key));
+  });
+  let vao,vbo,ebo,ibo,packet,mesh,lastKey='',count=0;
+  function upload(){
+    mesh??=preparedScene?.shells??shellMesh(Hive.cells,chartOnly);
+    if(preparedScene)preparedScene.shells=mesh;
+    packet=new mesh.indices.constructor(mesh.indices.length);
+    vao=gl.createVertexArray();vbo=gl.createBuffer();ibo=gl.createBuffer();
+    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
+    gl.bufferData(gl.ARRAY_BUFFER,mesh.data,gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,mesh.indices.byteLength,gl.DYNAMIC_DRAW);
+    for(let i=0;i<2;i++){
+      gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,i*12);
+    }
+    ebo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,ebo);
+    gl.bufferData(gl.ARRAY_BUFFER,mesh.elevation.buffer,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.FLOAT,false,12,0);
+    gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,1,gl.UNSIGNED_BYTE,false,1,mesh.elevation.byteLength);
+    gl.enableVertexAttribArray(4);gl.vertexAttribPointer(4,1,gl.UNSIGNED_BYTE,true,1,mesh.elevation.byteLength+mesh.data.length/6);
+    // Only the compact CPU mesh is retained for the next flight.
+    if(!chartOnly)for(const c of Hive.cells)shellShapes.delete(c);
+  }
+  function drawShells(v,o,writeDepth=false){
+    const p=shellPose(v,o,gl.drawingBufferWidth,gl.drawingBufferHeight);
+    if(!p||preparedScene?.pending||(chartOnly?!p.weights[2]&&!p.weights[3]:!p.weights[0]))return;
+    const projection=Hive.lens(v);
+    p.visible=Hive.frustum(v,p.w,p.h,projection);
+    if(!vao)upload();
+    const visible=mesh.batches.filter(b=>shellVisible(b,v,p)).sort((a,b)=>a.depth-b.depth||a.radius-b.radius);
+    if(!visible.length){gl.bindVertexArray(null);return}
+    const coarse=!chartOnly&&(o.moving&&v.r<180||v.r<48);
+    const key=(coarse?'L':'H')+visible.map(b=>b.serial).join('.');
+    gl.useProgram(program);gl.bindVertexArray(vao);
+    // Keep transparency order without a draw call per bubble. Only rebuild
+    // the element list when the visible set, detail or depth order changes.
+    if(key!==lastKey){
+      count=0;
+      for(const b of visible){
+        const i=b.offset/packet.BYTES_PER_ELEMENT;
+        const range=coarse?b.coarse:mesh.indices.subarray(i,i+b.count);
+        packet.set(range,count);count+=range.length;
+      }
+      gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER,0,packet,0,count);lastKey=key;
+    }
+    gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    setSkyClearance(gl,eyePosition,inverseRadius,v,o);
+    gl.uniform4f(frame,v.x,v.y,v.r,ease01((v.zoom-.30)/.31));
+    gl.uniform4f(pose,p.ca,p.sa,p.opacity,p.innerRadius);
+    gl.uniform3iv(bounds,mesh.bounds);gl.uniform4fv(weights,p.weights);gl.uniform4fv(heights,p.heights);
+    gl.uniform4f(eye,v.s,v.c,p.w,p.h);
+    gl.uniform4fv(lens,projection);
+    // Screen Y is inverted in the vertex shader. Drop the far face before
+    // rasterisation and draw the transparent caps from the inside out.
+    gl.enable(gl.CULL_FACE);gl.frontFace(gl.CW);gl.cullFace(gl.BACK);
+    if(o.hive)gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(!!writeDepth&&!!o.hive);
+    gl.drawElements(gl.TRIANGLES,count,packet.BYTES_PER_ELEMENT===2?gl.UNSIGNED_SHORT:gl.UNSIGNED_INT,0);
+    gl.disable(gl.CULL_FACE);gl.frontFace(gl.CCW);
+    gl.depthMask(true);gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);gl.bindVertexArray(null);gl.useProgram(main);
+  }
+  drawShells.release=()=>{
+    if(!vao)return;
+    gl.deleteVertexArray(vao);gl.deleteBuffer(vbo);gl.deleteBuffer(ebo);gl.deleteBuffer(ibo);
+    vao=vbo=ebo=ibo=packet=null;lastKey='';
+  };
+  return drawShells;
+}
+
+// Canvas fallback uses the projected silhouette of the same caps. A projected
+// footprint alone would collapse into a thin strip when the camera tilts.
+function drawFlatShells(ctx,v,o){
+  const p=shellPose(v,o,ctx.canvas.width,ctx.canvas.height);
+  if(!p)return;
+  // Canvas applies the perspective transform to the entire composite.
+  p.visible=Hive.frustum(v,p.w,p.h,[0,0,0,0]);
+  const chart=drawFlatShells.chart??=shellRecords(Hive.cells,true);
+  const fields=p.weights[0]?(drawFlatShells.fields??=shellRecords(Hive.cells)):[];
+  const visible=chart.concat(fields).filter(b=>shellVisible(b,v,p))
+    .sort((a,b)=>a.depth-b.depth||a.radius-b.radius);
+  function height(z){return z>2.14?2.30-.16*Math.exp((2.14-z)/.16):z}
+  function cross(a,b,c){
+    return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+  }
+  function half(points){
+    const line=[];
+    for(const q of points){
+      while(line.length>1&&cross(line[line.length-2],line[line.length-1],q)<=0)line.pop();
+      line.push(q);
+    }
+    line.pop();return line;
+  }
+  ctx.save();
+  for(const {cell,kind,depth,rows,apex,radius,bases,crown} of visible){
+    const fade=kind>=2?1:(1-ease01((Math.abs(depth-p.along)*v.r*v.c/p.h-.65)/1.17))*
+               (1-ease01((Math.hypot(cell.x,cell.y)-6.8)/1.4));
+    if(!fade)continue;
+    const alt=p.heights[kind],peak=height(alt*apex[2]+crown)-crown;
+    const scale=kind===3?p.innerRadius:1;
+    const x=v.x+(p.ca*apex[0]-p.sa*apex[1])*v.r;
+    const y=v.y+((p.sa*apex[0]+p.ca*apex[1])*v.s-crown*v.c)*v.r;
+    const points=[[x,y-v.r*peak*v.c]],rim=[];
+    for(let j=0;j<rows.length;j+=j===rows.length-2?1:2){
+      const bottom=j===rows.length-1;
+      for(let i=0;i<rows[j].length;i+=bottom?1:2){
+        const [u,w,z]=rows[j][i];
+        const h=bottom?Hive.lift(u,w):height(z*alt+bases[j][i]);
+        const q=[v.x+(u*p.ca-w*p.sa)*scale*v.r,v.y+((u*p.sa+w*p.ca)*scale*v.s-h*v.c)*v.r];
+        points.push(q);
+        if(bottom)rim.push(q);
+      }
+    }
+    points.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+    // At the front use the actual shoreline, including concave bays.
+    // The projected raster follows the bowl, with no displaced ice crest.
+    const line=half(points);
+    let left=0,right=0;
+    for(let i=1;i<rim.length;i++){
+      if(rim[i][0]<rim[left][0])left=i;
+      if(rim[i][0]>rim[right][0])right=i;
+    }
+    if(v.c<.025)line.splice(0,line.length,...rim);
+    else{
+      line.push(points.at(-1));
+      for(let i=right;i!==left;i=(i+1)%rim.length)line.push(rim[i]);
+      line.push(rim[left]);
+    }
+    const top=y-v.r*Math.hypot(radius*scale*v.s,peak*v.c);
+    const sky=ctx.createLinearGradient(x,top,x,y+radius*scale*v.r*v.s);
+    sky.addColorStop(0,'rgba(183,228,251,.44)');
+    sky.addColorStop(.16,'rgba(116,184,218,.17)');
+    sky.addColorStop(.53,'rgba(65,145,194,.054)');
+    sky.addColorStop(1,'rgba(22,76,125,.25)');
+    ctx.globalAlpha=Math.min(1,fade*p.opacity*p.weights[kind]);
+    ctx.beginPath();for(const q of line)ctx.lineTo(q[0],q[1]);ctx.closePath();
+    ctx.fillStyle=sky;ctx.fill();
+    ctx.lineWidth=Math.max(1,v.r*.005);ctx.strokeStyle='rgba(201,239,255,.79)';ctx.stroke();
+    // The fallback has no depth buffer. Draw just the facing half of
+    // each shared pane, projected between the same ice foot and bevel.
+    if(!kind&&v.c>.03){
+      const seam=rows[capRows],n=seam.length;
+      ctx.globalAlpha*=Math.min(1,(v.c-.03)*2);
+      ctx.fillStyle='rgba(47,136,188,.25)';
+      ctx.strokeStyle='rgba(200,242,255,.77)';
+      for(let i=0;i<n;i+=12){
+        const end=(i+12)%n;
+        const edge=k=>{
+          const [u,w,z]=seam[k],h=height(z*alt+bases[capRows][k]);
+          return [v.x+(u*p.ca-w*p.sa)*v.r,v.y+((u*p.sa+w*p.ca)*v.s-h*v.c)*v.r];
+        };
+        const a=edge(i),b=edge(end);
+        if(a[0]<=b[0])continue;
+        ctx.beginPath();ctx.moveTo(...a);
+        for(let j=1;j<=12;j++)ctx.lineTo(...edge((i+j)%n));
+        for(let j=12;j>=0;j--)ctx.lineTo(...rim[(i+j)%n]);
+        ctx.closePath();ctx.fill();
+        ctx.beginPath();ctx.moveTo(...rim[i]);ctx.lineTo(...a);
+        for(let j=1;j<=12;j++)ctx.lineTo(...edge((i+j)%n));
+        ctx.lineTo(...rim[end]);ctx.stroke();
+      }
+    }
+  }
+  ctx.restore();
+}

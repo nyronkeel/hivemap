@@ -1,0 +1,27 @@
+# Optional standalone builds and intermediate data
+/HiveMap.html*
+/work/
+/dist/
+/World-*.jpg
+/Hive-*.jpg
+/app/terrain/*/*/*.js
+/app/terrain/*/*/*/*.js
+/app/terrain/base/ground*.js
+/app/terrain/base/lines.js
+/app/relief.js
+/app/hive-data.js
+/app/overview.js
+/app/materials-data.js
+# Local development
+.env
+.env.*
+*.pem
+*.key
+*.log
+__pycache__/
+node_modules/
+.DS_Store
+screenshots/
+reports/
+test-results/
+playwright-report/

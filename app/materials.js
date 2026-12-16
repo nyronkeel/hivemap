@@ -1,0 +1,91 @@
+'use strict';
+// Landsat / ISS residuals occupy the second R8 array slice. Sample in
+// ground coordinates, never in screen or stretched latitude-longitude UV.
+// Rows: fields, dunes, Bahama channels, mountain rock / forested folds,
+// Tsushima waves, arid foothills, glacier. All eight patches are periodic.
+const terrainMaterials=`
+  uniform highp sampler2DArray heightMap;
+  float swatch(vec2 p,float tile,float pixels){
+    if(pixels<8.||textureSize(heightMap,0).z<2)return 0.;
+    float mip=clamp(log2(460./pixels),0.,5.);
+    float edge=exp2(ceil(mip))*.5/512.;
+    vec2 uv=clamp(fract(p),vec2(edge),vec2(1.-edge));
+    uv=(uv+vec2(mod(tile,4.),floor(tile*.25)))*vec2(.25,.5);
+    return (textureLod(heightMap,vec3(uv,1.),mip).r-.502)*smoothstep(8.,45.,pixels);
+  }
+  // Dissolve the long and short wavelengths independently. The irrational
+  // scale ratio prevents the repeated landmarks of a single tiled texture.
+  float textureBand(vec2 p,float tile,float px){
+    vec2 q=mat2(.901,.434,-.434,.901)*p;
+    float one=swatch(q,tile,px);
+    float two=swatch(mat2(-1.914,1.04,-1.04,-1.914)*p+.41,tile,px*.459);
+    return one*(1.-.75*smoothstep(940.,4700.,px))+.68*two;
+  }
+  vec3 landDetail(vec3 base,vec2 p,float px,float h,float slope,float gain){
+    float on=smoothstep(180.,1820.,px);
+    if(on<=0.)return base;
+    float pale=smoothstep(.43,.75,min(base.b,base.r));
+    float warm=base.r-base.b;
+    float sand=smoothstep(.061,.192,warm)*smoothstep(.24,.52,base.r)*(1.-pale);
+    float hill=smoothstep(.075,.37,h+.6*slope);
+    float field=smoothstep(.17,.37,base.g)*(1.-smoothstep(.018,.118,base.g-base.r))
+               *(1.-smoothstep(.018,.148,h))*(1.-smoothstep(.08,.38,slope))*(1.-sand);
+    float crag=swatch(p*5.61,6.,px/5.61);
+    vec2 offset=vec2(sin(29.*p.x+34.*p.y),cos(42.*p.x-17.*p.y));
+    vec2 q=p*8.83+.043*offset+.016*crag;
+    float a=textureBand(q,4.,px/8.83);
+    if(field>.01)a=mix(a,textureBand(p*14.61,0.,px/14.61),.94*field);
+    if(sand>.01)a=mix(a,.73*textureBand(q*2.15,1.,px/19.)+.11*crag,sand);
+    if(hill+pale>.01){
+      float alpine=textureBand(q*1.41,3.,px/12.45);
+      if(pale>.01)alpine=mix(alpine,textureBand(q*.94,7.,px/8.3),pale);
+      a=mix(a,alpine,max(hill,pale));
+    }
+    if(px>6200.){
+      // Interpolate fine structure, too. Choosing the dominant material
+      // by threshold produces a false seam through foothills and snow.
+      vec2 f=p*63.+.018*crag;
+      float fine=swatch(f,4.,px/63.);
+      if(field>.01)fine=mix(fine,swatch(f,0.,px/63.),field);
+      if(sand>.01)fine=mix(fine,swatch(f,1.,px/63.),sand);
+      if(hill>.01)fine=mix(fine,swatch(f,3.,px/63.),hill);
+      if(pale>.01)fine=mix(fine,swatch(f,7.,px/63.),pale);
+      float close=swatch(mat2(161.,228.,-228.,161.)*p,6.,px/280.);
+      a+=(.85*fine+.49*close)*smoothstep(6200.,28000.,px);
+    }
+    float rel=(.69+.21*hill-.31*sand-.13*pale);
+    // Keep snow highlights and detail in the shadows of forested valleys.
+    vec3 soil=base*vec3(1.026,1.01,.994);
+    vec3 shadow=vec3(.031,.055,.076)*(.56*hill+.39*pale);
+    float value=clamp((a*rel+.132*crag)*(.46+.54*gain),-.46,.48);
+    vec3 tint=mix(vec3(.44,.55,.31),vec3(.85,.51,.22),sand);
+    vec3 colour=soil+value*(soil*.92+tint*.104)+shadow*max(0.,-value);
+    colour+=vec3(.022,.016,.005)*field*a;
+    return mix(base,colour,on);
+  }
+  vec3 seaDetail(vec3 c,vec2 p,float px,float sunGlint,float time,float wind){
+    float on=smoothstep(75.,1400.,px);
+    if(on<=0.)return c;
+    float clear=smoothstep(.118,.405,c.g-c.r);
+    float shoal=clear*smoothstep(.23,.53,c.g);
+    float bank=swatch(mat2(8.81,-6.32,6.32,8.81)*p,2.,px/10.84);
+    float channels=bank;
+    if(shoal>.015)channels+=.59*textureBand(p*22.2+.034*bank,2.,px/22.2);
+    vec2 u=mat2(.79,.61,-.61,.79)*p;
+    vec2 drift=time*min(1.,wind)*vec2(.0013,-.00075);
+    float train=textureBand(u*23.84+bank*.025+drift,5.,px/23.84);
+    if(px>2800.)train+=.76*swatch(u.yx*112.-drift*4.,5.,px/112.)*smoothstep(2800.,13000.,px);
+    // Preserve the actual shelf. Suppress the opaque bathymetry in deep
+    // water. Fine sand channels appear only where the bottom is visible.
+    vec3 deep=c*vec3(.45,.58,.72)+vec3(.003,.019,.041);
+    deep+=vec3(.003,.021,.029)*bank;
+    vec3 turquoise=c*vec3(.69,1.04,.99)+vec3(.015,.039,.037);
+    turquoise+=vec3(.035,.32,.28)*clamp(channels,-.40,.42);
+    vec3 result=mix(deep,turquoise,shoal);
+    float light=smoothstep(.095,.49,train);
+    float resolved=smoothstep(1200.,26000.,px);
+    result+=vec3(.055,.105,.134)*train*(.24+.52*wind)*(.44+.56*resolved)
+           +vec3(.085,.119,.13)*light*sunGlint;
+    return mix(c,max(vec3(.0),result),on);
+  }
+`;

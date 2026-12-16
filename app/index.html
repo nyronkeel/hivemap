@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#050c16">
+  <title>Hive Map · Honeycomb Earth Map</title>
+  <meta name="description" content="Explore a fictional flat Earth and the worlds beyond its ice walls on an open-source 3D map. Follow day and night, weather and the stars.">
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="translations.js"></script>
+  <script defer src="i18n.js"></script>
+  <script defer src="about.js"></script>
+  <script defer src="projection.js"></script>
+  <script defer src="hive.js"></script>
+  <script defer src="atmosphere.js"></script>
+  <script defer src="skyvolume.js"></script>
+  <script defer src="meteorology.js"></script>
+  <script defer src="terrain/base/places.js"></script>
+  <script defer src="areas.js"></script>
+  <script defer src="vendor/astronomy.js"></script>
+  <script defer src="observer-math.js"></script>
+  <script defer src="sky.js"></script>
+  <script defer src="cavern.js"></script>
+  <script defer src="shells.js"></script>
+  <script defer src="scene.js"></script>
+  <script defer src="catalog.js"></script>
+  <script defer src="starlight.js"></script>
+  <script defer src="precompute.js"></script>
+  <script defer src="shader.js"></script>
+  <script defer src="antialias.js"></script>
+  <script defer src="waves.js"></script>
+  <script defer src="materials.js"></script>
+  <script defer src="shore.js"></script>
+  <script defer src="ground.js"></script>
+  <script defer src="meadow.js"></script>
+  <script defer src="city-decode.js"></script>
+  <script defer src="city-mesh.js"></script>
+  <script defer src="city-worker.js"></script>
+  <script defer src="cities.js"></script>
+  <script defer src="skyline.js"></script>
+  <script defer src="city-draw.js"></script>
+  <script defer src="city-ui.js"></script>
+  <script defer src="street.js"></script>
+  <script defer src="basins.js"></script>
+  <script defer src="mist.js"></script>
+  <script defer src="resources.js"></script>
+  <script defer src="glacier.js"></script>
+  <script defer src="polar.js"></script>
+  <script defer src="ocean.js"></script>
+  <script defer src="cell-lights.js"></script>
+  <script defer src="cell-sky.js"></script>
+  <script defer src="surface.js"></script>
+  <script defer src="fallback.js"></script>
+  <!-- Deferred base assets. -->
+  <!-- Historical plates are loaded on demand. -->
+  <script defer src="legends.js"></script>
+
+  <script defer src="pyramid.js"></script>
+  <script defer src="arctic.js"></script>
+  <!-- Deferred hive textures. -->
+  <script defer src="names.js"></script>
+  <script defer src="elevation.js"></script>
+  <script defer src="flight.js"></script>
+  <script defer src="optics.js"></script>
+  <script defer src="telescope.js"></script>
+  <script defer src="local-weather.js"></script>
+  <script defer src="horizon.js"></script>
+  <script defer src="drive.js"></script>
+  <script defer src="orloj.js"></script>
+  <script defer src="observer.js"></script>
+  <script defer src="pacing.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main id="stage" tabindex="0" aria-label="Interactive flat Earth model. Use the arrow keys to rotate the camera and the plus and minus keys to zoom.">
+    <canvas id="stars"></canvas>
+    <canvas id="earth"></canvas><canvas id="front"></canvas>
+  </main>
+  <section id="lookout" aria-label="View from the selected location" hidden>
+    <canvas id="localSky" tabindex="0" aria-label="Sky. Rotate the view with the mouse or arrow keys. Select a star to open the telescope."></canvas>
+    <div class="lookTop">
+      <button id="lookPlace" class="glass" data-icon="pin" aria-label="Change observation point"><span id="lookCoords"></span></button>
+      <nav class="scopeModes glass" aria-label="Observer projection">
+        <button id="groundView" data-icon="horizon">Ground</button>
+        <button id="domeView" data-icon="dome">Sky</button>
+        <button id="clockView" data-icon="clock">Orloj</button>
+        <button id="flatView" data-icon="map">Top</button>
+      </nav>
+      <div class="scopeActions glass">
+        <button id="lookScope" data-icon="scope" aria-label="Open telescope" title="Telescope"></button>
+        <button id="lookSave" data-icon="camera" aria-label="Save observer view" title="Save view"></button>
+        <button id="lookExit" data-icon="close" aria-label="End observation" title="Back to map"></button>
+      </div>
+    </div>
+    <div id="lookCaption"><strong id="lookSeason"></strong><span id="lookBearing"></span></div>
+    <div id="lookWeather"><button id="lookConditions"></button><small id="lookModel" hidden></small><a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a></div>
+    <div id="orlojTools" class="glass" hidden>
+      <button id="toPrague" data-icon="pin">Prague</button>
+      <select id="gears" aria-label="Astronomical clock movement">
+        <option value="0">Ephemeris</option><option value="1">Before 1866</option><option value="2">After 1866</option>
+      </select>
+      <button id="alignGears" data-icon="focus" aria-label="Align hands with the sky" title="Align hands with the sky"></button>
+      <button id="clockHelp" data-icon="info" aria-label="How the Orloj works" title="How the Orloj works"></button>
+    </div>
+    <div class="lookTools glass">
+      <button id="lookSun" data-icon="horizon" title="Look at the Sun"><span></span></button>
+      <button id="lookMoon" data-icon="orbit" title="Look at the Moon"><span></span></button>
+      <button id="lookLines" aria-pressed="true">Constellations</button>
+      <button id="lookAir" aria-pressed="true">Refraction</button>
+      <button id="lookClouds" data-icon="weather" aria-pressed="true" aria-label="Show clouds" title="Clouds"></button>
+    </div>
+  </section>
+  <header>
+    <h1>
+      <img class="logo" width="44" height="44" src="logo.svg" alt=""><span class="brand">HIVE MAP</span><span class="subtitle">Honeycomb Earth Map</span>
+    </h1>
+    <nav id="modes" class="glass" aria-label="Viewing angle">
+      <button data-mode="3d" data-icon="cube" aria-pressed="true">3D view</button>
+      <button data-mode="top" data-icon="map" aria-pressed="false">Top</button>
+      <button data-mode="hive" data-icon="hive" aria-pressed="false">Hive</button>
+      <button data-mode="side" data-icon="horizon" aria-pressed="false">Side</button>
+      <button data-mode="north" data-icon="mountain" aria-pressed="false">Pole</button>
+    </nav>
+    <div class="actions">
+      <button id="photo" data-icon="camera" aria-label="Save snapshot" class="glass round"></button>
+      <button id="fullscreen" data-icon="expand" aria-label="Full screen" class="glass round"></button>
+      <button data-panel="settings" data-icon="tune" aria-label="Settings" class="glass"><span>Settings</span></button>
+    </div>
+  </header>
+  <nav class="toolbox" aria-label="Tools">
+    <div class="glass rail">
+      <button data-panel="countries" data-icon="search" aria-label="Search for a country, city or street"></button>
+      <button data-panel="weather" data-icon="weather" aria-label="Clouds and wind"></button>
+      <button data-panel="layers" data-icon="layers" aria-label="Map layers"></button>
+      <button data-panel="celestial" data-icon="orbit" aria-label="Sun and Moon"></button>
+      <button data-panel="dome" data-icon="dome" aria-label="Sky dome"></button>
+      <button data-panel="observer" data-icon="pin" aria-label="Observer"></button>
+      <i></i>
+      <button data-panel="help" data-icon="info" aria-label="About and controls"></button>
+    </div>
+  </nav>
+  <nav class="movement" aria-label="Camera">
+    <button id="compass" aria-label="Set camera longitude to 0°">
+      <svg viewBox="0 0 78 78" aria-hidden="true">
+        <circle cx="39" cy="39" r="35.5" stroke="#c6e4ff52" stroke-width=".8" fill="#0b16288c"/>
+        <circle cx="39" cy="39" r="31" stroke="#c6e4ffa6" stroke-dasharray=".9 3.97" stroke-width="3"/>
+        <g id="dial">
+          <path d="M39 15 46 39 39 36 32 39Z" fill="#6feaff"/>
+          <path d="M39 63 46 39 39 42 32 39Z" fill="#b3c2d3"/>
+          <circle cx="39" cy="39" r="2" fill="white"/>
+        </g>
+      </svg>
+    </button>
+    <div class="rail glass">
+      <button id="plus" data-icon="plus" aria-label="Zoom in"></button><i></i>
+      <button id="minus" data-icon="minus" aria-label="Zoom out"></button>
+    </div>
+    <button id="resetView" class="glass round" data-icon="focus" aria-label="Reset view"></button>
+  </nav>
+  <section class="clock glass" aria-label="Model time">
+    <button id="when" data-panel="date" aria-label="Change date and time">
+      <span class="time"><b id="time">--:--:--</b> <small>UTC</small></span>
+      <span class="date"><span id="dateText">—</span><span data-icon="down"></span></span>
+    </button>
+    <div class="playback">
+      <button id="prev" data-icon="prev" aria-label="Back one hour"></button>
+      <button id="play" data-icon="pause" aria-label="Pause"></button>
+      <button id="next" data-icon="next" aria-label="Forward one hour"></button>
+      <button id="speed" data-panel="speed" aria-label="Playback speed"><span>1×</span><span data-icon="down"></span></button>
+    </div>
+    <div class="timeline">
+      <div id="ticks" aria-hidden="true"></div>
+      <input id="scrub" aria-label="Time of day in UTC" type="range" min="0" max="86400" step="1" value="27600">
+      <div class="hours" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+    </div>
+    <button id="now" data-icon="clock" aria-label="Current time"><span>Now</span></button>
+  </section>
+  <aside class="glass" id="panel" role="dialog" aria-labelledby="panelTitle" hidden>
+    <div class="panelHead"><h2 id="panelTitle"></h2><button id="close" data-icon="close" aria-label="Close"></button></div>
+    <div id="fields"></div>
+  </aside>
+  <div id="compare" class="glass" hidden>
+    <button id="compareMode" data-icon="layers" aria-label="Overlay engraving" aria-pressed="false" title="Overlay engraving"></button>
+    <select id="plateSelect" aria-label="Comparison map"></select>
+    <input id="opacity" aria-label="Engraving opacity" type="range" min="0" max="100" step="1" value="0">
+    <output for="opacity">0%</output>
+  </div>
+  <div id="detail" class="glass" hidden><span id="detailText"></span><button id="groundShortcut" hidden>Ground</button><button id="lower" hidden>Descend</button><button id="retry" hidden>Retry</button></div>
+  <nav id="hiveNav" class="glass" aria-label="Cave view" hidden>
+    <button id="worldPrev" data-icon="down" aria-label="Turn left"></button>
+    <button id="worldName">Fly inside</button>
+    <button id="worldNext" data-icon="down" aria-label="Turn right"></button>
+    <button id="starVisit" data-icon="scope" aria-label="Telescope" title="Telescope"><span>Stars</span></button>
+    <button id="worldHome" data-icon="focus">To Earth</button>
+  </nav>
+  <dialog id="scope" aria-label="Telescope">
+    <canvas id="constellations" aria-label="Star map. Select a star or adjust the magnification."></canvas>
+    <canvas id="lens" aria-hidden="true"></canvas>
+    <div class="scopeTop">
+      <div class="starId">
+        <div class="scopeLabel" data-icon="scope">Telescope</div>
+        <select id="starChoice" aria-label="Select a star"></select>
+        <div id="starInfo"></div>
+      </div>
+      <div class="scopeActions glass">
+        <button id="starPause" aria-label="Pause twinkling"></button>
+        <button id="starSave" data-icon="camera" aria-label="Save star view"></button>
+        <button id="starClose" data-icon="close" aria-label="Close telescope" autofocus></button>
+      </div>
+    </div>
+    <div class="scopeDock">
+      <div class="scopeModes glass">
+        <button id="skyChart">Sky map</button>
+        <button id="waterView">Beneath the waves</button>
+        <button id="reflectorView">Reflector</button>
+      </div>
+      <div class="scopeTools glass">
+        <label>Magnification <output id="starScale"></output><input id="starZoom" type="range" min="0" max="100" value="90"></label>
+        <label>Ripples <output id="waveValue"></output><input id="starWave" type="range" min="0" max="100" value="84"></label>
+        <label>Defocus <output id="focusValue"></output><input id="starFocus" type="range" min="0" max="100" value="52"></label>
+      </div>
+    </div>
+  </dialog>
+  <div id="tip" role="tooltip" hidden></div>
+  <div id="message" role="status" hidden></div>
+  <div id="loading" role="status"><div class="spinner"></div><span>Loading map…</span></div>
+  <div id="cityCredit" hidden>
+    <span id="cityState" role="status"></span><button id="cityRetry" hidden>Retry</button>
+    <a target="_blank" rel="noopener" href="https://openfreemap.org/">OpenFreeMap</a> ·
+    <a target="_blank" rel="noopener" href="https://openmaptiles.org/">© OpenMapTiles</a> ·
+    <a target="_blank" rel="noopener" href="https://www.openstreetmap.org/copyright">© OpenStreetMap</a> ·
+    <a target="_blank" rel="noopener" href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md">Mapzen</a>
+  </div>
+</body>
+</html>

@@ -1,0 +1,192 @@
+'use strict';
+// The coast of the Antarctic shelf is independent of the two tile pyramids.
+// The centre of the band is one inner-map radius from the pole. Heights in
+// the B channel span a slightly larger square so the ridge crosses that circle.
+function makeGlacier() {
+  const size=512, field=new Uint8Array(size*size);
+  // Coherent valleys running from the divide towards each sea. Sample in
+  // Cartesian coordinates so there is no wrap seam on a meridian.
+  for(let j=0;j<size;j++)for(let i=0;i<size;i++){
+    const x=(i-255.5)*(2.25/512),y=(j-255.5)*(2.25/512);
+    const d2=x*x+y*y;
+    if(d2<.84*.84||d2>1.114*1.114)continue;
+    const d=Math.sqrt(d2);
+    const u=x/d,v=y/d;
+    const drift=ridgesAt(.015*u+.012*v+.42,.015*v-.012*u+.1);
+    const tongues=ridgesAt(.044*x-.014,.044*y+.013);
+    const cuts=ridgesAt(.122*x-.08*y,.08*x+.122*y);
+    const spurs=ridgesAt(.27*x+.17*y,.27*y-.17*x);
+    const crest=1+.016*(drift-.52)+.009*(tongues-.5);
+    const inner=d<crest;
+    const width=(inner ? .065 : .035)+.029*(drift-.46)+.026*(tongues-.47)
+                +.015*(cuts-.42)+.006*(spurs-.46);
+    const distance=Math.abs(d-crest);
+    const shelf=Math.max(inner ? .042 : .025,Math.min(inner ? .09 : .059,width));
+    const ramp=ease01((shelf-distance)/.009);
+    const peak=1-ease01(distance/(.020+.014*tongues));
+    const h=ramp*(.098+.065*spurs+.15*cuts+.14*tongues+
+                     peak*(.21+.20*cuts+.105*drift));
+    field[j*size+i]=Math.round(255*h);
+  }
+  return field;
+}
+
+let iceField;
+function shelfField(){return iceField??=makeGlacier()}
+function shelfSample(x,y){
+  const u=255.5+x*(512/2.25),v=255.5+y*(512/2.25);
+  const a=Math.floor(u),b=Math.floor(v),p=u-a,q=v-b,i=a+512*b;
+  const h=shelfField();
+  return ((1-q)*(h[i]*(1-p)+h[i+1]*p)+q*(h[i+512]*(1-p)+h[i+513]*p))/255;
+}
+function glacierHeight(x,y){
+  const h=shelfSample(x,y);
+  if(!h)return 0;
+  const m=ridgesAt(.048*x-.036*y,.036*x+.048*y);
+  const relief=.58*m+.34*ridgesAt(.22*x-.12*y,.12*x+.22*y)+.08*ridgesAt(x,y);
+  return h*(.18+(.25+.69*ease01((h-.16)/.5))*relief);
+}
+// Invert the cell's radial map before sampling either calibrated shelf.
+// The outer ring uses a rotated frame with its own coastal compression.
+function firstShelf(x,y){
+  const r=Math.hypot(x,y),d=Hive.chartRadius(x,y,r,true)/(123/448);
+  return [x/r*d,y/r*d,d];
+}
+function secondShelf(x,y,sourceRadius){
+  const r=Math.hypot(x,y),u=x/r,v=y/r;
+  const d=1+((sourceRadius??Hive.chartRadius(u,v,r,true))-233/448)*2.78;
+  return [(u*.8-v*.6)*d,(v*.8+u*.6)*d,d];
+}
+
+// The polar G channel is sampled only inside |xy| < .062 and shelf B
+// inside |xy| < 1.115. Their first and last rows lie beyond both footprints.
+// Use those rows for the two 16-bit contours without a new texture unit.
+function packRims(pixels){
+  for(let i=0;i<512;i++)for(let j=0;j<2;j++){
+    const k=4*(i+512*511*j),code=Hive.centralRims[2*i+j]*65536;
+    pixels[k+1]=code>>8;
+    pixels[k+2]=code&255;
+  }
+  return pixels;
+}
+const rimGLSL=`
+  // Return source coordinates in the supplied units. Earth and the far
+  // headlands keep their surveyed locations in both projection modes.
+  float radiusAt(int i,int row){
+    return dot(texelFetch(ridgeMap,ivec2(i&511,row),0).gb,vec2(65280.,255.))/65536.;
+  }
+  vec2 chartPoint(vec2 xy,float unit){
+    const float A=123./448.,B=233./448.,start=.835*A,finish=1.;
+    float r=length(xy)*(A/unit);
+    if(r<=start||r>=finish)return xy;
+    float index=atan(xy.y,xy.x)*(512./TAU);
+    int i=int(floor(index));
+    float f=fract(index);
+    float a=mix(radiusAt(i,0),radiusAt(i+1,0),f);
+    float b=mix(radiusAt(i,511),radiusAt(i+1,511),f);
+    float shelf=mix(b,.745,(.57-B)/(.745-B));
+    float t;
+    if(r<shelf){
+      t=r<a?mix(start,A,(r-start)/(a-start)):
+        r<b?mix(A,B,(r-a)/(b-a)):mix(B,.57,(r-b)/(shelf-b));
+    }else{
+      vec2 n=normalize(xy);
+      float x=n.x,y=n.y;
+      float opening=clamp((.948-.646*x-.763*y)*11.,0.,1.);
+      float reach=.056+.55*(b-B)+.027*x*(1.-4.*y*y)+.058*x*y*(x*x-y*y);
+      float mid=.745+smoothstep(0.,1.,opening)*clamp(reach,.003,.11);
+      t=r<mid?mix(.57,.745,(r-shelf)/(mid-shelf)):mix(.745,1.,(r-mid)/(1.-mid));
+    }
+    return xy*(t/r);
+  }
+`;
+
+// The full shelf covers the join. Only the two sea margins blend with
+// the existing chart. Never sample both chart shaders for the same pixel.
+const glacierGLSL=`
+  float shelfBase(vec2 xy){
+    return textureLod(ridgeMap,.5+xy/2.25,0.).b;
+  }
+  float glacierHeight(vec2 xy){
+    float h=shelfBase(xy);
+    float peaks=textureLod(ridgeMap,mat2(7.04,3.84,-3.84,7.04)*xy,0.).r;
+    float mass=textureLod(ridgeMap,mat2(1.536,1.152,-1.152,1.536)*xy,0.).r;
+    float relief=.58*mass+.34*peaks+.08*textureLod(ridgeMap,xy*32.,0.).r;
+    return h*(.18+(.25+.69*smoothstep(.16,.66,h))*relief);
+  }
+  float beltWeight(float d){
+    return smoothstep(.845,.913,d)*(1.-smoothstep(1.05,1.112,d));
+  }
+  vec3 secondShelf(vec2 p){
+    float r=length(p);
+    vec2 a=p/r;
+    float d=1.+(r-233./448.)*2.78;
+    return vec3(mat2(.8,.6,-.6,.8)*a*d,d);
+  }
+
+  // Low-angle sunlight reveals the spurs in plan view as well as in flight.
+  // At grazing angles enlarge the sample footprint to avoid shimmering.
+  vec3 shelfColor(vec2 xy,float d,vec3 ray,bool second){
+    float px=max(1.,view.z*(second?.36:world.x)*max(.12,-ray.z));
+    float detail=smoothstep(340.,2300.,px);
+    vec2 sampleStep=vec2(clamp(.75/px,.000055,.0028),0.);
+    float base=shelfBase(xy);
+    vec3 solar=second?normalize(vec3(-.25,-.78,.61)):flightSun(xy);
+    float light=mix(1.,.34+.66*smoothstep(-.32,.19,solar.z),sun.w);
+    float g=textureLod(ridgeMap,xy*32.,0.).r;
+    // Real pack-ice filaments sampled from the offshore band of the MODIS
+    // mosaic. Avoid continental snow in these two water-only lookups.
+    vec2 u=foldUV(mat2(1.23,1.88,-.63,3.94)*xy+vec2(.31,.75));
+    vec2 v=foldUV(mat2(-1.93,6.4,-1.8,-6.57)*xy+.24);
+    float p1=textureLod(iceMap,u*vec2(1.,.32)+vec2(0.,.155),max(0.,log2(2900./px))).r;
+    float p2=textureLod(iceMap,v*vec2(1.,.32)+vec2(0.,.115),max(0.,log2(5400./px))).r;
+    float shore=base+.056*(g-.45)+.066*(p2-.48);
+    float land=smoothstep(.041,.050+min(.055,19./px),shore);
+    float margin=1.-smoothstep(.025,.107,abs(d-1.));
+    float floes=smoothstep(.19,.62,.62*p1+.38*p2+.25*(margin-.53)+.18*(g-.47));
+    float shoal=smoothstep(.005,.065,shore);
+    vec3 sea=mix(vec3(.016,.087,.187),vec3(.041,.375,.475),sat(.32*margin+.57*p1+.38*shoal));
+    sea=mix(sea,vec3(.78,.89,.94)*(.83+.19*p2),floes);
+    if(land<=0.)return sea*light;
+    vec2 sunDir=mix(vec2(-.73,-.58),solar.xy,sun.w);
+    sunDir/=max(.19,length(sunDir));
+    vec2 grad=vec2(glacierHeight(xy+sampleStep)-glacierHeight(xy-sampleStep),
+                   glacierHeight(xy+sampleStep.yx)-glacierHeight(xy-sampleStep.yx));
+    vec3 normal=normalize(vec3(-grad*(.008*material.w),2.*sampleStep.x));
+    float slope=dot(normal.xy,sunDir);
+    float h=glacierHeight(xy);
+    float cleft=0.,powder=0.;
+    if(detail>0.){
+      // Hairline fractures are strongest in the brittle spillways. Finer
+      // layers are only read once a feature spans more than a pixel.
+      vec2 uv=mat2(53.,-37.,37.,53.)*xy;
+      float fissure=textureLod(ridgeMap,uv*.34+vec2(.007*g),0.).r;
+      float fine=textureLod(iceMap,foldUV(mat2(6.6,4.2,-3.15,8.8)*xy+.46),
+                            max(0.,log2(15600./px))).r;
+      cleft=detail*smoothstep(.75,.99,fissure)*(.36+.64*fine);
+      powder=detail*((fine-.53)*.082+(g-.5)*.064);
+      if(px>6200.){
+        float close=smoothstep(6200.,26000.,px);
+        vec2 face=mat2(135.,-48.,21.,240.)*xy;
+        float strata=textureLod(ridgeMap,face,0.).r;
+        float grain=textureLod(ridgeMap,uv*9.+strata*.017,0.).r;
+        float vein=abs(strata-.59+.19*(grain-.5));
+        cleft+=.58*close*(1.-smoothstep(.0,.032,vein))*smoothstep(.32,.68,fissure);
+        powder+=close*((strata-.5)*.119+(grain-.5)*.079);
+      }
+    }
+    float solid=smoothstep(.09,.46,base);
+    float occlusion=smoothstep(.01,.21,glacierHeight(xy+.00185*sunDir)-h);
+    float rough=smoothstep(.09,.63,1.-normal.z);
+    float shadow=clamp(.65+.83*slope-.39*rough-.38*occlusion+.50*(h-.26),0.,1.);
+    vec3 ice=mix(vec3(.32,.57,.71),vec3(.93,.975,.995),sqrt(shadow));
+    vec3 rock=mix(vec3(.09,.15,.22),vec3(.49,.53,.56),shadow);
+    float outcrop=smoothstep(.58,.93,rough+.31*(g-.41)+.55*cleft-.30*slope);
+    ice=mix(ice,rock,solid*outcrop*.71);
+    ice+=powder;
+    ice=mix(ice,vec3(.055,.32,.49),clamp(.65*cleft,0.,.77));
+
+    ice=mix(sea,ice,land);
+    return ice*light;
+  }
+`;

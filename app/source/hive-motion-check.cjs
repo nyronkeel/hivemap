@@ -1,0 +1,219 @@
+'use strict';
+// Exercise the actual mesh and framebuffer reuse policy without a GL context.
+const assert=require('node:assert/strict');
+const read=name=>require('node:fs').readFileSync(__dirname+'/../'+name+'.js','utf8');
+const Hive=require('../hive.js');
+const rock=Function('Hive',read('cavern')+';return cavernMesh()')(Hive);
+const count=rock.vertices.length/8;
+assert.equal(count,448*113);
+assert(rock.vertices.every(Number.isFinite));
+// A continuous dry ridge around the entire basin, including the coarse
+// mesh in motion. A view-dependent vertex drop would undo that seal.
+const waterMax=4.64*.70;
+const stride=448*8;
+assert.equal(rock.bounds.length,64*6);
+for(let i=0;i<448;i++){
+  assert(rock.vertices[60*stride+8*i+2]>waterMax,'submerged rim at '+i);
+}
+const shader=read('cavern').split('shader(gl.VERTEX_SHADER,')[1].split('shader(gl.FRAGMENT_SHADER,')[0];
+assert.match(shader,/q\.y\*eye\.z-p\.z\*eye\.w/);
+assert.match(shader,/q\.y\*eye\.w\+p\.z\*eye\.z/);
+const {passage}=Hive;
+assert(passage.clear<passage.edge&&passage.edge<Math.min(...Hive.perimeter));
+for(const zoom of [.022,.038,.067,.095])assert.equal(passage.inside(zoom),0);
+for(const zoom of [.224,passage.overlay,.51,.84])assert.equal(passage.inside(zoom),1);
+// Cover the extreme sizes of the dome, any point on the elliptical cap,
+// and the full range of orbital angles at the lowest permitted hive tilt.
+for(const tilt of [23,26,44,54,90]){
+  const s=Math.sin(tilt*Math.PI/180),c=Math.cos(tilt*Math.PI/180);
+  for(let i=0;i<360;i+=3){
+    const t=i*Math.PI/180;
+    for(let k=0;k<=20;k++){
+      const a=k*Math.PI/40,r=1.55*Math.cos(a)*123/448,z=Math.sin(a)*123/448;
+      const x=r*Math.cos(t),y=r*Math.sin(t)-z*c/s;
+      assert(Math.hypot(x,y)<passage.clear,'dome reaches foreground rock');
+    }
+  }
+}
+console.log('Fixed dry rim, depth projection and interior sky clearance OK');
+for(let i=count-448;i<count;i++){
+  const p=rock.vertices;
+  assert(Math.hypot(p[i*8],p[i*8+1])>95,'mesh ends before the horizon fades');
+}
+const history=Function(read('surface')+';return hiveHistory()')();
+const v={zoom:.067,x:480,y:300,a:0,s:.81,c:.58,r:23};
+const o={moving:false,cloudShift:0,waveTime:0,shellOpacity:70,fog:60,stars:100};
+const sun={lon:10,lat:0},canvas={width:960,height:600};
+function frame(eligible=true){
+  o.waveTime+=.032;
+  return history.reuse(eligible,v,o,sun,canvas);
+}
+assert(!frame());
+assert(frame());
+for(const invalidate of [
+  ()=>v.a+=.01,()=>v.x+=.1,()=>v.zoom=.096,()=>canvas.width++,
+  ()=>o.fog++,()=>o.shellOpacity++,()=>o.waveTime+=.22,()=>o.cloudShift+=.01,
+  ()=>sun.lon++,()=>o.stars=0,()=>o.sun=false,()=>o.moon=false,
+  ()=>o.bloom=48,()=>o.phase=25,()=>history.clear()
+]){
+  invalidate();assert(!frame());assert(frame());
+}
+o.moving=true;assert(!frame());assert(!frame());
+o.moving=false;assert(!frame());assert(frame());
+assert(!frame(false));assert(!frame());assert(frame());
+v.zoom=.224;assert(!frame());assert(!frame());
+console.log('Distant mesh, cache hits, invalidation and motion OK');
+// A single ray must agree for WebGL depth, 2D chart positions, and input
+// even at fractional render scale, with a non-central target.
+const library=Function(read('scene')+'\n'+read('flight')+`
+  const o={terrain:0},gpu=true,tiled=()=>true,innerWidth=960,innerHeight=600;
+  return {viewFrame,projectXY,screenToDisk};
+`)();
+let poses=0;
+const ratio=123/448;
+for(const zoom of [.022,.038,.067,.095,.224,.32,.51,1]){
+  for(const yaw of [-133,-26,0,45,103])for(const tilt of [7,23,26,54,90]){
+    const t=tilt*Math.PI/180,s=Math.sin(t),c=Math.cos(t);
+    const wide=library.viewFrame({zoom,yaw,tx:.19,ty:-.08},247,ratio,480,306,s,c);
+    const v={...wide,r:wide.flight.R};
+    assert(Number.isFinite(v.flight.D)&&v.flight.D>0);
+    const ca=Math.cos(v.a),sa=Math.sin(v.a);
+    for(const scale of [.65,1,1.75]){
+      const {x:X,y:Y,r:R}={x:scale*wide.x,y:scale*wide.y,r:scale*wide.r};
+      const [ox,oy,k,target]=Hive.lens({...wide,x:X,y:Y,r:R});
+      for(const [x,y,z] of [[.5,.4,0],[-.65,.3,.28],[2,-1,Hive.lift(2,-1)],[8,-6,4.24],[11.5,19.91858,2.4]]){
+        const u=ca*x-sa*y,w=sa*x+ca*y;
+        const axial=w*c+z*s,depth=1-(axial-target)*R*k;
+        if(depth<.08)continue;
+        const px=ox+(X-ox+R*u)/depth,py=oy+(Y-oy+R*(w*s-z*c))/depth;
+        const [screenX,screenY]=library.projectXY(v,x/ratio,y/ratio,z/ratio);
+        assert(Math.hypot(px-scale*screenX,py-scale*screenY)<1e-7,'chart detached');
+        const dx=(px-ox)*k,dy=(py-oy)*k;
+        if(s+dy*c<.001)continue;
+        const along=((py-Y)/R+c*z-dy*(s*z-target))/(s+c*dy);
+        assert(Math.abs(along-w)<1e-8);
+        assert(Math.abs((px-X)/R-dx*(along*c+z*s-target)-u)<1e-8);
+        if(z===Hive.lift(x,y)&&Math.hypot(x,y)<3){
+          const hit=library.screenToDisk(v,screenX,screenY);
+          const point=Hive.unbend(hit[0]*ratio,hit[1]*ratio,v);
+          assert(Math.hypot(point[0]-x,point[1]-y)<1e-7,'wrong cell');
+        }
+      }
+      poses++;
+    }
+  }
+}
+console.log('Perspective projection and picking OK for',poses,'poses');
+const {execFileSync}=require('node:child_process');
+const map=execFileSync('dwebp',[__dirname+'/../terrain/base/bays.webp','-quiet','-pam','-o','-'],{maxBuffer:18000000});
+const data=map.subarray(-2048*2048*4);
+const alpha=(x,y)=>data[4*(Math.floor(x*512+1024)+2048*Math.floor(y*512+1024))+3];
+for(const [x,y] of require('../hive.js').cells[0].edge){
+  assert(alpha(x*.96,y*.96)>220,'central material stops before the ice crest');
+  assert(alpha(x*1.14,y*1.14)<25,'central material enters another cell');
+}
+console.log('Neighbour water planes and central coastline OK');
+// A circular coast can pass the alpha-boundary test while leaving the
+// corners empty. Count dry, coloured land separately in each catchment.
+const shore=require('../hive.js').cells[0].edge;
+const vertices=shore.filter((_,i)=>!(i%12));
+assert.equal(vertices.length,6);
+const radii=vertices.map(([x,y])=>Math.hypot(x,y));
+// The home cell is now intentionally asymmetric. Bound its eccentricity
+// and the drift of the area centroid from the fixed camera target.
+const spread=Math.max(...radii)/Math.min(...radii);
+assert(spread>1.07&&spread<1.17);
+let area2=0,cx=0,cy=0;
+for(const [i,[x,y]] of shore.entries()){
+  const [a,b]=shore[(i+1)%shore.length],cross=x*b-y*a;
+  area2+=cross;cx+=(x+a)*cross;cy+=(y+b)*cross;
+  assert(Math.hypot(x,y)>1.20,'inner ocean cut off by wall');
+}
+assert(Math.hypot(cx,cy)/(3*area2)<.09,'camera no longer near the middle');
+const land=new Int32Array(6),ocean=new Int32Array(6);
+const storm=Hive.storm;
+let dryDistance=Infinity;
+for(let y=-810;y<=810;y++)for(let x=-810;x<=810;x++){
+  const u=x/512,v=y/512,r2=u*u+v*v;
+  const i=4*((1024+y)*2048+1024+x);
+  const dry=data[i]>25&&data[i]>.46*data[i+2];
+  if(dry||data[i+3]<230){
+    const dx=u-storm.x,dy=v-storm.y;
+    dryDistance=Math.min(dryDistance,dx*dx+dy*dy);
+  }
+  if(r2<.85*.85||r2>1.17*1.17)continue;
+  const k=(6+Math.round(Math.atan2(u,-v)*3/Math.PI))%6;
+  (dry?land:ocean)[k]++;
+}
+for(let i=0;i<6;i++){
+  const fill=land[i]/(land[i]+ocean[i]);
+  assert(fill>.2&&fill<.79,'missing islands or water channels in sector '+i);
+}
+const margin=Math.sqrt(dryDistance)-storm.radius;
+assert(margin>.01,'storm touches land or ice');
+console.log('Six populated coastal sectors, minimum storm clearance',margin.toFixed(4));
+// A material can reach all six vertices and still have a continuous
+// continental ring. Measure exposed land from the *decoded* inner face
+// of the physical ice on each bearing, independently of the coast generator.
+const bed=execFileSync('dwebp',[__dirname+'/../terrain/basin.webp','-quiet','-ppm','-o','-'],{maxBuffer:16<<20})
+  .subarray(-2048*2048*3);
+let inlets=0,capes=0,widest=0;
+for(let n=0;n<720;n++){
+  const u=Math.cos(n*Math.PI/360),v=Math.sin(n*Math.PI/360);
+  let r=.98;
+  for(;r<1.66;r+=.002){
+    const x=Math.floor(1024+u*r*1024/Hive.span),y=Math.floor(1024+v*r*1024/Hive.span);
+    if(bed[3*(x+2048*y)+2]>=128)break;
+  }
+  assert(r<1.66,'missing glacial front');
+  // Skip the mixed ice texels. Stop the headland at the first open
+  // channel, allowing the detached islands farther out to keep their relief.
+  let dry=0,width=0;
+  for(let i=0;i<16;i++){
+    const distance=.015+.009*i,t=r-distance;
+    const k=4*(Math.floor(1024+u*t*512)+2048*Math.floor(1024+v*t*512));
+    if(data[k]>25&&data[k]>.46*data[k+2]){
+      if(i<5)dry++;
+      if(i===0||width>0)width=distance;
+    }else if(width>0)break;
+  }
+  if(dry===0)inlets++;
+  if(dry===5)capes++;
+  widest=Math.max(widest,width);
+}
+assert(inlets>144&&capes>180,'expected both open water and short glacial headlands');
+assert(widest<.15,'continental belt reappeared at the ice front');
+console.log('720 central ice bearings:',inlets,'open inlets,',capes,'capes, maximum reach',widest.toFixed(3));
+
+// Read the actual tiles that users see, discarding the two-pixel gutters.
+const width=1280,rgb=Buffer.alloc(width*width*3),origin=4096-width/2;
+for(let ty=6;ty<=9;ty++)for(let tx=6;tx<=9;tx++){
+  const tile=execFileSync('dwebp',[__dirname+'/../terrain/hive/4/'+tx+'/'+ty+'.webp','-quiet','-ppm','-o','-'])
+    .subarray(-3*516*516);
+  assert.equal(tile.length,3*516*516);
+  const x=tx*512-origin,y=ty*512-origin;
+  const start=Math.max(0,-x),stop=Math.min(512,width-x);
+  for(let j=Math.max(0,-y);j<Math.min(512,width-y);j++){
+    const row=(j+2)*516+2;
+    tile.copy(rgb,3*((y+j)*width+x+start),3*(row+start),3*(row+stop));
+  }
+}
+const bounds=[.60,.79,1,1.3],diff=[0,0,0],num=[0,0,0];
+for(let y=0;y<width;y+=3)for(let x=0;x<width;x+=3){
+  const u=(x+.5-width/2)*Hive.span/4096,v=(y+.5-width/2)*Hive.span/4096,r=Math.hypot(u,v);
+  if(r<bounds[0]||r>=bounds[3])continue;
+  const i=r<bounds[1]?0:r<bounds[2]?1:2;
+  if(i===2){
+    const b=Math.floor(1024+1024*u/Hive.span)+2048*Math.floor(1024+1024*v/Hive.span);
+    if(bed[b*3+2]>20)continue;
+  }
+  const t=512*Hive.chartRadius(u,v,r,true)/r;
+  const k=4*(Math.floor(1024+t*u)+2048*Math.floor(1024+t*v));
+  if(data[k+3]<252)continue;
+  const p=3*(x+width*y);
+  diff[i]+=Math.abs(rgb[p+1]-data[k+1]);num[i]++;
+}
+for(let i=0;i<3;i++){
+  assert(num[i]>5000&&diff[i]/num[i]<13,'unregistered central chart at '+bounds[i]);
+}
+console.log('Full-size hive tiles registered, chart errors',diff.map((d,i)=>(d/num[i]).toFixed(2)));
