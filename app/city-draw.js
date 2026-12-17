@@ -1,6 +1,6 @@
 'use strict';
 // Own VAOs and array texture targets, so the existing terrain samplers and
-// full-screen passes stay bound. Only compiled on approach, never at startup.
+// full-screen passes stay bound. Texture storage is only allocated on approach.
 function cityProgram(gl,batch){
   const job=batch.begin('districts');
   job.shader(gl.VERTEX_SHADER,`#version 300 es
@@ -61,6 +61,7 @@ function cityProgram(gl,batch){
     // The camera height above the DEM is constant across the whole pass.
     float z=elevation(st)+h-eye.z;
     if(kind==0){coord.zw=st-eye.xy;meta.x=z;}
+    if(kind==1)meta.z=z;
     float back=dot(delta,along);
     float w=-basis.w*back-basis.z*z;
     vec2 screen=vec2(dot(delta,right),-basis.z*back+basis.w*z);
@@ -74,7 +75,7 @@ function cityProgram(gl,batch){
   uniform highp sampler2DArray occlusion;
   uniform vec4 inset,shadowMap,solar;
   #define CITY_WATER
-  uniform vec4 chunk,light,weather;
+  uniform vec4 chunk,light,weather,neighbors,diagonals,eye;
   uniform highp int kind;
   in vec4 coord,meta;
   in vec3 local;
@@ -120,10 +121,12 @@ function cityProgram(gl,batch){
       vec2 uv=coord.xy*light.w;
       vec3 roof=mix(vec3(.30,.335,.37),vec3(.74,.725,.68),seed);
       if(h<30.&&seed<.24)roof=mix(vec3(.39,.24,.18),vec3(.69,.395,.246),seed*4.);
-      float stripe=step(.93,fract(uv.x*1.6+uv.y*.6))*(1.-smoothstep(20.,260.,local.z));
-      float gravel=hash(floor(uv*1.5));
+      vec2 fw=fwidth(uv);
+      float pixel=max(fw.x,fw.y);
+      float stripe=step(.93,fract(uv.x*1.6+uv.y*.6))*(1.-smoothstep(.06,.32,pixel));
+      float gravel=mix(.5,hash(floor(uv*1.5)),1.-smoothstep(.28,.82,pixel));
       vec2 seam=abs(fract(uv*.12)-.5);
-      float skylight=step(.378,max(seam.x,seam.y));
+      float skylight=mix(.428,step(.378,max(seam.x,seam.y)),1.-smoothstep(.8,3.8,pixel));
       return roof*(.95+.09*gravel-.09*stripe+.05*skylight)*mix(.91,.70+.39*solar.z,sunlight());
     }
     bool tower=h>47.&&seed>.27;
@@ -133,11 +136,29 @@ function cityProgram(gl,batch){
     float unit=h/max(1.,floor(h/3.2+.45));
     vec2 p=vec2(column,coord.w/unit);
     vec2 pane=fract(p),edge=abs(pane-.5);
-    float r=hash(floor(p)+seed*52.);
+    // At a grazing angle a pixel can cover many bays but just one floor.
+    // Average each axis separately and preserve mean light output at night.
+    vec2 footprint=fwidth(p);
+    vec2 detail=1.-smoothstep(vec2(.28),vec2(.94),footprint);
+    float resolved=detail.x*detail.y;
+    float random=hash(floor(p)+seed*52.);
+    float r=mix(.5,random,resolved);
     float ao=.66+.34*smoothstep(0.,min(h,11.),coord.w);
-    vec2 limit=tower?vec2(.445,.366):vec2(.245,.29);
-    vec2 aa=clamp(fwidth(p)*.49,.008,.38);
-    vec2 glass=1.-smoothstep(limit-aa,limit+aa,edge);
+    vec2 limit=tower?vec2(.445,.366):vec2(.18+.069*seed,.265+.047*fract(seed*11.));
+    vec2 aa=clamp(footprint*.49,.008,.38);
+    // Extend only selected ground-floor bays down to the pavement. The
+    // integral column index stays fixed as the camera moves past the wall.
+    float entrance=step(1.,column)*step(2.6,h)*step(0.,p.y)*(1.-step(1.,p.y))
+      *(1.-step(1.,mod(floor(column)+floor(4.*seed)+1.,6.)))*resolved;
+    float drop=entrance*(.5-limit.y)*.5;
+    edge.y=abs(pane.y-.5+drop);
+    limit.y+=drop;
+    // Recessed arches on some low-rise ground floors. Use a continuous
+    // profile so the moulding follows the glass at oblique angles too.
+    float arcade=(tower?0.:step(.46,fract(seed*7.)))*(1.-step(1.,p.y));
+    float curve=clamp(edge.x/limit.x,0.,1.);
+    edge.y+=arcade*smoothstep(.55,.72,pane.y)*.115*curve*curve;
+    vec2 glass=mix(limit*2.,1.-smoothstep(limit-aa,limit+aa,edge),detail);
     vec3 paneTint=mix(vec3(.07,.106,.13),vec3(.39,.49,.565),r*.63+smoothstep(.0,h,coord.w)*.37);
     if(tower)paneTint*=.83+.18*sin(48.*face.x+coord.z*.032);
     // The foundation extends below the DEM. Clip only that extension:
@@ -145,34 +166,78 @@ function cityProgram(gl,batch){
     float facade=step(0.,coord.w)*step(1.8,h);
     float window=glass.x*glass.y*facade;
     vec3 wall=mix(stone,paneTint,window);
-    float trim=(1.-smoothstep(.01,.048+aa.y,abs(pane.y-(.5-limit.y))))*glass.x*facade;
-    float bar=1.-smoothstep(.012,.026+aa.x,edge.x);
-    wall+=vec3(.135)*(trim+window*bar)*(1.-smoothstep(95.,360.,local.z));
-    wall*=1.-.19*step(.91,pane.y)*(1.-smoothstep(130.,520.,local.z));
+    float bar=1.-smoothstep(.014-aa.x,.014+aa.x,edge.x);
+    float band=1.-smoothstep(.026-aa.y,.026+aa.y,abs(pane.y-.93));
+    wall*=1.-.17*band*detail.y*(1.-smoothstep(130.,520.,local.z));
+    vec2 brickAA=max(vec2(.005),fwidth(coord.zw)*vec2(1.1,2.75));
     if(local.z<142.){
+      float nearWall=1.-smoothstep(77.,142.,local.z);
+      float fine=nearWall*resolved*(1.-smoothstep(.05,.2,max(footprint.x,footprint.y)));
       vec2 brick=coord.zw*vec2(2.2,5.5);
       brick.x+=step(.5,fract(brick.y*.5))*.5;
-      vec2 seam=fract(brick);
-      float grout=1.-step(.058,min(seam.x,seam.y));
-      wall+=vec3(.039*grout+.042*(hash(floor(brick))-.5))*(1.-window)*(1.-smoothstep(8.,63.,local.z));
-      float rim=1.-smoothstep(.0,.034,min(abs(edge.x-limit.x),abs(edge.y-limit.y)));
-      wall+=vec3(.21)*rim*step(edge.x,limit.x+.035)*step(edge.y,limit.y+.035)*facade*(1.-smoothstep(25.,140.,local.z));
-      float sill=(.5-limit.y)*unit;
-      if(coord.w<sill-.08)wall*=.69+.07*step(sill-.15,coord.w);
-      if(coord.w>h-min(.26,sill*.65))wall*=.73;
-      wall+=vec3(.088,.138,.17)*window*smoothstep(.22,.8,pane.y);
+      vec2 joints=smoothstep(.47-brickAA,.47+brickAA,abs(fract(brick)-.5));
+      float masonry=(1.-smoothstep(.1,.45,max(brickAA.x,brickAA.y)))*(1.-window)*nearWall;
+      wall+=vec3(.05*max(joints.x,joints.y)+.055*(hash(floor(brick))-.5))*masonry;
+      float wear=hash(floor(vec2(coord.z*1.6,p.y))+seed);
+      wall*=1.-fine*(1.-window)*(.074*wear+.13*(1.-smoothstep(0.,1.15,coord.w)));
+      // Shadow inside the upper reveal, pale stone surround and a projecting sill.
+      vec2 inset=limit-edge;
+      vec2 casing=smoothstep(-.046-aa,-.046+aa,inset);
+      float rim=max(0.,casing.x*casing.y-glass.x*glass.y)*facade;
+      float sill=pane.y-.5+limit.y+drop;
+      float ledge=(1.-smoothstep(.024-aa.y,.024+aa.y,abs(sill+.026)))*casing.x*facade*(1.-entrance);
+      float reveal=1.-smoothstep(.04-aa.y,.074+aa.y,min(inset.x,.5+limit.y-drop-pane.y));
+      wall+=(vec3(.19,.178,.155)*rim+vec3(.18)*ledge-.43*wall*window*reveal)*fine;
+      float plinth=1.-smoothstep(.134-aa.y,.134+aa.y,p.y);
+      float eaves=smoothstep(h/unit-.073-aa.y,h/unit-.073+aa.y,p.y);
+      wall*=1.-nearWall*(.32*plinth*(1.-entrance)+.27*eaves);
+      // Cast a soft shadow under the string course, then catch skylight
+      // on its upper lip. Disappear before the band becomes subpixel.
+      float course=1.-smoothstep(.024-aa.y,.024+aa.y,abs(pane.y-.90));
+      float under=smoothstep(.78,.89,pane.y)*(1.-smoothstep(.88,.9,pane.y));
+      float trim=(tower?0.:fine)*(1.-window);
+      wall+=trim*(vec3(.18,.16,.135)*course-.34*under*wall);
+      // A transom, partially lowered blinds and solid door panels occlude
+      // both the reflected light and the room lights after sunset.
+      float transom=1.-smoothstep(.015-aa.y,.015+aa.y,abs(pane.y-.63));
+      bar=max(bar,transom*fine);
+      float blind=step(.73,r)*smoothstep(.78-(r-.73)*1.5-aa.y,.78-(r-.73)*1.5+aa.y,pane.y);
+      float door=entrance*(1.-smoothstep(.57-aa.y,.57+aa.y,pane.y));
+      wall=mix(wall,vec3(.57,.53,.44),window*blind*.8*fine);
+      wall=mix(wall,mix(vec3(.21,.125,.075),vec3(.095,.185,.165),seed),door*window*fine);
+      window*=1.-max(door,.74*blind)*fine;
+      // Vertical glazing reflects sky above the eye and street below it.
+      float pitch=meta.z*inversesqrt(max(.01,dot(local.xy,local.xy)+meta.z*meta.z));
+      float sky=smoothstep(.04,.31,pitch+.1*(r-.5));
+      vec3 reflection=mix(vec3(.048,.041,.035),vec3(.19,.28,.36),sky);
+      wall+=reflection*window*(.45+.55*pane.y)*nearWall*resolved;
     }
+    wall=mix(wall,tower?vec3(.18,.22,.25):vec3(.71,.67,.59),
+             .84*window*bar*resolved*(1.-smoothstep(60.,210.,local.z)));
     wall*=mix(.9,.65+.49*max(0.,dot(face,solar.xy)),sunlight());
-    float on=step(tower?.57:.65,r)*window*(1.-.63*bar);
-    emission=on*mix(vec3(1.,.59,.23),vec3(.91,.83,.62),fract(17.*r))*(.63+.34*fract(51.*r));
+    float on=step(tower?.57:.65,random)*(1.-.63*bar);
+    vec3 lamp=on*mix(vec3(1.,.59,.23),vec3(.91,.83,.62),fract(17.*random))*(.63+.34*fract(51.*random));
+    emission=window*mix(vec3(.955,.71,.425)*(tower?.33:.26),lamp,resolved);
     return wall*ao;
   }
   void main(){
     vec2 uv=coord.xy;
     if(any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.))))discard;
     vec2 st=chunk.xy+uv;
-    vec2 edge=min(st,3.-st);
-    float a=chunk.w*smoothstep(0.,.26,min(edge.x,edge.y));
+    // At a junction all four tiles must agree, even when just the
+    // diagonal is missing. Blend from the common corner along each edge.
+    vec2 side=step(vec2(.5),uv);
+    vec2 edge=mix(neighbors.xy,neighbors.zw,side);
+    vec2 row=mix(diagonals.xy,diagonals.zw,side.y);
+    float corner=min(mix(row.x,row.y,side.x),min(edge.x,edge.y));
+    vec2 m=smoothstep(vec2(0.),vec2(.32),min(uv,1.-uv));
+    float a=mix(mix(corner,edge.y,m.x),mix(edge.x,chunk.w,m.x),m.y);
+    // At altitude the complete 3x3 footprint fits in the image. Gradually
+    // expose its central streets first, with the terrain filling the outskirts.
+    float aerial=smoothstep(550.,3200.,eye.z);
+    vec2 delta=st-1.5;
+    float outskirts=smoothstep(.15,2.38,dot(delta,delta));
+    a*=1.-aerial*(.19+.81*outskirts);
     vec3 rgb;
     vec3 emission=vec3(0.);
     if(kind==0){
@@ -204,11 +269,14 @@ function cityProgram(gl,batch){
       }else if(local.z<70.){
         float speckle=(hash(floor(p*71.))-.5)*(1.-smoothstep(.006,.026,pixel));
         float paving=smoothstep(.6,.74,data.r)*(1.-step(.13,abs(data.r-data.b)));
-        vec2 slab=p*vec2(1.05,1.9);slab.x+=.5*mod(floor(slab.y),2.);
+        vec2 slab=p*vec2(1.26,2.4);slab.x+=.5*mod(floor(slab.y),2.);
         vec2 seam=abs(fract(slab)-.5);
-        float grout=smoothstep(.475,.499,max(seam.x,seam.y))*(1.-smoothstep(.018,.11,pixel));
-        float textureMix=.078*speckle+paving*(-.099*grout+.036*(hash(floor(slab))-.5));
-        rgb+=textureMix*(1.-smoothstep(3.,25.,local.z));
+        vec2 width=clamp(fw*vec2(.63,1.2),.004,.35);
+        vec2 joint=smoothstep(vec2(.48)-width,vec2(.48)+width,seam);
+        float grout=max(joint.x,joint.y)*(1.-smoothstep(.02,.12,pixel));
+        float stone=(hash(floor(slab))-.5)*(1.-smoothstep(.12,.38,pixel));
+        float textureMix=.11*speckle+paving*(-.153*grout+.086*stone);
+        rgb+=textureMix*(1.-smoothstep(9.,39.,local.z));
       }
       if(shadowMap.w>0.){
         vec2 q=(st-shadowMap.xy)*shadowMap.z;
@@ -236,7 +304,9 @@ function cityProgram(gl,batch){
     }
     if(a<.006)discard;
     float mist=smoothstep(230.,3300.,local.z);
-    float haze=mist*(.49+.32*weather.x);
+    // Horizontal haze on the horizon is much denser than on the descent.
+    float haze=mist*(.49+.32*weather.x)*(1.-.84*aerial);
+    rgb*=1.-.22*aerial;
     color=vec4(mix(rgb,vec3(.60,.715,.814),haze)*light.xyz+emission*solar.w*(1.-haze),a);
   }`);
   // Compile the optional sky separately. The street mesh path has only
@@ -389,7 +459,10 @@ function createDistricts(gl,main){
     gl.activeTexture(gl.TEXTURE4);gl.bindTexture(target,street);
     gl.texSubImage3D(target,0,0,0,0,1024,1024,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
     const {x,y,span,width}=position;
-    patch={x,y,span,width,born:performance.now()};
+    // At walking speed the next inset already overlaps sharp pavement.
+    // Restarting the fade on every refocus blurs it for a quarter second.
+    const overlap=patch&&Math.hypot(x-patch.x,y-patch.y)*span<patch.width*.34;
+    patch={x,y,span,width,born:overlap?patch.born:performance.now()};
   });
   let skyProgram,skyU,disposed=false;
   async function prepare(){
@@ -403,10 +476,10 @@ function createDistricts(gl,main){
       caster=pair.cast;
       if(caster)castU={tile:gl.getUniformLocation(caster,'tile'),drift:gl.getUniformLocation(caster,'drift')};
       if(skyProgram)skyU=Object.fromEntries(['lens','basis','weather','light','terrain','horizon'].map(k=>[k,gl.getUniformLocation(skyProgram,k)]));
-      u=Object.fromEntries(['heights','paint','street','inset','lens','frame','basis','eye','chunk','kind','light','weather',
+      u=Object.fromEntries(['heights','paint','street','inset','lens','frame','basis','eye','chunk','neighbors','diagonals','kind','light','weather',
         'solar','shadowMap','occlusion','swell','waterOrigin','waterBend','waterPhase'].map(k=>[k,gl.getUniformLocation(p,k)]));
       program=p;dirty=true;
-    }catch(error){failed=true;console.warn(error);dirty=true}
+    }catch(error){failed=true;stop();console.warn(error);dirty=true}
   }
   function allocate(){
     size=innerWidth<700||navigator.deviceMemory<=4?640:1024;
@@ -424,20 +497,44 @@ function createDistricts(gl,main){
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(indices),gl.STATIC_DRAW);
     gl.bindVertexArray(null);
   }
-  let localWeather,skyline,profile,rim;
+  let skyline,profile,rim;
   function releaseHorizon(){
-    if(localWeather){localWeather.dispose();localWeather=null}
     if(skyline){skyline.dispose();skyline=null}
     if(rim){gl.deleteTexture(rim);rim=profile=null}
   }
   function stop(){
     releaseHorizon();
-    activeKey='';
+    activeKey='';visible=null;
     if(!paint)return;
     stream.reset();gl.deleteBuffer(grid.index);dispose(grid);dispose(quad);gl.deleteTexture(paint);gl.deleteTexture(height);
     if(street)gl.deleteTexture(street);
     if(mask){gl.deleteFramebuffer(buffer);gl.deleteTexture(mask);mask=buffer=shadow=null}
-    street=request=patch=grid=paint=height=visible=relief=samples=quad=null;
+    street=request=patch=grid=paint=height=relief=samples=quad=null;
+  }
+  const tileKey=(x,y)=>'14/'+((x+16384)%16384)+'/'+y;
+  const windowKey=(a,o)=>a.left+'/'+a.top+'/'+o.cityOnline;
+  function localWindow({left,top}){
+    for(let i=left;i<left+3;i++)for(let j=top;j<top+3;j++)
+      if(CityGeo.seeds.has(tileKey(i,j)))return true;
+    return false;
+  }
+  // Both the regular descent and the explicit camera use the same local
+  // horizon. Keep the world underneath until the eye and nearby streets
+  // have faded in. A direct #view link has no underlying world renderer.
+  function skyAmount(f,a,now){
+    if(!main)return f.street?.weight||0;
+    const amount=f.street?.weight??ease01((110-f.D*2e7)/72);
+    if(!amount||!stream.demReady()||stream.tiles.size!==9)return 0;
+    const center=stream.tiles.get(tileKey(a.left+1,a.top+1));
+    if(!center?.born||!f.street&&!(center.counts.roads||center.counts.buildings))return 0;
+    let ready=ease01((now-Math.max(center.born,demBorn))/330);
+    for(const t of stream.tiles.values()){
+      const gap=Math.max(Math.abs(t.x-a.left+.5-a.ox),Math.abs(t.y-a.top+.5-a.oy))-.5;
+      if(gap>=.8)continue;
+      const fade=t.born?ease01((now-t.born)/330):0;
+      ready=Math.min(ready,Math.max(fade,ease01((gap-.25)/.55)));
+    }
+    return amount*ready;
   }
   function tileDistance(t,{x,y,span}){
     return Math.hypot(Math.max(0,Math.abs(t.x+.5-x)-.5),Math.max(0,Math.abs(t.y+.5-y)-.5))*span;
@@ -491,22 +588,42 @@ function createDistricts(gl,main){
   }
   function draw(v,o,sky,scale){
     const f=v.flight,D=f.D*2e7;
-    const anchor=o.districts&&scale>2100&&D<6800&&CityGeo.frame(f);
-    if(!anchor){stop();return}
+    const near=scale>2100&&D<6800;
+    // A fast descent crosses the last few kilometres in a second. Decode
+    // the bundled destination in the existing worker while still aloft.
+    // Do not start online tile requests or render the target at this scale.
+    const regional=scale>800&&D<22000&&!o.cityOnline;
+    const ahead=!near&&!regional&&o.moving&&!o.cityOnline&&o.approach?.D*2e7<22000;
+    const anchor=o.districts&&(near||regional||ahead)&&CityGeo.frame(ahead?o.approach:f);
+    if(!anchor||failed){stop();return}
+    const {x,y,left,top,ox,oy,m,lat,lon,span}=anchor;
+    const local=CityGeo.seeds.has(tileKey(left+1,top+1));
+    if(!near&&!local){stop();return}
+    const now=performance.now(),id=windowKey(anchor,o);
+    const amount=local&&!o.cityOnline?ease01((22000-D)/19760):ease01((6400-D)/4380);
+    if(main&&!o.cityOnline&&!local&&(id===activeKey?visible?.offline:!localWindow(anchor))){
+      if(id!==activeKey){stop();activeKey=id}
+      visible={...anchor,D,amount,level:0,offline:true};
+      return;
+    }
     if(!pending)prepare();
-    const now=performance.now(),id=anchor.left+'/'+anchor.top+'/'+o.cityOnline;
     if(id!==activeKey){
-      activeKey=id;since=visible?now-115:now;request=null;
+      if(!o.cityOnline)releaseHorizon();
+      if(visible?.offline)visible=null;
+      activeKey=id;since=visible||local?now-115:now;request=null;
       if(street)gl.deleteTexture(street);
       patch=street=null;
     }
-    if(!program||now-since<115){
-      if(!failed)requestAnimationFrame(()=>{dirty=true});
+    if(now-since<115){
+      requestAnimationFrame(()=>{dirty=true});
       return;
     }
-    const {x,y,left,top,ox,oy,m,lat,lon,span}=anchor;
     if(!paint)allocate();
     stream.update({...anchor,size},o.cityOnline);
+    if(ahead){visible=null;return}
+    if(!program)return; // The compiler and tile worker can overlap.
+    visible={...anchor,D,amount};
+    if(!amount)return;
     // Keep a single 4 MiB street inset, reusing the source tile. A dead band
     // avoids a re-raster on every camera nudge or change in view direction.
     if(D<245){
@@ -518,8 +635,6 @@ function createDistricts(gl,main){
       if(street)gl.deleteTexture(street);
       street=patch=request=null;
     }
-    const amount=ease01((6400-D)/4380);
-    visible={...anchor,D,amount};
     const level=stream.demReady()?ease01((now-demBorn)/440)*Math.min(1,o.terrain*.01):0;
     visible.level=level;
     // Same UTC sun as the terrain, expressed in the mesh's east/south axes.
@@ -541,14 +656,10 @@ function createDistricts(gl,main){
     const vs=lensPose?Math.sin(lensPose.tilt):v.s,vc=lensPose?Math.cos(lensPose.tilt):v.c;
     const y0=f.y0*(1-weight)+innerHeight*.5*weight;
 
-    const center=lensPose&&stream.tiles.get('14/'+((left+1+16384)%16384)+'/'+(top+1));
-    const fadeSky=weight===1?1:center?.born?weight*ease01((now-center.born)/330):0;
-    if(lensPose){
-      localWeather??=LocalWeather.create(()=>{dirty=true});
-      const location=CityGeo.geo(left+ox,top+oy);
-      visible.weather=localWeather.sample(...location,time,o.live&&o.cityOnline&&!seeking&&(!playing||Math.abs(speed)<=3600));
-    }else if(localWeather)releaseHorizon();
-    const cover=o.clouds?(visible.weather?.cloud??o.clouds)/100:0;
+    const fadeSky=skyAmount(f,anchor,now);
+    visible.weather=lensPose||fadeSky?meteo.cloudAt(...CityGeo.geo(left+ox,top+oy),time):null;
+    if(!lensPose&&(skyline||rim))releaseHorizon();
+    const cover=o.clouds?(o.clouds+fadeSky*((visible.weather?.cloud??o.clouds)-o.clouds))/100:0;
     function expose(loc){
       gl.uniform4f(loc.lens,2*focal/innerWidth,2*focal/innerHeight,2*f.x0/innerWidth-1,1-2*y0/innerHeight);
       gl.uniform4f(loc.basis,Math.cos(v.a),-Math.sin(v.a),vs,vc);
@@ -571,8 +682,8 @@ function createDistricts(gl,main){
     if(fadeSky>0){
       gl.disable(gl.DEPTH_TEST);
       gl.bindVertexArray(null);gl.useProgram(skyProgram);expose(skyU);
-      skyline??=createSkyline(()=>{dirty=true});
-      const line=level>.99?skyline.sample(...CityGeo.geo(left+ox,top+oy),eyeHeight,o.cityOnline):null;
+      if(lensPose&&o.cityOnline)skyline??=createSkyline(()=>{dirty=true});
+      const line=level>.99?skyline?.sample(...CityGeo.geo(left+ox,top+oy),eyeHeight,o.cityOnline):null;
       gl.activeTexture(gl.TEXTURE5);
       if(line&&line!==profile){
         if(!rim){
@@ -598,10 +709,11 @@ function createDistricts(gl,main){
       if(o.buildings&&t.blocks)hasBlocks=true;
       if(o.woods&&t.trees&&tileDistance(t,anchor)<=1400)treeSlots|=1<<t.slot;
     }
-    const cast=caster&&alt>0&&(hasBlocks||treeSlots)
+    const volume=ease01((6400-D)/3550);
+    const cast=volume&&caster&&alt>0&&(hasBlocks||treeSlots)
       &&castShadows(o,anchor,Math.max(D,lensPose?.height||0),east,south,alt,now,treeSlots);
     gl.activeTexture(gl.TEXTURE6);gl.bindTexture(target,cast?mask:height);gl.uniform1i(u.occlusion,6);
-    if(cast)gl.uniform4f(u.shadowMap,cast.cx,cast.cy,.5/cast.half,ease01(alt/.18)*(1-.56*cover));
+    if(cast)gl.uniform4f(u.shadowMap,cast.cx,cast.cy,.5/cast.half,volume*ease01(alt/.18)*(1-.56*cover));
     else gl.uniform4f(u.shadowMap,0,0,0,0);
     gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.clear(gl.DEPTH_BUFFER_BIT);
     let changing=stream.demReady()&&now-demBorn<450||patch&&now-patch.born<250;
@@ -624,19 +736,31 @@ function createDistricts(gl,main){
       }
       return !behind&&!toLeft&&!toRight;
     }
+    // D tracks the orbit, not an explicit camera's altitude or field of view.
+    // Use the actual lens test for its nine tiles, including wide overhead shots.
+    const reach=D*2.7+Math.max(90,(1150+fadeSky*1100)*vc);
     for(const t of stream.tiles.values()){
       if(!t.born)continue;
       const fade=ease01((now-t.born)/330);
       changing||=fade<1;
-      if(tileDistance(t,anchor)<D*2.7+Math.max(90,(1150+weight*1100)*vc)&&inFront(t))list.push([t,fade]);
+      if((lensPose||tileDistance(t,anchor)<reach)&&inFront(t))list.push([t,fade]);
     }
-    for(let kind=0;kind<=2;kind++){
+    function neighbor(x,y,fade){
+      const t=stream.tiles.get(tileKey(x,y));
+      return t?.born?Math.min(fade,ease01((now-t.born)/330)):0;
+    }
+    for(let kind=0;kind<=(volume?2:0);kind++){
       if(kind===1&&!o.buildings||kind===2&&!o.woods)continue;
       gl.uniform1i(u.kind,kind);
       for(const [t,fade] of list){
         const g=kind===0?grid:kind===1?t.blocks:t.trees;
         if(!g||kind===2&&!(treeSlots & (1<<t.slot)))continue;
-        gl.uniform4f(u.chunk,t.x-left,t.y-top,t.slot,amount*fade);
+        const opacity=amount*(kind?volume:1);
+        gl.uniform4f(u.chunk,t.x-left,t.y-top,t.slot,opacity*fade);
+        gl.uniform4f(u.neighbors,opacity*neighbor(t.x-1,t.y,fade),opacity*neighbor(t.x,t.y-1,fade),
+          opacity*neighbor(t.x+1,t.y,fade),opacity*neighbor(t.x,t.y+1,fade));
+        gl.uniform4f(u.diagonals,opacity*neighbor(t.x-1,t.y-1,fade),opacity*neighbor(t.x+1,t.y-1,fade),
+          opacity*neighbor(t.x-1,t.y+1,fade),opacity*neighbor(t.x+1,t.y+1,fade));
         gl.bindVertexArray(g.vao);
         if(kind===2)gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,g.n);
         else if(kind===0)gl.drawElements(gl.TRIANGLES,64*64*6,gl.UNSIGNED_SHORT,0);
@@ -656,7 +780,8 @@ function createDistricts(gl,main){
     }
     if(street)bytes+=4194304;
     if(mask)bytes+=(size*1.5)**2;
-    return {ready,errors,buildings,roads,trees,bytes,street:!!street,dem:stream.demReady(),demError:stream.demFailed(),issue:stream.issue(),failed};
+    const offline=visible?.offline;
+    return {ready,errors:offline?9:errors,buildings,roads,trees,bytes,street:!!street,dem:stream.demReady(),demError:offline||stream.demFailed(),issue:offline?'offline':stream.issue(),failed};
   }
   function rise(x,y){
     if(!visible?.level||!relief)return 0;
@@ -667,7 +792,11 @@ function createDistricts(gl,main){
       relief[i+(dx>dy?1:193)]*Math.abs(dx-dy));
   }
   function covers(v,o,scale){
-    return !failed&&o.districts&&scale>2100&&v.flight.street?.weight===1&&!!CityGeo.frame(v.flight);
+    const f=v.flight;
+    if(!program||failed||!o.districts||scale<=2100||f.D*2e7>=6800||
+       (f.street?f.street.weight!==1:f.D*2e7>38))return false;
+    const a=CityGeo.frame(f);
+    return !!a&&activeKey===windowKey(a,o)&&skyAmount(f,a,performance.now())===1;
   }
   function release(){
     disposed=true;stop();
@@ -675,5 +804,6 @@ function createDistricts(gl,main){
     if(skyProgram)gl.deleteProgram(skyProgram);
     if(caster)gl.deleteProgram(caster);
   }
-  return {draw,stats,stop,rise,covers,dispose:release,current:()=>visible,tiles:stream.tiles};
+  return {draw,stats,stop,rise,covers,dispose:release,current:()=>visible,tiles:stream.tiles,
+    warm(){if(!pending&&!failed&&!disposed)prepare()}};
 }

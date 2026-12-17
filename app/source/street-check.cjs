@@ -9,9 +9,17 @@ for(const bad of ['','0,0,0,0,1.8,151','84.9,0,0,0,1,25','0,180.2,0,0,1,25',
   '0,0,NaN,10,1,25','0,0,,10,1,25','0,0,0,89,1,25','0,0,0,0,0,21',
   text.replace('01-26','02-31'),text.replace('Z',''),text+',more'])assert.equal(parse(bad),undefined);
 const rad=Math.PI/180;
+for(const [,,lat,lon] of geo.samples){
+  assert(geo.bundled(lat,lon));
+  const [x,y]=geo.tile(lat,lon).map(Math.floor);
+  for(const delta of [1.99,2.01]){
+    const eye=Carto.xy(...geo.geo(x+delta,y+.5));
+    assert.equal(geo.bundled(...geo.fromDisk(...eye)),delta<2,'crossing a bundled street edge');
+  }
+}
 for(const [lat,lon] of [[51.051639,13.739433],[48.137142,11.575653],[43.763209,11.264082],
    [-33.858,151.215],[0.001,179.9999],[-78,-179.99995],[81,72]]){
-  assert(!geo.seeds.has('14/'+geo.tile(lat,lon).map(Math.floor).join('/')));
+  assert(!geo.bundled(lat,lon));
   for(const heading of [0,90,180,270,330,356]){
     const [ex,ey]=Carto.xy(lat,lon),yaw=(Carto.forward(lat,lon)-heading)*rad;
     const dx=Math.sin(yaw)*1e-6,dy=Math.cos(yaw)*1e-6;

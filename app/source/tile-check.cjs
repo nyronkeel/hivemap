@@ -67,11 +67,14 @@ function finish(){
 dem.prefetch(nepal);finish();assert.equal(jobs.size,1);
 dem.prefetch(italy);assert.equal(jobs.size,0);
 finish();
+const requests=started.length;
+dem.prefetch(null,italy);
 for(let n=1;n<=4;n++){
   assert.equal(jobs.size,1);
   advance();assert.equal(reads,n);dem.update(italy);
   assert.equal(uploads,Number(n===4));
 }
 assert.deepEqual([result[0],result[600],result[720000],result[720600]],[1,2,3,4]);
+assert.equal(started.length,requests,'landing must reuse the pending DEM');
 dem.prefetch(nepal);finish();dem.dispose();assert.equal(jobs.size,0);
 console.log('OK — deferred reads, cancellation and correct height assembly');

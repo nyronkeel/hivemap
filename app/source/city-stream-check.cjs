@@ -92,7 +92,37 @@ function checkOrder(f,keys){
   assert.deepEqual(distances,distances.slice().sort((a,b)=>a-b));
 }
 
+// Neither typing nor pressing Enter in the local field sends an address.
+async function checkAddressConsent(){
+  const app=fs.readFileSync(__dirname+'/../app.js','utf8');
+  const ui=fs.readFileSync(__dirname+'/../city-ui.js','utf8');
+  const o=vm.runInNewContext(app.slice(app.indexOf('const defaults='),app.indexOf('const startingTilt'))+'({...defaults})');
+  assert.equal(o.cityOnline,false);
+  const fields={},sent=[],input={id:'countryQuery',value:'Example Street'};
+  let focused=false;
+  const elements={'#countryQuery':input,'#nearby':{replaceChildren(){}},'#addressBox':{},
+    '#addressBox button':{focus(){focused=true}},'#addressState':{isConnected:true}};
+  const keys=app.slice(app.indexOf('fields.onkeydown='),app.indexOf("fields.addEventListener('change'"));
+  const api=vm.runInNewContext(ui+'\n'+keys+'\n;({cityFind,cityGo})',{
+    fields,o,gpu:true,CityGeo:g,HiveI18n:{language:'en'},renderer:{districts:{tiles:new Map()}},
+    $:key=>elements[key],tr:key=>key,URL,URLSearchParams,AbortController,AbortSignal,
+    fetch:async (url,options)=>{sent.push({url,options});return {ok:true,json:async()=>({features:[]})}}
+  });
+  const enter=()=>fields.onkeydown({target:input,key:'Enter',preventDefault(){}});
+  api.cityFind(input.value);enter();api.cityGo('address');
+  assert(elements['#addressBox'].hidden&&!focused);assert.equal(sent.length,0);
+  o.cityOnline=true;
+  api.cityFind(input.value);enter();
+  assert(!elements['#addressBox'].hidden&&focused);assert.equal(sent.length,0);
+  api.cityGo('address');await next();
+  assert.equal(sent.length,1);assert.equal(sent[0].url.searchParams.get('q'),input.value);
+  assert.equal(sent[0].options.credentials,'omit');
+  o.cityOnline=false;api.cityFind(input.value);
+  assert(elements['#addressBox'].hidden);assert(sent[0].options.signal.aborted);
+}
+
 async function test(){
+  await checkAddressConsent();
   assert.equal(g.seeds.size,44);
   for(const [name,,lat,lon] of g.samples){
     const xy=g.tile(lat,lon),[lat2,lon2]=g.geo(...xy);

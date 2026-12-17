@@ -43,6 +43,21 @@ for(let i=0;i<180;i++)p.update(70,false);
 assert.equal(p.pixels,202000);
 for(let i=0;i<180;i++)p.update(70,true);
 assert(p.pixels<202000);
+// A 1080p window bottoms out at 410 kpx. Neither a long GPU backlog
+// nor a prior small viewport should delay the first useful upshift.
+for(const duration of [24,60,180]){
+  const motion=framePacer();
+  motion.fit(410000,1920*1080);
+  for(let i=0;i<duration;i++)motion.update(50,true);
+  assert(motion.preview&&motion.pixels<=410000);
+  for(let i=0;i<16;i++)motion.update(1000/60,false);
+  assert(motion.pixels>410000&&!motion.preview);
+  motion.fit(80000,320000);
+  for(let i=0;i<90;i++)motion.update(16,false);
+  assert.equal(motion.pixels,320000);
+  for(let i=0;i<6;i++)motion.update(50,true);
+  assert(motion.pixels<320000);
+}
 for(const n of [1,6,7,8,24,64,128]){
   const {indices,vertices}=basinGrid(n),seen=new Set();
   for(let k=0;k<indices.length;k+=6){

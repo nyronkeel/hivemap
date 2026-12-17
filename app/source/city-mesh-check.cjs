@@ -145,8 +145,15 @@ const decode=Function(source('city-decode')+';return decodeCity')();
 // The Prague column has a 2 m plinth, a collar at 3 m and a shaft
 // starting at the same 3 m. The distant street showed through the gap.
 const prague=fs.readFileSync(__dirname+'/../terrain/city/14/8848/5550.pbf.gz');
-const monument=decode(zlib.gunzipSync(prague),14,8848,5550).buildings
-  .filter(b=>[8150416212,8150416202,4793038500].includes(b.id)&&b.rings[0][0][0]>.32);
+const pragueBuildings=decode(zlib.gunzipSync(prague),14,8848,5550).buildings;
+// The clock tower's 41–44 m cornice overhangs its hidden ground outline.
+const tower=pragueBuildings.filter(b=>b.id===3913549252&&b.support);
+assert.equal(tower.length,1);
+assert.equal(tower[0].height,pragueBuildings.find(b=>b.id===4819865742).minHeight);
+const z=mesh(tower,1569.392).filter((_,i)=>i%8===2);
+assert.equal(Math.min(...z),0);
+assert.equal(Math.max(...z),41);
+const monument=pragueBuildings.filter(b=>[8150416212,8150416202,4793038500].includes(b.id)&&b.rings[0][0][0]>.32);
 assert.equal(monument.length,3);
 function shaftBase(parts){
   const out=mesh(parts,1569.392);

@@ -248,21 +248,28 @@ function advanceCamera(dt){
   // Large wheel bursts can request the entire approach in a single frame.
   // Limit angular travel even if the previous frame was unusually long.
   const steering=overview&&goal.zoom>cam.zoom&&goal.zoom>.26;
-  const remaining=steering?Math.max(Math.abs(goal.yaw-cam.yaw),2*Math.abs(goal.tilt-cam.tilt)):0;
+  // Enter the cell above the rim before lowering the nose to street level.
+  let tilt=goal.tilt;
+  if(o.hive&&o.outer&&goal.zoom>=2&&cam.zoom<2&&tilt<23)
+    tilt+=(23-tilt)*(1-ease01((cam.zoom-.84)/1.16));
+  const remaining=Math.max(Math.abs(goal.yaw-cam.yaw),2*Math.abs(tilt-cam.tilt));
   const angle=remaining?Math.min(t,Math.min(24,240*dt)/remaining):t;
-  let speed=overview?Math.min(.28,dt*2.45):dt*5;
+  let speed=overview?Math.min(.16,dt*2.45):Math.min(.14,dt*3.4);
   // Keep enough of the approach in front of us to finish a large turn.
-  if(remaining>24)speed=Math.min(speed,Math.log(.84/cam.zoom)*angle);
+  if(steering&&remaining>24)speed=Math.min(speed,Math.log(.84/cam.zoom)*angle);
   const dist=Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty);
   const clearance=dist?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
   const destination=Math.min(goal.zoom,clearance);
   // Ease out first when jumping across continents, then descend on the same axis.
   const travel=(steering?Math.min(.34,t):t)*Math.min(1,clearance/cam.zoom);
   for(const k of ['tx','ty','zoom','tilt','yaw']){
-    const b=k==='zoom'?destination:goal[k];
+    const b=k==='zoom'?destination:k==='tilt'?tilt:goal[k];
     const epsilon=(k==='tx'||k==='ty') ? .00005/Math.max(1,goal.zoom,cam.zoom) :
-      k==='zoom'?Math.max(.000001,goal.zoom*.00006):.001;
-    if(reduced||Math.abs(cam[k]-goal[k])<epsilon)cam[k]=goal[k];
+      k==='zoom'?Math.max(.000001,b*.00006):.001;
+    // Two distant streets may have the same final zoom. First rise to
+    // the clearance for this leg, even when the final zoom already matches.
+    if(reduced)cam[k]=goal[k];
+    else if(Math.abs(cam[k]-b)<epsilon)cam[k]=b;
     else if(k==='zoom')cam[k]*=Math.exp(clamp(Math.log(b/cam[k])*t,-speed,speed));
     else cam[k]+=(b-cam[k])*(k==='tx'||k==='ty'?travel:angle);
   }

@@ -23,6 +23,10 @@ const CityGeo=(()=>{
       seeds.add('14/'+i+'/'+j);seeds.add('12/'+(i>>2)+'/'+(j>>2));
     }
   }
+  function bundled(lat,lon){
+    const [x,y]=tile(lat,lon);
+    return seeds.has('14/'+Math.floor(x)+'/'+Math.floor(y));
+  }
   function frame(f){
     const [lat,lon]=fromDisk(f.tx,f.ty);
     if(Math.abs(lat)>84)return;
@@ -47,7 +51,7 @@ const CityGeo=(()=>{
     }
     return {lat,lon,x,y,left,top,ox,oy,m,span};
   }
-  return {tile,geo,fromDisk,frame,seeds,samples};
+  return {tile,geo,fromDisk,frame,seeds,samples,bundled};
 })();
 
 function cityStream(accept,discard,heights,detail){

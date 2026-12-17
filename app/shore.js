@@ -24,10 +24,14 @@ const shoreGLSL=`
     }
     // At altitude a pixel covers many breakers. Use the measured pattern of
     // wave trains instead of the few resolved sinusoids repeating to infinity.
-    if(pixel>.25&&swell.y>0.){
-      vec2 uv=mat2(1.,-1.,1.,1.)*p;
-      float px=2400./pixel;
-      vec2 train=vec2(swatch(uv+flow,5.,px),swatch(p.yx-flow,5.,px));
+    if(pixel>.25&&pixel<300.&&swell.y>0.){
+      // Two oblique trains share a periodic bend, so recentering by 4096 m
+      // never moves the fronts. Bound the UV stretch by sqrt(2) or sqrt(5)
+      // plus .045 * 2pi when selecting a separate mip level for each train.
+      vec2 warp=.045*sin(6.2831853*(p.yx+flow));
+      vec2 a=mat2(1.,-1.,1.,1.)*p+flow+warp;
+      vec2 b=mat2(2.,-1.,1.,2.)*p-flow-warp.yx;
+      vec2 train=vec2(swatch(a,5.,2400./pixel),swatch(b,5.,1600./pixel));
       slope+=train*vec2(.28,.155)*smoothstep(.25,2.4,pixel);
     }
     float strength=min(1.3,swell.y);

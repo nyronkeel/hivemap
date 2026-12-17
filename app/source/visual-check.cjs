@@ -60,4 +60,27 @@ async function cacheTest(){
   assert.deepEqual(decoded,[1024,1024,1024,2048,2048,2048])
   console.log('Map annotation horizon, failed image retry and offline hive re-entry OK')
 }
-cacheTest().catch(e=>{console.error(e);process.exitCode=1})
+async function surfaceTest(){
+  const load=Function('window','location','fetch','createImageBitmap',
+    'let moon;const makeMoon=x=>x;\n'+read('resources')+'\nreturn loadSurfaceImages')(
+    {},{protocol:'https:'},async src=>({ok:true,blob:async()=>src}),
+    async (src,options)=>({src,...options}));
+  for(const small of [true,false]){
+    const canvas=await load(small,false),gl=await load(small,true);
+    assert.equal(canvas.overview.src,'terrain/base/bays.webp');
+    assert.deepEqual(Object.keys(gl).filter(k=>!(k in canvas)).sort(),['materials','realms']);
+    for(const key of Object.keys(canvas))assert.deepEqual(canvas[key],gl[key]);
+  }
+  const code=read('fallback'),draws=[];
+  const ctx=new Proxy({drawImage(image){draws.push([image,this.filter])}},{get:(obj,key)=>obj[key]??(()=>{})});
+  const backdrop=Function('Hive','world','ctx','canvas','clamp',
+    code.slice(code.indexOf('  function drawChart('),code.indexOf('  // Keep the 2-D renderer useful'))+';return backdrop')(
+    require('../hive.js'),{guide:'chart',hive:'neighbors'},ctx,{width:500,height:500},x=>x);
+  for(const atlas of [false,true])for(const expanded of [false,true])for(const hive of [false,true]){
+    draws.length=0;
+    backdrop({x:250,y:250,r:300,a:0,s:1},{outer:true,atlas,expanded,hive,brightness:70,fog:0,fogTime:0});
+    assert.deepEqual(draws,(hive?['neighbors','chart']:['chart']).map(key=>[key,'brightness(70%)']));
+  }
+  console.log('Canvas and WebGL load the same chart at both resolutions, including the first frame');
+}
+Promise.all([cacheTest(),surfaceTest()]).catch(e=>{console.error(e);process.exitCode=1})

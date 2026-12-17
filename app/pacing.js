@@ -4,13 +4,21 @@
 // as well as frames to avoid reallocating the ocean target every other RAF.
 function framePacer(){
   const pixels=[1370000,1130000,950000,770000,620000,500000,400000,320000,255000,202000,161000,128000,102000];
-  let level=2,cost=30,count=0,msSince=0,pressure=0;
+  let level=2,cost=30,count=0,msSince=0,pressure=0,first=0,last=pixels.length-1;
   return {
     get pixels(){return pixels[level]},
-    get preview(){return level>=9},
+    get preview(){return level>=Math.min(9,last)&&level>first},
+    // Keep only one rung at either clamp. Otherwise long, slow flights
+    // accumulate invisible steps that delay the next visible recovery.
+    fit(floor,ceiling){
+      first=0;last=pixels.length-1;
+      while(first<last&&pixels[first+1]>=ceiling)first++;
+      while(last>first&&pixels[last-1]<=floor)last--;
+      level=Math.max(first,Math.min(last,level));
+    },
     begin(slow=false){
       count=msSince=pressure=0;cost=30;
-      if(slow)level=Math.max(7,level);
+      if(slow)level=Math.min(last,Math.max(7,level));
     },
     update(ms,backlog=ms>43){
       if(!(ms>0)||ms>360)return false;
@@ -25,9 +33,10 @@ function framePacer(){
         if(count>30){pressure>>=1;count>>=1}
         return false;
       }
-      const next=Math.max(0,Math.min(pixels.length-1,level+change));
+      const next=Math.max(first,Math.min(last,level+change));
+      count=msSince=pressure=0;
       if(next===level)return false;
-      level=next;count=msSince=pressure=0;
+      level=next;
       return true;
     }
   };

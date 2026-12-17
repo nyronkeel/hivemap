@@ -12,7 +12,8 @@ function pixels(cmd,args,n){
   if(data.length!==3*n*n||!rgb.toString('ascii',0,2).startsWith('P6'))throw Error(cmd);
   return data;
 }
-const old=pixels('djpeg',[root+'/terrain/base/overview.jpg'],1152);
+// Unprojected source for the chart center and named archipelagos.
+const source=pixels('djpeg',[__dirname+'/inputs/overview.jpg'],1152);
 const staged=process.argv.includes('--stage');
 const bed=pixels('dwebp',[staged?'work/basin.webp':root+'/terrain/basin.webp','-quiet','-ppm','-o','-'],2048);
 const stone=pixels('djpeg',[root+'/terrain/ledge.jpg'],1024);
@@ -127,7 +128,7 @@ for(let j=0;j<N;j++)for(let i=0;i<N;i++){
   const x=(i+.5-N/2)/R,y=(j+.5-N/2)/R,r=Math.sqrt(x*x+y*y),k=4*(i+N*j);
   if(r>1.82)continue;
   const t=(i-448+(j-448)*1152)*3;
-  if(r<.732){rgba[k]=old[t];rgba[k+1]=old[t+1];rgba[k+2]=old[t+2];rgba[k+3]=255;continue}
+  if(r<.732){rgba[k]=source[t];rgba[k+1]=source[t+1];rgba[k+2]=source[t+2];rgba[k+3]=255;continue}
   const [dx,dy]=Hive.offset(x,y);
   let edge=10;
   for(const [d,a,b] of sites)edge=Math.min(edge,d-(x+dx)*a-(y+dy)*b);
@@ -193,7 +194,7 @@ for(let j=0;j<N;j++)for(let i=0;i<N;i++){
     const foothill=mix(mineral,[196,179,128][c],.55*(1-smooth(.0,.017,d)));
     const snow=[189,214,228][c]*(.91+.42*rough+.18*m+.14*f+.12*g+slope*peak*.56);
     let value=mix(mix(ocean,foothill,rock),snow,frost);
-    if(preserve>0)value=mix(value,old[t+c],preserve);
+    if(preserve>0)value=mix(value,source[t+c],preserve);
     rgba[k+c]=Math.max(0,Math.min(255,Math.round(value)));
   }
   rgba[k+3]=Math.round(255*smooth(-.069,.003,edge));

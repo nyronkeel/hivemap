@@ -3,7 +3,7 @@
 // Coordinates are equirectangular for satellite, and cell-centred for GFS.
 const weatherGLSL=`
   uniform sampler2D profileMap, windMap;
-  uniform highp sampler3D vaporNoise;
+
   uniform vec4 met;
   vec2 forecastUV(vec2 st){
     return vec2(st.x+.5+.5/720.,(st.y*360.+.5)/361.);
@@ -47,8 +47,8 @@ const weatherGLSL=`
     vec4 levels=textureLod(profileMap,g,0.);
     vec2 wind=textureLod(windMap,g,0.).rg*255.-128.;
     vec2 velocity=vec2(wind.x,-wind.y)*vec2(.5/max(.18,sin(PI*uv.y)),1.)/20015115.;
-    float t=fract(met.x/1200.), blend=smoothstep(.05,.95,t);
-    vec2 d=velocity*1200.;
+    float t=fract(met.x/2400.), blend=smoothstep(.03,.97,t);
+    vec2 d=velocity*2400.;
     float lamp=sun.x-(uv.x-.5)*TAU;
     vec2 shift=vec2(sin(lamp),sin((.5-uv.y)*PI)*cos(lamp)-sun.y);
     mat2 inverseOrbit=mat2(cos(eye.z),-sin(eye.z),sin(eye.z),cos(eye.z));
@@ -69,8 +69,7 @@ const weatherGLSL=`
     // Only the coverage mask is parameterised by geographic longitude.
     vec2 radial=vec2(sin((uv.x-.5)*TAU),cos((uv.x-.5)*TAU));
     vec2 localWind=velocity.y*radial+velocity.x*2.*sin(uv.y*PI)*vec2(radial.y,-radial.x);
-    float age=mod(met.x,2400.);
-    float crossfade=smoothstep(.03,.97,age/2400.);
+    float age=t*2400.;
     if(steps<=1){
       depth=1.56*observed*thickness;
       skyLight=depth*(.83+.24*peak);
@@ -88,7 +87,7 @@ const weatherGLSL=`
         float scale=12.;
         vec3 q=vec3((location-flow*age)*scale,z*.051);
         vec4 n=mix(textureLod(vaporNoise,q,0.),
-                   textureLod(vaporNoise,q+vec3(flow*scale*2400.,0.),0.),crossfade);
+                   textureLod(vaporNoise,q+vec3(flow*scale*2400.,0.),0.),blend);
         float loft=dot(n,vec4(.50,.29,.15,.06));
         float erosion=(n.z-.5)*(.62-.34*z)+.17*(n.w-.5);
         float density=mask*weight*clamp(1.+2.04*(loft-.50)-erosion,.02,1.6);

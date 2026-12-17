@@ -2,7 +2,8 @@
 let cityResults=[],cityRequest,lastCityQuery=0;
 function cityInputs(){
   return "<input id=\"countryQuery\" type=\"search\" aria-label=\""+tr("Country, city, street or coordinates")+"\" placeholder=\""+tr("Country, city, street or coordinates")+"\" maxlength=\"160\" autocomplete=\"off\" spellcheck=\"false\">"+
-    (gpu?'<div id="nearby"></div><div id="addressBox" hidden>'+control('address',icon('search')+(" "+tr("Find an address online")),'chosen')+
+    (gpu?checkbox('cityOnline',tr("Load online"))+
+    '<div id="nearby"></div><div id="addressBox" hidden>'+control('address',icon('search')+(" "+tr("Find an address online")),'chosen')+
     ("<p class=\"source\" id=\"addressState\" role=\"status\">"+tr("Address search via Photon · OpenStreetMap")+"</p>"+"</div>"):'');
 }
 function cityLayers(){
@@ -132,7 +133,7 @@ function cityHud(v){
   const issue={offline:tr("Outside offline coverage"),network:tr("Can’t connect to map"),timeout:tr("Server didn’t respond"),limited:tr("Request limit reached"),missing:tr("No data for this area"),decode:tr("Data error")};
   const msg=s.errors&&!s.ready?(issue[s.issue]||(o.cityOnline?tr("No data for this area"):tr("Outside offline coverage"))):s.errors+s.ready<9?(tr("Sections")+" ")+s.ready+' / 9':
     s.errors&&o.cityOnline?tr("Part of this area is unavailable"):s.demError&&o.cityOnline?tr("No local terrain"):
-    a.weather?.status==='ready'?a.weather.source+' · '+a.weather.temp+' °C · '+a.weather.cloud+tr("% cloud cover · Open-Meteo"):'';
+    a.weather&&o.clouds?(a.weather.time===null?tr("Simulated clouds"):tr("GFS clouds ·"))+' '+Math.round(a.weather.cloud)+'%':'';
   if($('#cityState').textContent!==msg)$('#cityState').textContent=msg;
   $('#cityRetry').hidden=!o.cityOnline||!(s.errors||s.demError);
   if(!o.streetNames||a.D>2450||v.s<.26||a.D<55)return;

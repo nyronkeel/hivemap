@@ -148,6 +148,45 @@ for(const device of [.65,1,1.5])for(const a of [0,.43,2.6,4.7])for(const tilt of
 }
 console.log('OK —',rays,'perspective glass and water depth round trips');
 
+// Check the local sea mip footprint against projected neighbouring rays,
+// including the corners of a wide frame and both sides of the screen.
+const ground=read('ground'),shore=read('shore');
+const footprint=Function('eye','focal','offset','metres','rd',`
+  const max=Math.max,vec2=Math.hypot,length=x=>x;
+  const drop=${expression(ground,/float drop=([^;]+);/)};
+  const span=${expression(ground,/float span=([^;]+);/)};
+  return ${expression(ground,/float waterPixel=([^;]+);/)};
+`);
+for(const tilt of [4,11,37,90])for(const focal of [320,910]){
+  const angle=tilt*Math.PI/180,eye={x:Math.sin(angle),y:Math.cos(angle)};
+  const hit=(x,y)=>{
+    const t=992/(eye.x*focal+eye.y*y);
+    return [t*x,t*(eye.x*y-eye.y*focal)];
+  };
+  for(const x of [-1.4,0,1.4])for(const y of [-.04,0,.49]){
+    const offset={x:x*focal,y:y*focal},delta=.001;
+    const metres=Math.hypot(...hit(offset.x,offset.y),992);
+    function speed(dx,dy){
+      const a=hit(offset.x-dx,offset.y-dy),b=hit(offset.x+dx,offset.y+dy);
+      return Math.hypot(a[0]-b[0],a[1]-b[1])/(2*delta);
+    }
+    const expected=Math.max(speed(delta,0),speed(0,delta));
+    near(footprint(eye,focal,offset,metres,{z:-992/metres})/expected,1,1e-6);
+  }
+}
+// Whole-period shifts of the camera origin must not change either train.
+const bend=Number(expression(shore,/vec2 warp=([.\d]+)\*sin/))*2*Math.PI;
+for(const key of ['a','b']){
+  const axes=expression(shore,new RegExp('vec2 '+key+'=mat2\\(([^)]+)')).split(',').map(Number);
+  assert(axes.every(Number.isInteger));
+  const [a,b,c,d]=axes;
+  near(a*c+b*d,0);
+  near(Math.hypot(a,b),Math.hypot(c,d));
+  const span=Number(expression(shore,new RegExp('swatch\\('+key+',5.,([.0-9]+)/pixel')));
+  assert((Math.hypot(a,b)+bend)*span<=4096,'wave filter undersamples warped fronts');
+}
+console.log('OK — projected wave footprints and periodic wind scales');
+
 function layers(zoom){
   const v={...view,zoom},hiveFade=model.hive(v,o);
   const opts={...o,hive:hiveFade>0,hiveFade};

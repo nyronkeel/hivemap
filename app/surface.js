@@ -22,6 +22,7 @@ async function createSurface(canvas, loadingImages) {
     uniform vec4 camera, frustum, patchInfo;
     uniform vec2 centerPx, solarFoot;
     uniform int terrainSteps;
+    uniform float terrainQuality;
     uniform highp sampler2D closeHeight, ridgeMap, hiveMap;
     ${waterGLSL}
     const float HIVE=${Hive.span};
@@ -34,19 +35,15 @@ async function createSurface(canvas, loadingImages) {
     out vec4 color;
     const float PI=3.14159265, TAU=6.28318531;
     float sat(float x){return clamp(x,0.,1.);}
-    float hash(vec2 p){
-      vec3 a=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
-      a+=dot(a,a.yzx+33.33);
-      return fract((a.x+a.y)*a.z);
-    }
+    // The existing 3D noise holds four independent octaves. Oblique
+    // slices avoid a visible 32-cell repeat on either world axis.
+    uniform highp sampler3D vaporNoise;
     float noise(vec2 p) {
-      vec2 i=floor(p),u=fract(p);
-      u=u*u*(3.-2.*u);
-      return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+1.),u.x),u.y);
+      return textureLod(vaporNoise,vec3(p,dot(p,vec2(.31,-.27))+.37)/32.,0.).a;
     }
     float fbm(vec2 p){
-      mat2 m=mat2(1.63,-1.23,1.23,1.63);
-      return .52*noise(p)+.27*noise(m*p)+.14*noise(m*m*p)+.07*noise(m*m*m*p);
+      vec4 value=textureLod(vaporNoise,vec3(p,dot(p,vec2(-.21,.38))+.73)*.25,0.);
+      return dot(value,vec4(.52,.27,.14,.07));
     }
     // Interpolate decoded samples at float precision. Some drivers round
     // filtered R8 samples back to an eight-bit value (80 m in this DEM).
@@ -62,7 +59,7 @@ async function createSurface(canvas, loadingImages) {
       vec2 uv=vec2(dot(p,p)<1.e-16?.5:fract(atan(p.x,p.y)/TAU+.5),length(p));
       if(world.w>.5){
         vec2 st=(uv*vec2(2048.,1024.)+.5)/vec2(2049.,1025.);
-        #ifdef GROUND_PASS
+        #ifndef TRANSIT_PASS
           vec4 data=preciseGrid(projectionMap,st);
         #else
           vec4 data=textureLod(projectionMap,st,0.);
@@ -136,7 +133,7 @@ async function createSurface(canvas, loadingImages) {
         st=vec2(fract(st.x)*18.,st.y*9.);
         vec2 edge=min(st,1.-st);
         float w=smoothstep(.01,.12,min(edge.x,edge.y));
-        #ifdef GROUND_PASS
+        #ifndef TRANSIT_PASS
           h=mix(h,preciseGrid(closeHeight,st).r,w);
         #else
           h=mix(h,textureLod(closeHeight,st,0.).r,w);
@@ -163,9 +160,6 @@ async function createSurface(canvas, loadingImages) {
     ${groundGLSL}
     float traceHeight(vec3 ro,vec3 rd,float cap){
       float sea=rd.z<-.00001?-ro.z/rd.z:1e5;
-      #ifdef SURVEY_PASS
-      return min(cap,sea);
-      #else
       if(frustum.x<1.e-8)return min(cap,sea);
       float roof=frustum.x*1.04;
       if(rd.z>=0.&&ro.z>roof)return cap;
@@ -176,8 +170,8 @@ async function createSurface(canvas, loadingImages) {
       // intersection with sea level produces false terraces at low angles.
       float left=first;
       float start=max(0.,first-.00015);
-      float stride=met.z<4.? .000094:met.z<7.? .000046:.000031;
-      float growth=met.z<4.?1.126:met.z<7.?1.084:1.066;
+      float stride=terrainQuality<4.? .000094:terrainQuality<7.? .000046:.000031;
+      float growth=terrainQuality<4.?1.126:terrainQuality<7.?1.084:1.066;
       float ripple=0.,strength=0.;
       if(groundFrame.w>0.){
         float eyeLevel=ro.z*METRES-groundFrame.z;
@@ -186,28 +180,31 @@ async function createSurface(canvas, loadingImages) {
         stride=mix(stride,clamp(.127*groundFrame.z,.14,348.)/METRES,groundFrame.w);
         growth=mix(growth,groundFrame.z<180.?1.196:1.126,groundFrame.w);
       }
-      float at=start;
-      // Keep ray marches dynamic. Expanding the nested relief and cloud
-      // samplers during shader linking can exhaust a mobile GL compiler.
-      for(int i=0;i<terrainSteps;i++){
-        at+=stride;
-        stride*=growth;
-        if(at<=first)continue;
-        float right=min(at,last);
-        if(rayGap(ro,rd,right,ripple,strength)<=0.){
-          int rounds=groundFrame.w>0.?10:6;
-          for(int k=0;k<rounds;k++){
-            float mid=(left+right)*.5;
-            if(rayGap(ro,rd,mid,ripple,strength)<0.)right=mid;
-            else left=mid;
-          }
-          return right;
-        }
-        if(right>=last)break;
-        left=right;
+      // Share a single height query between the march and bisection. This
+      // also avoids expanding the projection and ice code at each call site.
+      float at=start,right=last;
+      int remaining=0;
+      for(int i=0;i<terrainSteps+10;i++){
+        if(remaining==0){
+          if(i>=terrainSteps)break;
+          at+=stride;
+          stride*=growth;
+          if(at<=first)continue;
+          at=min(at,last);
+        }else at=(left+right)*.5;
+        float gap=rayGap(ro,rd,at,ripple,strength);
+        // An exact hit on the sea plane needs no height refinement.
+        if(remaining==0&&at==last&&last==sea&&gap==0.)return last;
+        bool hit=gap<=0.;
+        if(hit)right=at;
+        else left=at;
+        if(remaining>0){
+          remaining--;
+          if(remaining==0)return right;
+        }else if(hit)remaining=groundFrame.w>0.?10:6;
+        else if(at>=last)break;
       }
       return last;
-      #endif
     }
     vec3 aerial(vec3 rgb,vec3 ro,vec3 rd,float along,float amount,bool sky){
       vec3 solar=flightSun(camera.xy);
@@ -228,9 +225,7 @@ async function createSurface(canvas, loadingImages) {
       mist=max(mist,horizonFog*smoothstep(.003,.008,along));
       mist*=1.-smoothstep(.48,.92,-rd.z);
       vec3 surface=sky?skyCol:mix(rgb,haze,mist*frustum.y);
-      #ifndef SURVEY_PASS
       if(frustum.z>.0)surface=mix(surface,volumeFlight(ro,rd,along,surface,amount,sky),frustum.z);
-      #endif
       float seam=1.-smoothstep(.003,.095,abs(rd.z));
       return mix(surface,haze,seam*frustum.y*smoothstep(.003,.009,along));
     }
@@ -261,60 +256,28 @@ async function createSurface(canvas, loadingImages) {
       // The coast replaces the circular source sheet before lighting.
       // Keep terrain detail, cloud sampling and the cyclone at one call
       // site: drivers that inline both branches otherwise double this pass.
-      float apron=world.x<.9?smoothstep(.745,.812,r):0.;
-      vec4 bay=apron>0.?textureLod(overview,.5+.25*p,0.):vec4(0.);
-      if(apron==1.&&bay.a==0.&&frustum.w==1.)return iceWorlds(p,r);
-      vec2 uv=.5+.5*p;
-      float b=noise(p*19.);
-      float detail=texture(iceMap,foldUV(p*vec2(2.7,3.55)+.09*b)).r;
-      float f=fbm(p*8.+.13*b);
+      float apron=smoothstep(${Hive.ringBlend.start},${Hive.ringBlend.end},r);
+      bool outer=world.x<.9;
+      bool refine=outer&&air.w>.5&&patchInfo.w>0.&&apron<1.;
+      vec4 bay=outer&&(!refine||apron>0.)?textureLod(overview,.5+.25*p,0.):vec4(0.);
+      if(outer&&apron==1.&&bay.a==0.&&frustum.w==1.)return iceWorlds(p,r);
       float light=.82+.17*p.x-.09*p.y;
-      float d=(r-.91)+(f-.5)*.136+(detail-.55)*.046;
-      float frost=smoothstep(-.025,.018,d+.047*(noise(147.*p)-.5)+.013*(noise(368.*p)-.5));
-      vec3 col=vec3(0.);
-      bool fullPlate=world.x<.9&&(air.w>.5||apron==1.);
-      vec3 snow=vec3(0.);
-      if(!fullPlate)snow=pack(p,f);
-      if(world.x<.9&&r<1.82&&(apron<1.||bay.a>0.)){
-        vec4 mask=texture(realms,uv);
+      vec3 col=bay.rgb;
+      if(outer&&r<1.82&&(apron<1.||bay.a>0.)){
+        // Relief carries elevation and a land mask only. NASA, low detail
+        // and frames awaiting a mosaic all keep the same coast and islands.
+        vec4 mask=texture(realms,.5+.5*p);
         float glint=pow(max(0.,dot(reflect(direction,vec3(0.,0.,1.)),normalize(vec3(-.65,-.45,.61)))),22.)*air.z;
-        if(!fullPlate){
-        float shelf=textureLod(realms,uv,4.).a;
-        float backlight=exp(-abs(q.y+.71*s)*4.);
-        vec3 ocean=vec3(.009,.058,.135)+vec3(.01,.115,.22)*(f+.32*detail);
-        ocean+=vec3(.014,.33,.365)*sqrt(shelf);
-        ocean+=vec3(.06,.22,.25)*exp(-abs(d)*22.);
-        ocean+=vec3(.026,.11,.17)*backlight;
-        ocean+=vec3(.16,.18,.18)*glint*(.62+detail*.69);
-        col=ocean;
-        if(mask.a>.002){
-          float h=mask.r;
-          float slope=(texture(realms,uv-vec2(.0009,.00045)).r-texture(realms,uv+vec2(.0009,.00045)).r);
-          vec3 vegetation=groundDetail.w>0.?vec3(.21,.32,.16):texture(dayMap,vec2(.737,.305)+(p+vec2(b,f)*.037)*.082).rgb;
-          float humid=sat(1.4*vegetation.g+.4*f);
-          vec3 soil=mix(vec3(.52,.38,.195),vec3(.135,.30,.116),humid);
-          soil*=.58+1.35*vegetation.g+.29*(detail-.5);
-          soil=mix(soil,vec3(.43,.39,.33),smoothstep(.26,.64,h));
-          soil=mix(soil,snow*1.25,smoothstep(.57,.77,h+.16*b));
-          soil=mix(soil,vec3(.72,.64,.41),.8*(1.-smoothstep(.01,.1,h)));
-          soil*=clamp(.9+2.55*slope*material.w+.32*b,.36,1.61);
-          col=mix(col,soil,mask.a);
-        }
-        col=mix(col,snow,frost*(1.-mask.a));
-        float slopeR=r+.03*(f-.5)+.014*(detail-.53)+.006*(noise(160.*p)-.5);
-        float inland=1.-smoothstep(.0,.011,slopeR-world.x);
-        col=mix(col,snow,max(inland,1.-smoothstep(.01,.017,abs(slopeR-233./448.))));
-        col=mix(col,snow,smoothstep(.96,1.04,r));
-        }
-        if(air.w>.5&&apron<1.){
+        if(refine){
           vec2 xy=p/world.x;
           vec4 plate=plateAt(xy);
-          float blend=plate.a;
           vec3 coast=plate.rgb;
           float edge=coast.g-plateAt(xy-vec2(1.)/patchInfo.z).g;
           coast*=clamp(1.0+edge*(material.w-1.)*.6,.7,1.3);
           coast+=vec3(.08,.11,.13)*glint*(1.-smoothstep(.045,.22,coast.r));
-          #ifndef SURVEY_PASS
+      #ifdef TRANSIT_PASS
+          coast*=1.+.25*frustum.y*(fbm(xy*8300.)-.5);
+      #else
           if(frustum.y>.001){
             vec2 dx=vec2(.000043,0.);
             vec3 N=normalize(vec3(hills(xy-dx)-hills(xy+dx),hills(xy-dx.yx)-hills(xy+dx.yx),2.*dx.x));
@@ -338,12 +301,14 @@ async function createSurface(canvas, loadingImages) {
             }
             coast=mix(coast,mix(sea,land*shade,mask.a),frustum.y);
           }
-          #endif
-          col=mix(col,coast,blend);
+      #endif
+          col=mix(coast,bay.rgb,apron);
         }
-        col=mix(col,bay.rgb,apron);
         float terrainMask=smoothstep(.055,.25,bay.r-.24*bay.b);
         mask.ra=mix(mask.ra,vec2(bay.r*terrainMask,terrainMask),apron);
+      #ifdef TRANSIT_PASS
+        col*=1.+.21*swatch(p*25.,4.,footprint/25.);
+      #else
         float density=footprint;
         if(density>95.){
           float dry=max(mask.a,smoothstep(.102,.38,col.r)*(1.-smoothstep(.085,.29,col.b-col.r)));
@@ -355,13 +320,14 @@ async function createSurface(canvas, loadingImages) {
           if(dry<.999)col=seaDetail(col,p*2.7,density/2.7,glint,swell.x,swell.y);
           col=mix(col,terrain,dry);
         }
+      #endif
         float cover=outerClouds(p)*material.x*mix(.82,.40,apron);
         float cyclone=vortex(p);
         cover=max(cover,cyclone*smoothstep(.0,.24,material.x));
         col=mix(col,vec3(.83,.91,.99),cover*(1.-frustum.z));
-      }else{col=snow;}
-      col*=mix(light,clamp(.86+.13*p.x-.08*p.y,.62,1.12),apron)*material.z;
-      if(world.x<.9){
+      }
+      if(outer){
+        col*=mix(light,clamp(.86+.13*p.x-.08*p.y,.62,1.12),apron)*material.z;
         if(apron<1.||frustum.w==1.&&bay.a==1.)return col;
         vec3 exterior=frustum.w>0.?iceWorlds(p,r):vec3(0.);
         if(frustum.w<1.){
@@ -375,6 +341,10 @@ async function createSurface(canvas, loadingImages) {
         }
         return mix(exterior,col,bay.a);
       }
+      float b=noise(p*19.);
+      float detail=texture(iceMap,foldUV(p*vec2(2.7,3.55)+.09*b)).r;
+      float f=fbm(p*8.+.13*b);
+      col=pack(p,f)*light*material.z;
       float horizon=1.-smoothstep(-s*1.55-.08,-s*.55,q.y);
       float fog=smoothstep(1.05-.11*world.y,1.50-.155*world.y,r+.24*(f-.5)+.091*(detail-.5));
       float vapor=textureLod(vaporNoise,vec3(.24+p.x*.48+air.x*.05,.44+p.y*.63,.17),0.).r;
@@ -387,7 +357,7 @@ async function createSurface(canvas, loadingImages) {
       col+=vec3(.055,.105,.17)*world.y*sat(horizon+.1)*(.35+f);
       return col;
     }
-    vec3 innerColor(vec2 plane,vec2 p,float r,float s,vec3 direction,float footprint){
+    vec3 innerColor(vec2 plane,vec2 p,float r,float s,vec3 direction,float footprint,float hitHeight){
       plane/=world.x;
       r/=world.x;
       vec2 raised=plane;
@@ -443,19 +413,33 @@ async function createSurface(canvas, loadingImages) {
         }
         float slope=1.+relief*(material.w-.65)*smoothstep(.056,.18,r)*.65;
         vec3 terrain=photo.rgb*slope;
-        #ifndef SURVEY_PASS
+        // The ray already intersected the DEM. Use that same shoreline
+        // through acceleration, rest and the handoff to localSurface.
+        if(frustum.y>.001&&frustum.x>0.&&r<.84){
+          float dry=smoothstep(.00008,.00075,hitHeight/frustum.x);
+          float blue=smoothstep(.027,.112,terrain.b-terrain.r)*smoothstep(-.05,.049,terrain.b-terrain.g);
+          land=mix(land,max(dry,1.-smoothstep(.34,.66,blue)),frustum.y);
+          terrain=mix(terrain,vec3(.225,.318,.183),dry*blue*.76*frustum.y);
+        }
+      #ifdef TRANSIT_PASS
+        if(frustum.y>.001){
+          float ridge=fbm(xy*5600.)-.49;
+          float grain=noise(xy*72000.)-.5;
+          terrain*=1.+(.42*ridge+.10*grain)*frustum.y;
+          if(land<.99&&swell.y>0.){
+            float px=footprint*world.x;
+            vec4 w=waveField(xy*740.,px/740.,.68);
+            terrain+=waterLight(w,direction,flightSun(xy),.35)*smoothstep(850.,2800.,px)*.74*(1.-land)*frustum.y;
+          }
+        }
+      #else
         if(frustum.y>.001){
           // High frequency detail is generated in equal world units on both axes.
-          vec2 d=vec2(.000053,0.);
-          float dx=chartHeightAt(xy+d)-chartHeightAt(xy-d);
-          float dy=chartHeightAt(xy+d.yx)-chartHeightAt(xy-d.yx);
-          vec3 normal=normalize(vec3(-dx,-dy,d.x*2.));
-          if(frustum.x>0.&&r<.84){
-            float raised=smoothstep(.00008,.00075,chartHeightAt(xy)/frustum.x);
-            float blue=smoothstep(.04,.11,terrain.b-terrain.r)*smoothstep(-.04,.04,terrain.b-terrain.g);
-            land=mix(land,max(raised,1.-blue),frustum.y);
-            terrain=mix(terrain,vec3(.225,.318,.183),raised*blue*.76*frustum.y);
-          }
+          const float d=.000053;
+          const vec2 taps[4]=vec2[4](vec2(d,0.),vec2(-d,0.),vec2(0.,d),vec2(0.,-d));
+          vec2 slopeXY=vec2(0.);
+          for(int i=0;i<min(4,terrainSteps);++i)slopeXY+=taps[i]*chartHeightAt(xy+taps[i]);
+          vec3 normal=normalize(vec3(-slopeXY,2.*d*d));
           vec3 light=normalize(mix(vec3(-.69,-.47,.66),flightSun(xy),sun.w));
           float diffuse=max(.0,dot(normal,light));
           float ridge=fbm(xy*5600.+fbm(xy*450.)*2.)-.49;
@@ -492,10 +476,17 @@ async function createSurface(canvas, loadingImages) {
           ocean+=vec3(.61,.56,.45)*glitter*(.49+.71*ridge)*air.z;
           terrain=mix(terrain,mix(ocean,rock,land),frustum.y);
         }
-        #endif
+      #endif
         terrain+=vec3(.92,.73,.45)*gleam*(.35+.2*ripple)*air.z*(1.-land);
         surface=terrain;
       }
+      #ifdef TRANSIT_PASS
+      // Two scale bands from the same material array as the settled view.
+      float density=footprint*world.x;
+      float kind=land<.5?5.:h>.14?3.:surface.r-surface.b>.1?1.:4.;
+      float grain=swatch(p/world.x*9.,kind,density/9.)+.52*swatch(p/world.x*63.,kind,density/63.);
+      surface*=1.+.61*grain;
+      #else
       // Reconstruct photo-scale detail after the projection, before shadow,
       // clouds and night lighting. Coast colours preserve sub-pixel islands.
       float density=footprint*world.x;
@@ -517,6 +508,12 @@ async function createSurface(canvas, loadingImages) {
         }
         if(soilWeight<.999)surface=seaDetail(surface,p/world.x,density,gleam*air.z,swell.x,swell.y);
         surface=mix(surface,dry,soilWeight);
+      }
+      #endif
+      if(world.w>.5&&land>.001&&frustum.x>0.){
+        float snow=smoothstep(.46,.69,min(surface.r,surface.b));
+        float sand=smoothstep(.055,.175,surface.r-surface.b);
+        surface=mix(surface,regionalDetail(surface,p/world.x,density,hitHeight/frustum.x,snow,sand),land);
       }
       // Snow and exposed blue crevasses, shaded independently of the day texture.
       float ice=(1.-world.w)*smoothstep(.72,.93,r)*smoothstep(.25,.72,albedo.r);
@@ -560,13 +557,14 @@ async function createSurface(canvas, loadingImages) {
       float far=smoothstep(-.15,1.,-plane.y);
       float skyFill=1.-.53*sun.w*(1.-daylight)*(1.-eye.w);
       result+=(vec3(.069,.235,.40)*air.y*far*(.2+.65*r)+vec3(.022,.048,.083)*(1.-s))*skyFill;
-      return result;
+      // Roll off bright snow before quantisation to retain sunlit relief.
+      vec3 highlight=max(result-.77,0.);
+      return result-highlight+highlight/(1.+4.35*highlight);
     }
     void main(){
       vec2 q=(vec2(gl_FragCoord.x,view.w-gl_FragCoord.y)-view.xy)/view.z;
       float s=eye.x,c=eye.y,a=eye.z;
-      // One pinhole ray at every distance. The inexpensive survey pass
-      // intersects sea level directly, without sampling a height field.
+      // One pinhole ray at every distance, even at zero terrain gain.
       vec2 right=vec2(cos(a),-sin(a)),along=vec2(sin(a),cos(a));
       vec2 pixel=(vec2(gl_FragCoord.x,view.w-gl_FragCoord.y)-centerPx)/(view.z*world.x*camera.w);
       vec3 origin=vec3(camera.xy+along*c*camera.w,camera.z+s*camera.w);
@@ -612,7 +610,7 @@ async function createSurface(canvas, loadingImages) {
           // A grazing ray spans many more waves per pixel than a vertical ray.
           float footprint=view.z*max(.001,abs(direction.z))*camera.w/max(1.e-8,rayT);
           if(ice<1.){
-            if(central)result=innerColor(plane,p,r,s,direction,footprint)*material.z;
+            if(central)result=innerColor(plane,p,r,s,direction,footprint,origin.z+rayT*direction.z)*material.z;
             else result=beyond(p,q,r,direction,footprint);
           }
           if(ice>0.)result=mix(result,shelfColor(shelf.xy,shelf.z,direction,second)*material.z,ice);
@@ -640,15 +638,14 @@ async function createSurface(canvas, loadingImages) {
       color=vec4(result,sky?eye.w:mix(fade,1.,1.-smoothstep(1.05,1.112,r/world.x)));
     }`;
   shader(gl.VERTEX_SHADER,vertex);
-  // Gain is identically zero below four map radii per screen. Exclude
-  // nested height probes and the flight volume from the startup program.
-  shader(gl.FRAGMENT_SHADER,fragment.replace('#version 300 es','#version 300 es\n#define SURVEY_PASS'));
-  function terrainProgram(batch){
-    const job=batch.begin('terrain');
-    job.shader(gl.VERTEX_SHADER,vertex);
-    job.shader(gl.FRAGMENT_SHADER,fragment);
-    return job.program;
-  }
+  // Compile the actual flight programs before accepting camera input.
+  // Some drivers stall every GL command while a new program links, even
+  // with KHR_parallel_shader_compile. At zero gain traceHeight exits early.
+  shader(gl.FRAGMENT_SHADER,fragment);
+  const flight=shaders.begin('flight');
+  flight.shader(gl.VERTEX_SHADER,vertex);
+  flight.shader(gl.FRAGMENT_SHADER,fragment.replace('#version 300 es','#version 300 es\n#define TRANSIT_PASS'));
+  const closeBatch=createShaderBatch(gl),close=closeProgram(closeBatch);
   function closeProgram(batch){
     const job=batch.begin('ground');
     job.shader(gl.VERTEX_SHADER,vertex);
@@ -667,6 +664,10 @@ async function createSurface(canvas, loadingImages) {
   if(location.hash==='#hive'){linked=linkHive();linked.catch(()=>{});}
   const chartCaps=createChartCaps(gl,program,shaders);
   const lightsInCell=createCellLights(gl,program,shaders);
+  // Submit the city shaders alongside the map programs. A late link
+  // stalls GL for hundreds of milliseconds on some integrated GPUs.
+  const districts=createDistricts(gl,program);
+  if(o.districts)districts.warm();
   let dayTexture,stopped=false;
   const uniform = key => gl.getUniformLocation(program, key);
   const keys = ['day','elevation','lights','clouds','land','realms','ice'];
@@ -723,42 +724,36 @@ async function createSurface(canvas, loadingImages) {
     }
     return images;
   }
-  const [images,{noise:noiseField,offsets,encoded}]=await Promise.all([
-    Promise.resolve(loadingImages).then(uploadBase),prepareFields(),shaders.ready()
+  const [images,{noise:noiseField,offsets,encoded},closeReady]=await Promise.all([
+    Promise.resolve(loadingImages).then(uploadBase),prepareFields(),
+    closeBatch.ready().then(()=>true,error=>{console.warn(tr("Close-up view unavailable"),error);return false}),
+    shaders.ready()
   ]).catch(error=>{stopped=true;throw error});
   gl.useProgram(program);
   names.forEach((name,i)=>gl.uniform1i(uniform(name),i));
   function viewUniforms(p){
     const loc=k=>gl.getUniformLocation(p,k);
     gl.uniform1i(loc('terrainSteps'),84);
-    return {locations:['view','eye','sun','material','air','world','solarFoot','moonlight'].map(loc),
+    return {terrainQuality:loc('terrainQuality'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight'].map(loc),
       cameraLoc:loc('camera'),frustumLoc:loc('frustum'),centerLoc:loc('centerPx'),
       homesLoc:loc('homeSources[0]'),strengthLoc:loc('homeStrength'),
       fieldLoc:loc('groundFrame'),detailLoc:loc('groundDetail'),swell:loc('swell'),met:loc('met'),
       demOrigin:loc('demOrigin'),patchLoc:loc('patchInfo')};
   }
   const mainUniforms=viewUniforms(program),demWindow=new Float32Array(3);
-  let local,terrain,preparing=false,linkingTerrain=false;
-  async function prepareClose(detail=true){
-    if(detail)preparing=true;
-    else linkingTerrain=true;
-    try{
-      const batch=createShaderBatch(gl),p=detail?closeProgram(batch):terrainProgram(batch);
-      await batch.ready();
-      if(gl.isContextLost())return;
-      gl.useProgram(p);
-      const samplers=[...names,'overview','mosaic','projectionMap','profileMap','windMap',
-        'vaporNoise','closeHeight','ridgeMap','hiveMap'];
-      samplers.forEach((name,i)=>gl.uniform1i(gl.getUniformLocation(p,name),i));
-      const pass={p,uniforms:viewUniforms(p),start:performance.now()};
-      if(detail)local=pass;
-      else terrain=pass;
-      gl.useProgram(program);dirty=true;
-    }catch(error){console.warn(tr("Close-up view unavailable"),error)}
+  let local;
+  function setup(p){
+    gl.useProgram(p);
+    const samplers=[...names,'overview','mosaic','projectionMap','profileMap','windMap',
+      'vaporNoise','closeHeight','ridgeMap','hiveMap'];
+    samplers.forEach((name,i)=>gl.uniform1i(gl.getUniformLocation(p,name),i));
+    return {p,uniforms:viewUniforms(p)};
   }
+  if(closeReady)local=setup(close);
+  const transit=setup(flight.program);
+  gl.useProgram(program);
   const fieldCache=groundCache(gl,()=>{dirty=true});
   const meadow=createMeadow(gl,program);
-  const districts=createDistricts(gl,program);
   const antialias=createAntialias(gl,program,()=>{dirty=true});
   draw.districts=districts;
   draw.cityStats=districts.stats;
@@ -975,7 +970,7 @@ async function createSurface(canvas, loadingImages) {
       // through the globe-scale elevation map or allocate a grass pass.
       gl.clearColor(.17,.24,.31,1);gl.clear(gl.COLOR_BUFFER_BIT);
       gl.clearColor(0,0,0,0);
-      districts.draw(v,o,sky,scale);
+      probe?.begin('city');districts.draw(v,o,sky,scale);probe?.end();
       submit();
       return;
     }
@@ -992,7 +987,7 @@ async function createSurface(canvas, loadingImages) {
       if(probe?.skip!=='mist'){probe?.begin('mist');mist(v,o,dayTexture,reflect);probe?.end()}
       if(reflect){gl.activeTexture(gl.TEXTURE13);gl.bindTexture(gl.TEXTURE_2D,closeTexture)}
     }
-    districts.draw(v,o,sky,scale);
+    probe?.begin('city');districts.draw(v,o,sky,scale);probe?.end();
     submit();
   }
   function drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe){
@@ -1014,14 +1009,9 @@ async function createSurface(canvas, loadingImages) {
     }
     const fast=o.moving&&o.lowMotion;
     const samples=o.volume?(fast?1:o.moving||o.quality<.9?3:o.quality>1?8:5):1;
-    // The local city camera can cover the whole frame. Do not compile a
-    // second terrain program concurrently with the street program on entry.
-    if(scale>1.5&&!linkingTerrain&&!v.flight.street)prepareClose(false);
-    if(scale>120&&terrain&&!preparing&&!v.flight.street)prepareClose();
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
-    const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4)*ease01((performance.now()-local.start)/310):0;
-    if(local&&scale>1000&&performance.now()-local.start<320)requestAnimationFrame(()=>{dirty=true});
-    function renderSurface({locations,swell,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,homesLoc,strengthLoc}){
+    const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4):0;
+    function renderSurface({terrainQuality,locations,swell,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,homesLoc,strengthLoc}){
       const lat=sky.sun.lat*Math.PI/180;
       gl.uniform1f(strengthLoc,o.homeSky?neighbours.strength:0);
       if(o.homeSky&&neighbours.strength)gl.uniform4fv(homesLoc,neighbours.central);
@@ -1054,25 +1044,25 @@ async function createSurface(canvas, loadingImages) {
       gl.uniform4f(frustumLoc,f.gain,near,volume,loaded?o.hiveFade:0);
       gl.uniform2f(centerLoc,f.x0*canvas.width/innerWidth,f.y0*canvas.height/innerHeight);
       const height=(.011-.0075*volume)*o.cloudHeight/100;
+      gl.uniform1f(terrainQuality,o.moving||o.quality<.9?3:o.quality>1?8:5);
       gl.uniform4f(met,o.airtime,height,samples,
           satWidth?Math.max(0,Math.log2(satWidth/(radius*3.1))-.6):-1);
       gl.drawArrays(gl.TRIANGLES,0,3);
     }
     probe?.begin('terrain');
+    function use(pass){
+      gl.useProgram(pass.p);
+      gl.uniform3fv(pass.uniforms.demOrigin,demWindow);
+      gl.uniform4f(pass.uniforms.patchLoc,patch[0],patch[1],patch[2]*OUTER_RATIO,patch[3]);
+    }
     if(mix<1){
-      if(terrain&&scale>4){
-        gl.useProgram(terrain.p);
-        gl.uniform3fv(terrain.uniforms.demOrigin,demWindow);
-        gl.uniform4f(terrain.uniforms.patchLoc,patch[0],patch[1],patch[2]*OUTER_RATIO,patch[3]);
-        renderSurface(terrain.uniforms);
-        gl.useProgram(program);
+      if(o.moving){
+        use(transit);renderSurface(transit.uniforms);gl.useProgram(program);
       }else renderSurface(mainUniforms);
     }
     const stems=(!districts.current()||!districts.stats().buildings)&&meadow.visible(v.flight,fields);
     if(mix>0){
-      gl.useProgram(local.p);
-      gl.uniform3fv(local.uniforms.demOrigin,demWindow);
-      gl.uniform4f(local.uniforms.patchLoc,patch[0],patch[1],patch[2]*OUTER_RATIO,patch[3]);
+      use(local);
       if(mix<1){
         gl.enable(gl.BLEND);gl.blendColor(0,0,0,mix);
         gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA);

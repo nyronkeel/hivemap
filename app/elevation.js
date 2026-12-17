@@ -100,9 +100,11 @@ function elevationPatch(renderer,refresh){
       }else img.src=base+path+'.webp';
     }
   }
-  function prefetch(v){
+  function prefetch(v,current){
     const next=region(v,4);
     if(next?.id===target?.id)return;
+    // At touchdown the visible update takes ownership of pending reads.
+    if(!next&&target.id===region(current,12)?.id){target=null;return}
     if(key&&key!==next?.id)abort();
     if(prepared?.id!==next?.id)prepared=null;
     target=next;failed='';

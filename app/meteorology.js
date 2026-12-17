@@ -3,7 +3,7 @@ const meteorologyText=typeof tr==="function"?tr:String;
 // A repeatable weather field for the central disk when no observation or
 // forecast is usable. Generate once, in the same byte layout as the shaders.
 // Periodic longitude and a single value at each pole avoid projection seams.
-function simulatedWeather(seed=Math.floor(Math.random()*4294967296)){
+function simulatedWeather(seed=0x48a31c75){
   const lattice=new Uint8Array(256*256);
   for(let i=0;i<lattice.length;i++){
     seed=(Math.imul(seed,1664525)+1013904223)>>>0;
