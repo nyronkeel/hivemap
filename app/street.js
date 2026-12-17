@@ -53,8 +53,8 @@ function streetFrame(v){
   f.street={weight,tilt,focal,height:f.alt*2e7+(streetLens.height-1.8)*weight};
 }
 
-// A direct #view link needs the same city renderer but no world textures,
-// distant terrain, caverns or global weather until the user pulls back.
+// Direct #view links share the city renderer and weather field. World
+// textures, distant terrain and caverns wait until the user pulls back.
 function startStreetLayer(canvas){
   const gl=canvas.getContext('webgl2',{alpha:true,antialias:false,depth:true,premultipliedAlpha:false});
   if(!gl)return;

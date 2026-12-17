@@ -1,3 +1,18 @@
+// Match the street lens on the terrain behind loading or unavailable city tiles.
+// Keep the geographic eye fixed. The shader reconstructs it from a target
+// one focal distance ahead. R and focal are CSS pixels, v.r is device-scaled.
+function terrainCamera(v){
+  const f=v.flight,lens=f.street;
+  if(!lens)return v;
+  const {weight,tilt,focal,height}=lens,s=Math.sin(tilt),c=Math.cos(tilt);
+  const D=f.D*(1-weight)+focal*weight/f.R,alt=height/(MODEL_RADIUS_KM*1000);
+  const y0=f.y0*(1-weight)+innerHeight*.5*weight;
+  const sa=Math.sin(v.a),ca=Math.cos(v.a);
+  const tx=f.ex-sa*c*D,ty=f.ey-ca*c*D,z=f.floor+alt-s*D;
+  const y=v.r*f.ratio*(y0/f.R-s*(sa*tx+ca*ty));
+  return {...v,s,c,y,flight:{...f,tx,ty,z,D,alt,y0}};
+}
+
 // Continuous orbit and perspective rays onto the map, surrounding continents and a continuous ice field.
 async function createSurface(canvas, loadingImages) {
   // Keep the last complete image for the stationary fade. A browser can
@@ -589,7 +604,7 @@ async function createSurface(canvas, loadingImages) {
       vec2 plane=vec2(dot(right,p),dot(along,p));
       q=plane*vec2(1.,s);
       float r=length(p);
-      float fadeY=world.x<.9?smoothstep(-2.01*s-.13,-1.60*s,q.y)
+      float fadeY=eye.w==1.?1.:world.x<.9?smoothstep(-2.01*s-.13,-1.60*s,q.y)
                             :smoothstep(-1.48*s-.13,-1.03*s+.05,q.y);
       float fade=mix(fadeY,1.,max(eye.w,smoothstep(.46,.93,s)));
       fade=mix(fade,1.,frustum.w);
@@ -978,7 +993,7 @@ async function createSurface(canvas, loadingImages) {
     const reflect=inHive&&probe?.skip!=='ocean'&&ocean.begin(v,o,dayTexture);
     const isolated=loaded&&o.hiveFade===1&&v.flight.blend===0;
     if(!history.reuse(reflect&&isolated&&!probe?.skip,v,o,sky.sun,canvas)){
-      drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe);
+      drawWorld(terrainCamera(v),o,sky,scale,inHive,isolated,reflect,probe);
     }
     if(inHive){
       if(reflect){

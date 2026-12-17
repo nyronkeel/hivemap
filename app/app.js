@@ -55,6 +55,7 @@ const atlas=createAtlas(()=>dirty=true);
 const tiled=()=>o.atlas;
 const minZoom=()=>o.outer&&o.hive ? .022 : .5;
 const maxZoom=()=>tiled()?(gpu?33554432:256):9;
+let weatherStartup;
 const meteo=createMeteo(()=>{
   renderer?.setWeather?.(meteo);dirty=true;
   if(Lookout.active())Lookout.refresh();
@@ -172,7 +173,7 @@ function getView(camera=cam){
   return viewFrame(camera,base,ratio,w/2,y,s,c);
 }
 function render(){
-  if(!renderer.quick)meteo.follow(time,playing?speed:0);
+  meteo.follow(time,playing?speed:0);
   if(Lookout.active()&&!Lookout.flat()){
     $('#cityCredit').hidden=true;renderer?.districts?.stop();dirty=false;Lookout.draw();return;
   }
@@ -1060,6 +1061,9 @@ async function start(recover=false,expand=false){
     activeDraw=false;document.body.classList.remove('travelling');
     start(true).catch(showLoadError);
   },{once:true});
+  // Street links, terrain expansion and context recovery share one loader.
+  // It waits for the first paint before fetching or unpacking weather data.
+  weatherStartup??=startLocalWeather(meteo,()=>o.live);
   if(recover){
     cam.zoom=Math.min(cam.zoom,maxZoom());goal.zoom=Math.min(goal.zoom,maxZoom());
     resize();renderer.setWeather?.(meteo);dirty=true;render();
@@ -1102,7 +1106,6 @@ async function start(recover=false,expand=false){
     if(o.hive&&gpu&&!(navigator.deviceMemory<=2))setTimeout(()=>schedule(prewarm),450);
   }
   renderer.setWeather?.(meteo);
-  if(!quick)startLocalWeather(meteo,()=>o.live);
   pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
   settleResolution();resolution();
   setSpeed(speed);play(playing);clock();render();
