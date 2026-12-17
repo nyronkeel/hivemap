@@ -3,9 +3,13 @@
 // Cross-section of the open cavern, in radii of the entire central cell.
 // The foot follows the individual ice basins. The upper rim meets the
 // continuous stone shelf at the same elevation as the other openings.
-function cavernMesh(){
+function cavernMesh(contours=false){
   const n=448, layers=112, stride=8;
-  const vertices=new Float32Array(n*(layers+1)*stride);
+  // Canvas only needs alternate bearings and the main cross-section
+  // rows through the shoulder. Sample the same relief without allocating
+  // normals, terrain indices or the distant colony texture.
+  const rows=contours?Array.from({length:20},()=>new Float32Array(n/2*3)):null;
+  const vertices=contours?null:new Float32Array(n*(layers+1)*stride);
   // The first coordinate describes progress from the foot to the shoulder.
   // Beyond 1 it measures the distance along the shelf. The second is the
   // fraction of the climb. Both are monotone, even in the decimated mesh.
@@ -28,7 +32,7 @@ function cavernMesh(){
     return (1-v)*((1-u)*field[d]+u*field[(d+1)&65535])+
       v*((1-u)*field[(d+256)&65535]+u*field[(d+257)&65535]);
   }
-  for(let i=0;i<n;i++){
+  for(let i=0;i<n;i+=contours?2:1){
     const a=i*2*Math.PI/n,x=Math.cos(a),y=Math.sin(a);
     // Keep buttresses aligned with the bays below the waterline. The
     // change in radius never varies the elevation of the plateau.
@@ -43,7 +47,7 @@ function cavernMesh(){
     const catchment=.43*rock(6*x+.27,6*y+4.1)+.43*rock(18*x-3,18*y+.22)
                     +.22*rock(45*x+.18,45*y-7);
     const vein=rock(55*x,55*y+11);
-    for(let j=0;j<=layers;j++){
+    for(let j=0;j<=(contours?4*(rows.length-1):layers);j+=contours?4:1){
       const m=Math.min(profile.length-2,j>>2),t=j*.25-m;
       const [r,z]=profile[m],[r2,z2]=profile[m+1];
       const climb=z+t*(z2-z),run=r+t*(r2-r);
@@ -60,6 +64,11 @@ function cavernMesh(){
       const strata=rock(u,across);
       const top=4.24+.062*mass+.032*strata+.012*rock(1.65*u,1.7*across);
       const h=base+(top-base)*climb;
+      if(contours){
+        const row=rows[j/4],offset=i/2*3;
+        row[offset]=X;row[offset+1]=Y;row[offset+2]=h;
+        continue;
+      }
       // Ice fills troughs of the same two fields that lift the plateau.
       // Hanging glaciers fork along recessed buttresses on the cliff.
       const pocket=rock(2.4*u+.38*strata,1.56*across+.63*mass);
@@ -75,6 +84,7 @@ function cavernMesh(){
       vertices[off+6]=j+.5*flow;
     }
   }
+  if(contours)return rows;
   for(let j=0;j<=layers;j++)for(let i=0;i<n;i++){
     const offset=(j*n+i)*stride,prev=(j*n+(i+n-1)%n)*stride,next=(j*n+(i+1)%n)*stride;
     const l=offset-(j>0?n*stride:0),r=offset+(j<layers?n*stride:0);
@@ -223,8 +233,8 @@ function createCavern(gl,main,preparedScene,shaders){
     uniform sampler2D iceMap,stone,alpine,colony,colonyCaps;
     uniform vec2 membrane;
     uniform vec4 frame,eye;
-    uniform vec3 tide,cameraCell;
-    uniform int rockPass;
+    uniform vec2 tide;
+    uniform vec3 cameraCell;
     uniform vec2 size;
     uniform vec3 optics;
     ${caveMistGLSL}
@@ -362,34 +372,6 @@ function createCavern(gl,main,preparedScene,shaders){
       return vec4(pool,smoothstep(-.65,.08,margin)*smoothstep(11.4,12.6,length(position.xy)));
     }
     void main(){
-      // When the eye reaches a buttress it can briefly be level with,
-      // or lower than, the rock. Intersecting such a ray with z=0 cuts
-      // a circular hole through the glass. Use camera depth and bearing
-      // instead. Only withdraw the near side, keeping the far wall solid.
-      float cover=1.;
-      vec2 raySlope=(cameraCell.xy-position.xy)/max(.03,cameraCell.z-position.z);
-      if(tide.z>0.){
-        float nearSide=smoothstep(.35,3.8,dot(position.xy,eye.yx));
-        float nearEye=1.-smoothstep(.25,.62,1./gl_FragCoord.w);
-        float grazing=smoothstep(.60,.84,eye.w);
-        // Keep the outside shelf under the foreground. Only the rays
-        // looking into the basin pass through. Horizon rays must stay
-        // clear even when the eye drops below a projecting ledge.
-        vec2 ground=position.xy-raySlope*position.z;
-        float boundary=length(ground);
-        if(boundary>5.75&&boundary<7.13){
-          float splinter=textureLod(stone,.112*ground,2.).r;
-          boundary+=.45*(splinter-.5)+.19*sin(2.4*ground.x+1.6*ground.y);
-        }
-        float apron=smoothstep(6.34,6.56,boundary)*
-          smoothstep(-1.6,1.4,dot(ground,eye.yx))*
-          smoothstep(.02,.38,cameraCell.z-position.z);
-        cover=1.-tide.z*max(nearEye,grazing*nearSide)*(1.-apron);
-        if(cover<=0.)discard;
-      }
-      // Fully opaque rock goes into the depth buffer before the panes.
-      // Only the fading cutaway lip needs to composite after the glass.
-      if(rockPass!=0&&((cover<.99999)!=(rockPass==2)))discard;
       vec3 N=normalize(normal);
       vec2 P=position.xy;
       float z=position.z;
@@ -416,7 +398,7 @@ function createCavern(gl,main,preparedScene,shaders){
       float horizon=smoothstep(41.,93.,range);
       float veil=mix(haze,1.,horizon);
       if(r>95.){
-        color=vec4(skyLight*optics.x,frame.w*cover);
+        color=vec4(skyLight*optics.x,frame.w);
         return;
       }
       vec4 colonyColor=vec4(0.);
@@ -425,9 +407,10 @@ function createCavern(gl,main,preparedScene,shaders){
       vec3 dx=dFdx(position),dy=dFdy(position);
       float pixelSize=max(length(dx.xy),length(dy.xy));
       if(r>11.4&&cameraCell.z>4.24){
+        vec2 raySlope=(cameraCell.xy-position.xy)/max(.03,cameraCell.z-position.z);
         colonyColor=farColony(cap,drift,mineral,raySlope,pixelSize);
         if(colonyColor.a>=1.){
-          color=vec4(mix(.69*colonyColor.rgb,skyLight,veil)*optics.x,frame.w*cover);return;
+          color=vec4(mix(.69*colonyColor.rgb,skyLight,veil)*optics.x,frame.w);return;
         }
       }
       // Keep the central mineral, crack and relief model on every rock
@@ -531,18 +514,16 @@ function createCavern(gl,main,preparedScene,shaders){
       col*=1.-.26*smoothstep(7.7,12.,r);
       col=mix(col,.69*colonyColor.rgb,colonyColor.a);
       col=mix(col,skyLight,veil)*optics.x;
-      float alpha=smoothstep(.0,3.5,band.x);
-      color=vec4(col,alpha*frame.w*cover);
+      color=vec4(col,frame.w);
     }`);
   const {program,material}=job;
-  let eye,size,frame,optics,tide,lens,cameraCell,membrane,rockPass;
+  let eye,size,frame,optics,tide,lens,cameraCell,membrane;
   shaders.afterLink(()=>{
     const loc=n=>gl.getUniformLocation(program,n);
     eye=loc('eye');size=loc('size');frame=loc('frame');optics=loc('optics');tide=loc('tide');
     lens=loc('lens');
     cameraCell=loc('cameraCell');
     membrane=loc('membrane');
-    rockPass=loc('rockPass');
     gl.useProgram(program);
     gl.uniform1i(loc('alpine'),0);
     gl.uniform1i(loc('colony'),15);
@@ -599,12 +580,10 @@ function createCavern(gl,main,preparedScene,shaders){
     }
     return size;
   }
-  function draw(v,o,keepDepth=false,pass=0){
+  function draw(v,o){
     const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight;
-    const inside=Hive.passage.inside(v.zoom);
     if(!o.hive)return;
     const L=Hive.lens(v);
-    if(inside===1&&Hive.viewportInside(v,w,h,L,Hive.passage.clear))return;
     if(!geometry)upload();
     const ca=Math.cos(v.a),sa=Math.sin(v.a),runs=visible(v,w,h,ca,sa,o.moving||v.r<12,L);
     if(!runs)return;
@@ -615,11 +594,9 @@ function createCavern(gl,main,preparedScene,shaders){
     const f=v.flight;
     gl.uniform3f(cameraCell,f.ex*f.ratio,f.ey*f.ratio,(f.z+f.D*v.s)*f.ratio);
     const water=oceanState(v,o);
-    gl.uniform3f(tide,water.level,water.volume,inside);
-    gl.uniform1i(rockPass,pass);
+    gl.uniform2f(tide,water.level,water.volume);
     gl.uniform2f(membrane,o.shells&&o.shellHeight?o.shellOpacity*.01:0,o.shellHeight*.01);
     gl.uniform4f(frame,v.x,v.y,v.r,o.hiveFade);gl.uniform3f(optics,o.brightness*.01,o.fog*.01,o.cloudShift);
-    if(!keepDepth)gl.clear(gl.DEPTH_BUFFER_BIT);
     renderMapBatch(gl,geometry,material,offsets,counts,runs);
     gl.useProgram(main);
     if(rockMap){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,dayMap)}

@@ -28,6 +28,36 @@ function retireMapContext(canvas){
   mapEngines.get(canvas.getContext('webgl2'))?.renderer.dispose();
 }
 
+// Bound driver latency without stalling motion while the browser reports
+// the previous frame. Street links and world flights use the same policy.
+function mapFrameQueue(gl,draw,compact=false){
+  const fences=[];
+  function pending(){
+    while(fences.length){
+      if(gl.clientWaitSync(fences[0],0,0)===gl.TIMEOUT_EXPIRED)break;
+      gl.deleteSync(fences.shift());
+    }
+    return fences.length;
+  }
+  draw.busy=(playback=false)=>pending()>=(compact||playback?1:gl.drawingBufferWidth*gl.drawingBufferHeight<260000?3:2);
+  draw.lastFrameReady=()=>{
+    const fence=fences.at(-1);
+    return ()=>!fence||!fences.includes(fence)||gl.clientWaitSync(fence,0,0)!==gl.TIMEOUT_EXPIRED;
+  };
+  return {
+    finish(){
+      const fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+      if(fence)fences.push(fence);
+      // The animation frame flushes WebGL on return. Avoid forcing a
+      // second submission after every frame on composited canvases.
+      if(!activeDraw)gl.flush();
+    },
+    release(){
+      while(fences.length)gl.deleteSync(fences.pop());
+    }
+  };
+}
+
 // Packed terrain samplers, streamed city batches and the water depth target
 // share this context. Reset before selecting any pass-specific framebuffer.
 function beginMapFrame(gl,main){

@@ -1,3 +1,55 @@
+// Coordinates are in tile units relative to the projected centre. Allow
+// three tile texels for antialiasing and filtering, plus two screen pixels.
+function rockProjector(v,canvas,size,dx,dy,scale,target){
+  const {a,r,s,c,x,y}=v,ca=Math.cos(a),sa=Math.sin(a);
+  const pad=3*72/size+2/r;
+  const left=-x/r-pad,right=(canvas.width-x)/r+pad;
+  const top=-y/r-pad,bottom=(canvas.height-y)/r+pad;
+  return (row,out)=>{
+    for(let i=0,j=0;i<row.length;i+=3,j+=4){
+      const u=ca*row[i]-sa*row[i+1],w=sa*row[i]+ca*row[i+1],z=row[i+2];
+      const axial=(w*c+z*s-target)*scale;
+      const X=u+dx*axial,Y=w*s-z*c+dy*axial,W=1-axial;
+      out[j]=X;out[j+1]=Y;out[j+2]=W;
+      out[j+3]=(W<.04)|((X<left*W)<<1)|((X>right*W)<<2)|
+        ((Y<top*W)<<3)|((Y>bottom*W)<<4);
+    }
+  };
+}
+
+// Project a closed strip of cliff faces with the same homogeneous near
+// plane as hiveClip. A contour can cross the eye plane during entry, so
+// clip each face before division and give all visible faces one winding.
+function rockStrip(path,lower,upper){
+  const n=lower.length,xy=new Float64Array(12),edges=[lower,upper,upper,lower];
+  let count=0;
+  for(let i=0,j=n-4;i<n;j=i,i+=4){
+    // A face can span the whole screen with every vertex offscreen.
+    // Reject only if all four lie outside the same homogeneous plane.
+    if(lower[i+3]&lower[j+3]&upper[i+3]&upper[j+3])continue;
+    let m=0,area=0,x=lower[i],y=lower[i+1],w=lower[i+2];
+    for(let k=0;k<4;k++){
+      const row=edges[k],p=k<2?j:i,u=row[p],v=row[p+1],q=row[p+2];
+      if((w<.04)!==(q<.04)){
+        const t=(.04-w)/(q-w);
+        xy[m++]=(x+t*(u-x))/.04;xy[m++]=(y+t*(v-y))/.04;
+      }
+      if(q>=.04){xy[m++]=u/q;xy[m++]=v/q}
+      x=u;y=v;w=q;
+    }
+    if(m<6)continue;
+    for(let a=m-2,b=0;b<m;a=b,b+=2)area+=xy[a]*xy[b+1]-xy[a+1]*xy[b];
+    path.moveTo(xy[0],xy[1]);
+    for(let a=2;a<m;a+=2){
+      const b=area>0?a:m-a;
+      path.lineTo(xy[b],xy[b+1]);
+    }
+    path.closePath();
+    count++;
+  }
+  return count;
+}
+
 // CPU path for browsers with hardware acceleration disabled. Only the small
 // twilight mask changes with time. Panning and orbiting reuse the polar maps.
 function createFallback(canvas, images) {
@@ -128,17 +180,18 @@ function createFallback(canvas, images) {
   const nightFade = new Float32Array(M*M);
   const night = layer(Math.min(1024, N));
   let lastSun, lastLights, lastBrightness;
-  function twilight(sun, o) {
+  function twilight(sun, o, ellipse, local) {
     const angle = sun.lon*tau/360;
     if (lastSun && Math.abs(lastSun.lon-sun.lon) < .07 && Math.abs(lastSun.lat-sun.lat) < .04
-      && lastLights === o.lights && lastBrightness === o.brightness) return;
-    lastSun = {lat:sun.lat, lon:sun.lon};
+      && lastSun.local === local && lastLights === o.lights && lastBrightness === o.brightness) return;
+    lastSun = {lat:sun.lat, lon:sun.lon, local};
     lastLights = o.lights;
     lastBrightness = o.brightness;
     const s = Math.sin(sun.lat*tau/360), c = Math.cos(sun.lat*tau/360);
     const d = mask.data;
     for (let i = 0, p = 0; i < A.length; i++, p += 4) {
-      const alt = A[i]*s + B[i]*c*Math.cos(longitude[i]-angle);
+      let alt=local<1?daylightAt((i%M+.5)*2/M-1,(Math.floor(i/M)+.5)*2/M-1,ellipse):0;
+      if(local>0)alt+=local*(A[i]*s+B[i]*c*Math.cos(longitude[i]-angle)-alt);
       const dusk = Math.exp(-Math.abs(alt)*9);
       d[p] = (3+70*dusk)*o.brightness/100;
       d[p+1] = (10+25*dusk)*o.brightness/100;
@@ -417,142 +470,106 @@ function createFallback(canvas, images) {
     sheet.fillStyle=fade;sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
     return sheet.canvas;
   }
-  // The fallback projects a small set of irregular contour lines at different
-  // heights. Cache the projected opening between camera movements. All layers
-  // can then fade together without bright seams at the contact with the ice.
-  let cave;
+  // Draw the wall after the ground's raster warp. Its height and the
+  // position of the eye both affect which ice cells it should hide.
+  let cave,rows,lower,upper;
   function rockOpening(v,o){
-    const {a,r,s,c,x,y}=v, w=canvas.width,h=canvas.height;
-    const farX=Math.max(x,w-x)/r,farY=Math.max(y,h-y)/r;
-    const {passage}=Hive,inside=passage.inside(v.zoom);
-    if((inside===1&&Math.hypot(farX,farY/s)<passage.clear)||
-      Math.hypot(farX,(farY+5.8*c)/s)<6.4){cave=null;return}
+    const {a,r,s,c,x,y}=v,[ox,oy,k,target]=Hive.lens(v);
+    const dx=(x-ox)/r,dy=(y-oy)/r,scale=k*r;
     const size=o.moving?512:Math.min(1280,Math.max(640,Math.ceil(28*r/128)*128));
-    const key=[size,a,s,inside].join('/');
+    const key=[size,a,s,c,dx,dy,scale,target,x,y,r,canvas.width,canvas.height].join('/');
     if(cave?.key!==key){
+      if(!rows){
+        rows=cavernMesh(true);
+        lower=new Float64Array(rows[0].length/3*4);
+        upper=new Float64Array(lower.length);
+      }
       const tile=cave?.tile.canvas.width===size?cave.tile:layer(size);
-      cave={key,tile};
-      tile.clearRect(0,0,size,size);
-      tile.save();
-      tile.scale(size/72,size/72);
-      tile.translate(36,36);
-      const ca=Math.cos(a),sa=Math.sin(a);
-      // Long folds and short fractures stay registered to the ground when
-      // rotated. The upper lip obscures the near wall on low-angle views.
-      const perimeter=[];
-      for(let i=0;i<384;i++){
-        const t=tau*i/384;
-        const u=Math.cos(t),w=Math.sin(t);
-        const d=Math.hypot(u,.09),e=.5*d+Math.sqrt(.75)*Math.abs(w);
-        const [foot,lipRadius]=Hive.cliff(Math.round(i*448/384)%448,9.19/(.27+.365*(d+e+Math.hypot(d-e,.069))));
-        perimeter.push([ca*u-sa*w,sa*u+ca*w,foot,lipRadius,
-          .122*Math.cos(5*t)+.088*Math.sin(9*t)+.047*Math.cos(18*t)+.021*Math.sin(81*t),
-          .093*Math.cos(4*t)+.105*Math.sin(7*t)+.061*Math.cos(26*t)+.024*Math.cos(135*t),
-          .085*Math.sin(17*t)+.062*Math.sin(42*t)+.031*Math.cos(107*t)]);
-      }
-      const lip=2.5;
-      const outside=tile.createRadialGradient(0,0,11,0,0,13.4);
-      outside.addColorStop(0,'#fff');
-      outside.addColorStop(.24,'#fffd');
-      outside.addColorStop(.72,'#fff6');
-      outside.addColorStop(1,'#fff0');
-      function contour(radius,z,fold){
-        const ring=new Path2D();
-        const climb=z/lip,t=clamp(.65*(radius-8.43)/1.29+.35*climb);
-        for(const [u,w,edge,lipR,P,Q,G] of perimeter){
-          const R=edge+(lipR+.52*P-edge)*t+Math.max(0,radius-9.72)
-            +t*(1-t)*(Q*fold+G);
-          const Z=Hive.lift(edge,0)*(1-climb)+(4.24+.17*Q)*climb;
-          ring.lineTo(u*R,w*R*s-Z*c);
+      cave={key,tile,visible:false};
+      const project=rockProjector(v,canvas,size,dx,dy,scale,target);
+      project(rows[0],lower);
+      const face=new Path2D();
+      let j=0;
+      function stratum(dark,lit,opacity=1){
+        const path=new Path2D();
+        project(rows[++j],upper);
+        const faces=rockStrip(path,lower,upper);
+        const tmp=lower;lower=upper;upper=tmp;
+        if(!faces)return;
+        if(!cave.visible){
+          cave.visible=true;
+          tile.clearRect(0,0,size,size);
+          tile.save();tile.scale(size/72,size/72);tile.translate(36,36);
         }
-        ring.closePath();
-        return ring;
-      }
-      function stratum(radius,z,fold,dark,lit){
-        const path=contour(radius,z,fold);
-        path.rect(-36,-36,72,72);
         const light=tile.createLinearGradient(-8,6,7,-8);
         light.addColorStop(0,dark);light.addColorStop(1,lit);
-        tile.fillStyle=light;
-        tile.fill(path,'evenodd');
+        tile.globalAlpha=opacity;tile.fillStyle=light;
+        tile.fill(path);
+        if(opacity===1)face.addPath(path);
       }
       // Glacial shelf at the foot, sedimentary rock, then the exposed scree.
-      stratum(8.43,0,.45,'#4e8094','#aed6e0');
-      stratum(8.59,.09,.38,'#9fbfcc','#e7f5f6');
-      stratum(8.71,.18,.23,'#3e6275','#93b5c7');
-      stratum(8.79,.34,.15,'#182334','#354352');
-      stratum(8.94,.61,.68,'#1c2731','#435161');
-      stratum(9.08,.94,.24,'#141e28','#2e3b46');
-      stratum(9.07,1.13,.9,'#25303a','#556675');
-      stratum(9.25,1.49,.39,'#1c242c','#3e4955');
-      stratum(9.28,1.67,.7,'#2c3640','#5b6b78');
-      stratum(9.53,1.96,.84,'#202931','#404c56');
-      stratum(9.45,2.2,.76,'#333f4c','#64798a');
-      stratum(9.6,2.39,.76,'#627480','#a9bcc9');
-      stratum(9.72,lip,.9,'#4c5860','#7e8d98');
-      stratum(10.18,lip,.44,'#373f47','#606971');
-      stratum(10.83,lip,1.25,'#32383e','#50565b');
-      tile.save();
-      const cut=contour(8.46,0,.45);
-      cut.rect(-36,-36,72,72);
-      tile.clip(cut,'evenodd');
+      stratum('#4e8094','#aed6e0');
+      stratum('#9fbfcc','#e7f5f6');
+      stratum('#3e6275','#93b5c7');
+      stratum('#182334','#354352');
+      stratum('#1c2731','#435161');
+      stratum('#141e28','#2e3b46');
+      stratum('#25303a','#556675');
+      stratum('#1c242c','#3e4955');
+      stratum('#2c3640','#5b6b78');
+      stratum('#202931','#404c56');
+      stratum('#333f4c','#64798a');
+      stratum('#627480','#a9bcc9');
+      stratum('#4c5860','#7e8d98');
+      stratum('#373f47','#606971');
+      stratum('#32383e','#50565b');
+      stratum('#32383e','#50565b');
+      // Crossfade only the remote plateau into the neighbouring caverns.
+      stratum('#32383e','#50565b',.86);
+      stratum('#32383e','#50565b',.54);
+      stratum('#32383e','#50565b',.21);
+      if(!cave.visible)return;
+      tile.globalAlpha=1;
+      // Seal antialiased edges shared by adjacent bands.
+      tile.globalCompositeOperation='destination-over';
+      tile.fillStyle='#37404a';tile.fill(face);
+      tile.clip(face);
       if(rock){
         tile.save();
-        tile.beginPath();tile.rect(-14,-14,28,28);
+        tile.beginPath();tile.rect(-36,-36,72,72);
         tile.translate(0,-4.24*c);tile.scale(1,s);tile.rotate(a);
         tile.globalCompositeOperation='overlay';tile.fillStyle=rock;
         tile.fill();
         tile.restore();
       }
-      tile.clip(contour(10.67,lip,1.0));
-      tile.translate(0,-lip*c);
-      tile.scale(1,s);tile.rotate(a);
       // Pockets of snow sit on the lip where the strata turn away from light.
+      tile.globalCompositeOperation='source-atop';
       tile.globalAlpha=.47;
       for(const [t,length,depth] of [[.5,.34,.9],[2.04,.22,.54],[2.45,.7,.93],[4.94,.32,.72],[5.49,.15,.61]]){
         for(let j=0;j<28;j++){
           const alpha=j/28,phi=t+alpha*length;
           const width=(.048+.23*Math.sin(alpha*Math.PI))*(.8+.34*Math.cos(171*phi));
           const rad=Hive.wall(Math.round(phi*448/tau)%448)+.83+.14*Math.cos(12*phi)+width;
+          const u=rad*Math.cos(phi+a),w=rad*Math.sin(phi+a);
+          const axial=(w*c+4.24*s-target)*scale;
+          if(1-axial<.04)continue;
           tile.fillStyle=j%4?'#ccdbe3':'#86aabc';
           tile.beginPath();
-          tile.ellipse(rad*Math.cos(phi),rad*Math.sin(phi),width*depth*1.6,width*.52,phi+.46,0,tau);
+          tile.ellipse((u+dx*axial)/(1-axial),(w*s-4.24*c+dy*axial)/(1-axial),
+            width*depth*1.6/(1-axial),width*.52*s/(1-axial),phi+a+.46,0,tau);
           tile.fill();
         }
       }
+      tile.rotate(a);
       tile.globalCompositeOperation='overlay';
       tile.globalAlpha=rock ? .44 : .75;
       tile.drawImage(world.ice,-39,-39,78,78);
-      tile.restore();
-      tile.save();
       tile.globalCompositeOperation='source-atop';
-      tile.globalAlpha=rock ? .14 : .31;tile.rotate(a);
+      tile.globalAlpha=rock ? .14 : .31;
       tile.drawImage(world.ice,-39,-39,78,78);
       tile.restore();
-      // Only the plateau beyond the rim recedes into the surrounding fog.
-      tile.globalCompositeOperation='source-atop';
-      tile.globalAlpha=1;
-      tile.translate(0,-lip*c);tile.scale(1,s);
-      const fog=tile.createRadialGradient(0,0,10,0,0,32);
-      fog.addColorStop(0,'#7997b100');fog.addColorStop(.4,'#7997b12b');fog.addColorStop(1,'#405c74bd');
-      tile.fillStyle=fog;tile.fillRect(-36,-36,72,72);
-      tile.globalCompositeOperation='destination-in';
-      tile.fillStyle=outside;
-      tile.fillRect(-38,-40/s,76,80/s);
-      tile.restore();
-      if(inside>0){
-        tile.save();
-        tile.translate(size/2,size/2);
-        tile.scale(size/72,s*size/72);
-        tile.globalCompositeOperation='destination-out';
-        tile.globalAlpha=inside;
-        const opening=tile.createRadialGradient(0,0,passage.clear,0,0,passage.edge);
-        opening.addColorStop(0,'#000');opening.addColorStop(1,'#0000');
-        tile.fillStyle=opening;
-        tile.fillRect(-passage.edge,-passage.edge,2*passage.edge,2*passage.edge);
-        tile.restore();
-      }
     }
+    if(!cave.visible)return;
     ctx.save();
     ctx.globalAlpha=o.hiveFade??1;
     ctx.drawImage(cave.tile.canvas,x-36*r,y-36*r,72*r,72*r);
@@ -693,6 +710,7 @@ function createFallback(canvas, images) {
     return tile.canvas;
   }
   function draw(v, o, sky, atlas) {
+    const camera=v;
     const lens=rasterLens(v,v.r*v.flight.ratio/v.flight.R);
     if(lens){
       const {ox,oy,m}=lens;
@@ -741,9 +759,11 @@ function createFallback(canvas, images) {
     }
     // Keep the soft daytime glow separate from the ocean-only glint.
     // The existing twilight mask below attenuates both on the night side.
-    const overview=o.shading?1-smooth((v.flight.scale-.8)/4.5):0;
-    const angle=sky.sun.lon*tau/360,radius=(90-sky.sun.lat)/180;
-    const [u,w]=o.atlas?Carto.xy(sky.sun.lat,sky.sun.lon):[radius*Math.sin(angle),radius*Math.cos(angle)];
+    // The CPU camera has no ground pass, but its twilight transition
+    // follows the same scale as the WebGL flight.
+    const local=o.atlas?smooth((Math.log2(v.flight.scale)+.28)/2.75):0;
+    const overview=o.shading?1-local:0;
+    const ellipse=daylightEllipse(sky.sun,o.atlas),{u,w}=ellipse;
     if(overview>0){
       ctx.save();
       ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
@@ -784,7 +804,7 @@ function createFallback(canvas, images) {
       ctx.restore();
     }
     if (o.shading) {
-      twilight(sky.sun, o);
+      twilight(sky.sun, o, ellipse, local);
       ctx.drawImage(night.canvas, -1,-1,2,2);
     }
     if (o.atmosphere) {
@@ -818,8 +838,8 @@ function createFallback(canvas, images) {
       veil.addColorStop(1,'rgba(16,39,69,0)');
       ctx.globalAlpha=(o.hive?1-(o.hiveFade??1):1)*clamp(o.fog/110);ctx.fillStyle=veil;
       ctx.fillRect(-1.43,-1.43,2.86,2.86);
-      const {x:cx,y:cy,radius}=Hive.storm;
-      ctx.translate(cx,cy);ctx.rotate(-o.cloudShift*tau*13);
+      const {x:cx,y:cy,radius,turns}=Hive.storm;
+      ctx.translate(cx,cy);ctx.rotate(o.cloudShift*tau*turns);
       ctx.globalAlpha=smooth(o.clouds/24);
       ctx.drawImage(world.storm,-radius,-radius,2*radius,2*radius);
       ctx.restore();
@@ -867,7 +887,6 @@ function createFallback(canvas, images) {
       flatCellLights(ctx,v,o);
       drawFlatShells(ctx,v,o);
       flatOcean(ctx,v,o);
-      rockOpening(v,o);
     }else if (s<.93) {
 
       ctx.save();
@@ -910,5 +929,6 @@ function createFallback(canvas, images) {
         }
       }
     }
+    if(o.hive&&o.outer)rockOpening(camera,o);
   };
 }

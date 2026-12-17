@@ -170,6 +170,21 @@ assert.equal(shaftBase(monument.filter(b=>b.height!==2)),3);
 const fixture=fs.readFileSync(__dirname+'/../terrain/city/14/9581/5524.pbf.gz');
 const {buildings}=decode(zlib.gunzipSync(fixture),14,9581,5524);
 const data=mesh(buildings,1557);
+// The Kyiv clock tower starts at 32 m on an off-centre part of the 33 m
+// roof. Check the actual roof triangles at the base of its shaft.
+const shaft=buildings.find(b=>b.id===6615093742);
+assert.equal(buildings.filter(b=>b.id===2607945442&&b.height===33).length,1);
+assert.equal(shaft.minHeight,32);
+assert(shaft.rings[0].every(([x,y])=>{
+  for(let i=0;i<data.length;i+=24){
+    if(data[i+3]||data[i+4]||data[i+2]!==33)continue;
+    if([0,8,16].every(j=>{
+      const a=i+j,b=i+(j+8)%24;
+      return (data[b]-data[a])*(y-data[a+1])>=(data[b+1]-data[a+1])*(x-data[a]);
+    }))return true;
+  }
+  return false;
+}),'Kyiv clock tower must sit on the roof of the main building');
 assert(data.length>24000&&data.every(Number.isFinite));
 assert(data.byteLength<=6*1024*1024);
 console.log('OK — city mesh, domes, courtyards, overhangs, winding, budget, focus, Kyiv '+data.length/24+' triangles');

@@ -134,7 +134,7 @@ function decodeCity(bytes,z,x,y){
       const height=top>minHeight&&top<=1500?top:minHeight+7;
       const color=clean(props.colour);
       const hidden=yes(props.hide_3d);
-      if(hidden&&(height<35||minHeight>0))return;
+      if(hidden&&(height<30||minHeight>0))return;
       polygons(paths,rings=>(hidden?outlines:out.buildings).push({id,rings,height,minHeight,color}));
     }else if(type===3){
       // Some park boundaries are administrative (historic districts).
@@ -222,10 +222,11 @@ function decodeCity(bytes,z,x,y){
     const tag=uint(limit);
     if(tag===26)layer(stop(limit));else skip(tag,limit);
   }
-  // Some landmark tiles contain only the upper story and its parent
-  // outline. Recover the supporting footprint only if the upper story is
-  // co-centred, almost as wide and no existing ground floor supports it.
-  if(outlines.length&&outlines.length<=256){
+  // A hidden outline normally duplicates the visible building parts. Some
+  // landmarks, however, only have the upper tower and no supporting block.
+  // Keep the original tall-landmark budget on very dense tiles.
+  const candidates=outlines.length>256?outlines.filter(b=>b.height>=35):outlines;
+  if(candidates.length&&candidates.length<=256){
     const box=b=>{
       let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
       for(const [x,y] of b.rings[0]){
@@ -236,18 +237,47 @@ function decodeCity(bytes,z,x,y){
     const caps=out.buildings.filter(b=>b.minHeight>=30&&b.minHeight>.6*b.height).map(box);
     if(caps.length){
       const bases=out.buildings.filter(b=>b.minHeight===0).map(box);
-      for(const outline of outlines){
-        const {x,y,w,h}=box(outline);
-        const cap=caps.find(p=>{
+      function contains(base,{x,y}){
+        if(Math.abs(x-base.x)>base.w*.5||Math.abs(y-base.y)>base.h*.5)return false;
+        let inside=false;
+        for(const ring of base.b.rings){
+          let a=ring[ring.length-1];
+          for(const b of ring){
+            if((a[1]>y)!==(b[1]>y)&&x<a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]))inside=!inside;
+            a=b;
+          }
+        }
+        return inside;
+      }
+      function adjoiningWing({b:outline,x,y,w,h}){
+        // Exterior rings are clockwise. Neighbours traverse a common
+        // wall in opposite directions, duplicate outlines do not.
+        const edges=new Set(outline.rings[0].map((p,i,r)=>p+','+r[(i+1)%r.length]));
+        return bases.some(q=>q.b.height===outline.height&&
+          2*Math.abs(q.x-x)<=q.w+w&&2*Math.abs(q.y-y)<=q.h+h&&
+          q.b.rings[0].some((p,i,r)=>edges.has(r[(i+1)%r.length]+','+p)));
+      }
+      for(const outline of candidates){
+        const base=box(outline),{x,y,w,h}=base;
+        const cap=outline.height>=35&&caps.find(p=>{
           // A cornice can overhang the shaft and start exactly at its top.
           const joined=Math.abs(p.b.minHeight-outline.height)<.5;
           const limit=joined?1.15:1.05;
           return (joined||Math.abs(p.b.height-outline.height)<2)&&Math.abs(p.x-x)<w*.1&&
             Math.abs(p.y-y)<h*.1&&p.w>w*.65&&p.w<=w*limit&&p.h>h*.65&&p.h<=h*limit;
         });
-        if(!cap||bases.some(p=>Math.abs(x-p.x)<p.w*.5&&Math.abs(y-p.y)<p.h*.5))continue;
-        const support={...outline,height:cap.b.minHeight,support:true};
-        out.buildings.push(support);bases.push(box(support));
+        if(cap){
+          if(bases.some(p=>Math.abs(x-p.x)<p.w*.5&&Math.abs(y-p.y)<p.h*.5))continue;
+          const support={...outline,height:cap.b.minHeight,support:true};
+          out.buildings.push(support);bases.push(box(support));
+        }else{
+          // A narrow tower can sit off centre on a much wider roof. Keep
+          // the recorded roof height, including up to 1 m of overlap.
+          const tower=caps.find(p=>p.w<w*.5&&p.h<h*.5&&p.b.minHeight<=outline.height&&
+            p.b.minHeight>=outline.height-1&&contains(base,p));
+          if(!tower||bases.some(q=>contains(q,tower))||!adjoiningWing(base))continue;
+          out.buildings.push(outline);bases.push(base);
+        }
       }
     }
   }

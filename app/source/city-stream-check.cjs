@@ -121,6 +121,29 @@ async function checkAddressConsent(){
   assert(elements['#addressBox'].hidden);assert(sent[0].options.signal.aborted);
 }
 
+// Pan one tile east from central Kyiv, leave the saved area, then return.
+async function checkOfflineCoverage(){
+  const ui=fs.readFileSync(__dirname+'/../city-ui.js','utf8');
+  const elements={'#cityCredit':{},'#cityState':{},'#cityRetry':{}};
+  const o={cityOnline:false,clouds:100};
+  const districts={
+    current:()=>({amount:1,weather:{cloud:20,time:null}}),
+    stats(){
+      const tiles=[...stream.tiles.values()];
+      return {ready:tiles.filter(t=>t.born).length,errors:tiles.filter(t=>t.error).length,issue:stream.issue()};
+    }
+  };
+  const hud=vm.runInNewContext(ui+'\ncityHud',{o,renderer:{districts},$:key=>elements[key],tr:key=>key});
+  const [x,y]=centres.kyiv,count=requests.length;
+  for(const [offset,expected] of [[1,'Partial offline coverage'],[3,'Outside offline coverage'],[0,'Simulated clouds 20%']]){
+    stream.update(at(x+offset,y),false);await next();
+    hud();
+    assert.equal(elements['#cityState'].textContent,expected);
+    assert(elements['#cityRetry'].hidden);
+    assert.equal(o.cityOnline,false);assert.equal(requests.length,count);
+  }
+}
+
 async function test(){
   await checkAddressConsent();
   assert.equal(g.seeds.size,44);
@@ -181,6 +204,7 @@ async function test(){
   const kyiv=frame(50.4501,30.5234);
   stream.update(kyiv,false);await next();checkGrid(kyiv);
   assert.equal(requests.length,count);assert.equal(Object.keys(ctx.citySeeds).length,0);
+  await checkOfflineCoverage();
 
   // Only the top-left 128×128 area includes known heights. Repeat its last
   // column and row until the three adjacent parent images have arrived.

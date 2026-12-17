@@ -35,7 +35,7 @@ node app/source/weather-check.cjs
 
 For visual changes, test the affected views on desktop and mobile with keyboard and touch. Watch the actual flight live or review a short recording directly. Use individual frames for diagnosis. Check for loading and shader errors. Keep recordings, screenshots and logs outside the repository.
 
-With Playwright and WebGL 2, run `node app/source/renderer-check.cjs` for mobile presentation parity and context loss. Run `node app/source/flight-profile.cjs` for the fixed offline descent to a Prague street at 1280 × 720. Set `CHROME` to a local Chromium executable if needed. Compare startup, frame intervals, internal resolution and tracked texture and mesh memory on the same GPU. The rate measures renderer submissions during motion.
+With Playwright and WebGL 2, run `node app/source/renderer-check.cjs` for mobile presentation parity and context loss. Run `node app/source/flight-profile.cjs` for the fixed offline descent to a Prague street at 1280 × 720. Add `--tour` for the two-way Kyiv, hive and pole flight with day and night checkpoints. Set `HIVE_TOUR_VIDEO=1` for a separate visual pass, with output in the system temp directory. Set `CHROME` to a local Chromium executable if needed. Compare startup, frame intervals, internal resolution and tracked texture and mesh memory on the same GPU. The rate measures renderer submissions during motion.
 
 ## Find the right module
 

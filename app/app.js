@@ -124,16 +124,15 @@ let tickFrame=0;
 function nextTick(){
   if(!tickFrame)tickFrame=requestAnimationFrame(tick);
 }
-let activeDraw=false;
+let activeDraw=false,playbackDraw=false,firstReady=0;
 const pacing=framePacer(),fadeDetail=detailFade();
 let fenceBlocked=false,emptyFront=false,refining=false;
-// A short settle interval keeps the full terrain LOD at one sample per CSS
-// pixel between gestures. Supersample only when the camera actually rests.
-// This avoids queuing multiple 3 MP frames just as another flight begins.
+// Only a paused scene needs a final still. While the clock runs, let the
+// same GPU budget follow the camera through release and into playback.
 let settle=0,settling=false;
 function settleResolution(afterFlight=false){
   clearTimeout(settle);
-  settling=gpu&&(afterFlight||dpr>1&&o.quality<=1);
+  settling=gpu&&!playbackDraw&&(afterFlight||dpr>1&&o.quality<=1);
   if(settling)settle=setTimeout(()=>{
     if(activeDraw||!ready){settling=false;return}
     refining=reduced||renderer.keepsFrame?'restore':'capture';dirty=true;
@@ -143,13 +142,17 @@ function resolution(capture=false){
   // Canvas warps the hive in strips. Limit that work to one sample per
   // CSS pixel during gestures, independent of GPU timing feedback.
   const refine=!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
-  const adaptive=activeDraw&&!capture;
+  const adaptive=(activeDraw||playbackDraw)&&!capture;
   // Avoid reducing a wide display to a tiny stretched preview. Keep
   // adaptive pacing on small windows and cap the extra GPU work on 4K.
   const floor=Math.min(410000,innerWidth*innerHeight*.245);
-  if(adaptive)pacing.fit(floor,innerWidth*innerHeight*(dpr*o.quality)**2);
-  const cap=adaptive?Math.max(floor,pacing.pixels):!capture&&renderer?.compact?
-    Math.min(780000,innerWidth*innerHeight*1.6):refine?1100000:4000000;
+  const limit=!capture&&renderer?.compact?Math.min(780000,innerWidth*innerHeight*1.6):4000000;
+  const ceiling=Math.min(activeDraw?1370000:4000000,limit,innerWidth*innerHeight*(dpr*o.quality)**2);
+  if(adaptive)pacing.fit(floor,ceiling);
+  const cap=adaptive?Math.min(ceiling,Math.max(floor,pacing.pixels)):refine?Math.min(limit,1100000):limit;
+  // Compare to the attainable resolution, even on a 4K screen or when
+  // the user selected a lower quality setting.
+  o.playbackPreview=playbackDraw&&!capture&&cap<.8*ceiling;
   const density=Math.min(refine?Math.min(1,dpr*o.quality):dpr*o.quality,Math.sqrt(cap/(innerWidth*innerHeight)));
   const w=Math.max(1,Math.round(innerWidth*density)),h=Math.max(1,Math.round(innerHeight*density));
   if(earth.width!==w||earth.height!==h){earth.width=w;earth.height=h}
@@ -203,9 +206,8 @@ function render(){
   }
   wide=getView();wide.zoom=cam.zoom;v={...wide,adjusted:tiled(),r:wide.r*(o.outer?OUTER_RATIO:1)};
   const sky=Sky.at(time);
-  const d=earth.width/innerWidth;
   o.moving=activeDraw||settling;
-  o.lowMotion=activeDraw&&pacing.preview;
+  o.lowMotion=(activeDraw||playbackDraw)&&pacing.preview;
   o.cloudShift=cloudShift;
   o.fogTime=mistClock;o.waveTime=elapsed;
   if(stars.chart!==!o.outer)starfield(stars);
@@ -245,14 +247,21 @@ function render(){
   // The new DEM may have replaced the entire flight record this frame.
   streetFrame(v);
   // Near Earth, stop submitting the cavern and all neighbouring worlds.
-  const hiveFade=o.outer&&o.hive ? 1-ease01((cam.zoom-.35)/.49) : 0;
+  const hiveFade=o.outer&&o.hive?hiveVisibility(v):0;
   const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
+  scene.streetOnly=!!renderer.districts?.covers(v,scene,o.atlas?v.flight.scale:0);
+  if(pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
+    resolution();
+    scene.lowMotion=pacing.preview;
+    scene.playbackPreview=o.playbackPreview;
+  }
+  const d=earth.width/innerWidth;
   renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&goal.zoom<.85);
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
   // The resident plate covers four radii in 1536–2048 texels.
-  // During flight skip redundant mosaic uploads. At rest the atlas refines
-  // individual channels and local details under the still camera.
-  const resident=gpu&&o.outer&&o.moving&&wide.r*d<=384;
+  // Skip redundant uploads while the current render size cannot resolve
+  // extra texels. A paused or full-detail view still refines the atlas.
+  const resident=gpu&&o.outer&&(o.moving||o.playbackPreview)&&wide.r*d<=384;
   const useTiles=!resident&&(!scene.hive||(gpu?wide.r*d>111:cam.zoom>.17));
   const mosaic=atlas.update(v,tiled()&&useTiles,earth,renderer,o.lost,
     o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,o.moving);
@@ -348,32 +357,44 @@ function tick(t){
     if(document.hidden||!playing)last=t;
     nextTick();return;
   }
-  if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!activeDraw)){last=t;nextTick();return}
+  if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
   // Do not queue expensive uploads behind an unfinished GPU frame.
-  if(renderer.busy?.()){fenceBlocked=true;return nextTick()}
+  if(renderer.busy?.(playbackDraw)){fenceBlocked=true;return nextTick()}
   if(!last)last=t;
+  // Latch the first free RAF. Intentional waits between 5 or 30 Hz clock
+  // updates are not GPU work and must not suppress detail recovery.
+  if(!firstReady)firstReady=t;
   const dt=Math.min(1,(t-last)/1000);
   const moving=cameraMoving();
   const currents=gpu&&(o.waves>0&&cam.zoom>30||
     o.ocean&&o.outer&&o.hive&&o.waves>0&&cam.zoom<.415||
     o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
-  const fps=(moving||pointers.size||dirty||o.spin)?60:Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
+  const rate=Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
+  const fps=(moving||pointers.size||dirty||o.spin)?60:rate;
   const interactive=moving||pointers.size>0&&moved||!!o.spin;
   if(dt>=1/fps-.001||dirty||moving||!gpu&&activeDraw&&!interactive){
-    if(activeDraw!==interactive){
+    const playback=gpu&&playing&&!interactive;
+    if(activeDraw!==interactive||playbackDraw!==playback){
       activeDraw=interactive;
-      pacing.begin(!gpu||renderer.compact);
+      playbackDraw=playback;
+      pacing.begin(!gpu||interactive&&renderer.compact);
       if(gpu){
         refining=false;fadeDetail.cancel();
-        if(!interactive)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
+        if(!interactive&&!playback)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
       }
       document.body.classList.toggle('travelling',activeDraw);
       // Only WebGL has a delayed refinement pass. Repaint Canvas at full
       // resolution on release, even when the clock is paused.
-      if(interactive||!gpu){resolution();dirty=true}
+      if(interactive||playback||!gpu){resolution();dirty=true}
     }
-    else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043))resolution();
+    else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043)){
+      resolution();dirty=true;
+    }else if(playback&&!seeking){
+      const ms=firstReady-last,budget=Math.min(75,1000/rate);
+      if(pacing.update(ms,fenceBlocked&&ms>budget+1,budget)){resolution();dirty=true}
+    }
     fenceBlocked=false;
+    firstReady=0;
     last=t;
     if(playing&&!seeking){
       elapsed+=dt;mistClock+=dt*o.wind*.01;setTime(realtime?Date.now():time+dt*speed*1000,true);
@@ -635,11 +656,14 @@ document.onfullscreenchange=()=>{
 };
 $('#photo').onclick=()=>{
   if(!ready)return;
-  refining=false;fadeDetail.cancel();
-  if(activeDraw||settling){activeDraw=false;settling=false;clearTimeout(settle);document.body.classList.remove('travelling');resolution(true)}
   const queue=atlas.status();
   if(dem?.loading()){notice(tr("Wait for the terrain to load"));return}
   if(tiled()&&queue.loaded+queue.errors<queue.total){notice(tr("Wait for the tiles to load"));return}
+  refining=false;fadeDetail.cancel();
+  if(activeDraw||settling||playbackDraw){
+    activeDraw=playbackDraw=settling=false;clearTimeout(settle);
+    document.body.classList.remove('travelling');resolution(true);
+  }
   const shot=layer(front.width,front.height);
   render();shot.fillStyle='#030814';shot.fillRect(0,0,front.width,front.height);
   for(const canvas of [stars,earth,front]){
@@ -1041,7 +1065,7 @@ function resetScene(retry){
   // context. A fresh canvas also works when the driver never restores it.
   ready=false;last=null;
   cancelAnimationFrame(tickFrame);tickFrame=0;
-  activeDraw=refining=settling=fenceBlocked=false;
+  activeDraw=playbackDraw=refining=settling=fenceBlocked=false;firstReady=0;
   clearTimeout(settle);fadeDetail.cancel();
   document.body.classList.remove('travelling');
   pointers.clear();gesture=null;moved=false;
@@ -1136,6 +1160,7 @@ async function loadScene(id,recover,expand){
   // Street links, terrain expansion and context recovery share one loader.
   // It waits for the first paint before fetching or unpacking weather data.
   weatherStartup??=startLocalWeather(meteo,()=>o.live);
+  playbackDraw=gpu&&playing&&!activeDraw;
   if(recover&&atlasBoot.readyMs!=null){
     cam.zoom=Math.min(cam.zoom,maxZoom());goal.zoom=Math.min(goal.zoom,maxZoom());
     pacing.begin(true);

@@ -529,9 +529,9 @@ body:has(#scope[open]) :is(#stage,header,#lookout,.clock,.movement,.toolbox,#hiv
 #cityRetry{display:inline;padding:0 6px;color:var(--a);font:inherit;text-decoration:underline}
 @media(max-width:770px){
   #cityCredit{right:50%;transform:translateX(50%);width:max-content;font-size:9px;line-height:14px}
-  #cityState:not(:empty){position:fixed;top:calc(var(--top) + 128px);left:50%;transform:translateX(-50%);white-space:nowrap;background:#061426ed;border-radius:6px;padding:3px 7px}
+  #cityState:not(:empty){position:fixed;top:calc(var(--top) + 181px);left:50%;transform:translateX(-50%);width:max-content;max-width:94vw;pointer-events:none;background:#061426ed;border-radius:6px;padding:3px 7px}
   #cityCredit{transform:none;right:auto;left:0;width:100%;border-radius:0}
-  #cityRetry{position:fixed;top:calc(var(--top) + 168px);right:12px;background:#061426ef;border-radius:9px;min-height:40px;padding:0 10px}
+  #cityRetry{position:fixed;top:calc(var(--top) + 214px);right:12px;background:#061426ef;border-radius:9px;min-height:40px;padding:0 10px}
   #fields #countryQuery{font-size:16px}
 }
 #nearby .streetForm{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}
@@ -539,7 +539,8 @@ body:has(#scope[open]) :is(#stage,header,#lookout,.clock,.movement,.toolbox,#hiv
 #nearby .streetForm label{display:grid;font-size:12px;gap:6px;color:#cae3f7}
 #nearby .streetForm input{width:100%;height:40px;padding:0 10px;color:white;background:#091a2bc2;border:1px solid #9eddf24d;border-radius:10px;font:inherit;font-size:16px}
 @media(max-height:550px) and (max-width:770px){
-  #cityState:not(:empty){top:54px}
+  #cityState:not(:empty){top:61px}
+  #cityRetry{top:86px}
   #nearby .streetForm{gap:5px}
   #nearby .streetForm :is(h3,button){margin:3px 0}
   #nearby .streetForm input{height:36px}

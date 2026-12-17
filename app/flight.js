@@ -99,6 +99,7 @@ async function readElevation(img,relief){
     return elevation*(1-ease01((d-.827)/.023));
   };
 }
+const descentZoom=16384;
 function viewFrame(camera,base,ratio,x0,y0,s,c){
   const a=camera.yaw*RAD,sa=Math.sin(a),ca=Math.cos(a);
   const tx=camera.tx,ty=camera.ty;
@@ -106,7 +107,7 @@ function viewFrame(camera,base,ratio,x0,y0,s,c){
   // The final octave ends at eye level at any tilt, including on mobile.
   // Keep the projection and picking radius in sync as the field of view narrows.
   const metres=MODEL_RADIUS_KM*1000;
-  const descent=gpu&&tiled()?clamp(Math.log2(camera.zoom/16384)/11,0,1):0;
+  const descent=gpu&&tiled()?clamp(Math.log2(camera.zoom/descentZoom)/11,0,1):0;
   if(descent>0){
     const end=innerHeight*.95*s*metres/1.8;
     R*=Math.pow(end/(33554432*base*ratio),descent);
@@ -117,7 +118,28 @@ function viewFrame(camera,base,ratio,x0,y0,s,c){
   // Perspective never switches off. Blend only controls ground detail
   // and a continuous change of focal length on approach to street level.
   const survey=Math.max(innerHeight*1.48,innerWidth*.78);
-  const D=(survey+blend*(innerHeight*.95-survey))/R;
+  let D=(survey+blend*(innerHeight*.95-survey))/R;
+  if(o.outer&&o.hive&&D*ratio>1){
+    // Dolly across the shelf before diving. In cell radii the same preset
+    // must reach the opening even on a tall, narrow screen.
+    const distance=D*ratio;
+    const reach=2+3.45*(.224/camera.zoom)**.4;
+    const approach=ease01((camera.zoom-.067)/.157);
+    const rounding=Math.max(0,.65-Math.abs(reach-distance));
+    const limit=Math.min(distance,reach)-rounding*rounding/2.6;
+    const span=distance*Math.pow(limit/distance,approach);
+    const run=span*c,height=span*s;
+    const radius=Math.hypot(tx*ratio+sa*run,ty*ratio+ca*run);
+    // The highest shelf is below 4.35. Round the approach to it and
+    // release the lift inside the innermost foot, in either direction.
+    const shoulder=ease01((radius-3.85)/2.75);
+    const floor=4.8*shoulder;
+    const band=1.6*shoulder;
+    const overlap=Math.max(0,band-Math.abs(height-floor));
+    const rise=Math.max(height,floor)+(band?overlap*overlap/(4*band):0);
+    const length=Math.hypot(run,rise);
+    s=rise/length;c=run/length;D=length/ratio;
+  }
   // The target follows the DEM. Lift the eye on steep slopes before intersecting terrain.
   const gain=.00104*o.terrain/100*blend*ease01((scale-4)/13)*ease01(c*8);
   const tz=gain?heightAt(tx,ty)*gain:0;
@@ -129,6 +151,12 @@ function viewFrame(camera,base,ratio,x0,y0,s,c){
   const z=Math.max(tz+local*(floor-tz),floor+clearance-D*s);
   const flight={tx,ty,z,D,gain,blend,x0,y0,R,ratio,scale,alt:z+D*s-floor,ex,ey,floor};
   return {r,x:x0-R*(ca*tx-sa*ty),y:y0-R*s*(sa*tx+ca*ty),s,c,a,flight};
+}
+function hiveVisibility(v){
+  const f=v.flight;
+  // A lateral move may still be above the shelf at the usual handover.
+  const inside=ease01((6.6-Math.hypot(f.ex,f.ey)*f.ratio)/1.4);
+  return 1-inside*ease01((v.zoom-.35)/.49);
 }
 function screenToDisk(v,x,y,pick=false){
   const {tx,ty,x0,y0,D,gain,z}=v.flight;
@@ -177,11 +205,19 @@ function moveByKey(dx,dy){
   const view=centralView(goal),step=1.65*view.r/20000000;
   pan(dx*step,dy*step*view.s);
 }
+// Follow a local drag through its last eased frame. A new destination
+// or an existing flight must still use the normal travel clearance.
+let panX,panY;
+const followingPan=()=>goal.tx===panX&&goal.ty===panY;
 function pan(dx,dy){
+  const local=goal.zoom>descentZoom&&cam.zoom===goal.zoom&&
+    (followingPan()||cam.tx===goal.tx&&cam.ty===goal.ty);
   const {r,a,s}=centralView(goal),c=Math.cos(a),b=Math.sin(a);
   goal.tx-=(dx*c+dy*b/s)/r;
   goal.ty-=(dy*c/s-dx*b)/r;
-  constrain();matchMode();dirty=true;
+  constrain();
+  if(local){panX=goal.tx;panY=goal.ty}
+  matchMode();dirty=true;
 }
 function zoom(f,cx,cy){
   const prev=goal.zoom,next=clamp(prev*f,minZoom(),maxZoom());
@@ -228,11 +264,11 @@ function descend(){
   if((!other&&goal.zoom<2)||!tiled())flyTo(27.81,86.92,.025,23,null);
   goal.tilt=15;
   goal.zoom=clamp(innerHeight*.95/(centralView({...goal,zoom:1}).r*.00155),1,maxZoom());
-  o.spin=0;matchMode();dirty=true;closePanel(false);
+  constrain();o.spin=0;matchMode();dirty=true;closePanel(false);
 }
 function landHere(){
   goal.tilt=12;goal.zoom=maxZoom();
-  o.spin=0;matchMode();dirty=true;closePanel(false);
+  constrain();o.spin=0;matchMode();dirty=true;closePanel(false);
 }
 const cameraMoving=()=>cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty||cam.tilt!==goal.tilt||cam.yaw!==goal.yaw;
 function advanceCamera(dt){
@@ -253,7 +289,8 @@ function advanceCamera(dt){
   const dist=Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty);
   // Dragging a block at a shallow street angle can cross many screen
   // widths. Keep the street lens and height throughout a local move.
-  const walking=goal.zoom===maxZoom()&&cam.zoom===goal.zoom&&dist*MODEL_RADIUS_KM<.15;
+  const panning=cam.zoom===goal.zoom&&followingPan();
+  const walking=panning||goal.zoom===maxZoom()&&cam.zoom===goal.zoom&&dist*MODEL_RADIUS_KM<.15;
   const clearance=dist&&!walking?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
   const destination=Math.min(goal.zoom,clearance);
   // Ease out first when jumping across continents, then descend on the same axis.
@@ -269,4 +306,5 @@ function advanceCamera(dt){
     else if(k==='zoom')cam[k]*=Math.exp(clamp(Math.log(b/cam[k])*t,-speed,speed));
     else cam[k]+=(b-cam[k])*(k==='tx'||k==='ty'?travel:angle);
   }
+  if(!panning||cam.tx===goal.tx&&cam.ty===goal.ty)panX=panY=undefined;
 }

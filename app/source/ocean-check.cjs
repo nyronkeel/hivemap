@@ -18,12 +18,12 @@ const model=Function('Hive','Carto',[
   'const OUTER_RATIO=Carto.OUTER_RATIO;',
   read('scene'),read('flight'),glass,sea,
   'const defaults='+expression(app,/const defaults\s*=\s*(\{[\s\S]*?\n\});/),
-  'const hive=(cam,o)=>'+expression(app,/const hiveFade\s*=\s*([^;]+);/),
+  'const hive=(v,o)=>'+expression(app,/const hiveFade\s*=\s*([^;]+);/),
   'const sky=(cam,o)=>'+expression(app,/const detail\s*=\s*([^;]*cam\.zoom[^;]*);/),
   'return {defaults,hive,sky,oceanState,shellMesh,shellRoofZ,shellPose,domeZ,orbitHeight,projectXY,MODEL_RADIUS_KM}'
 ].join('\n'))(Hive,Carto);
 const o=model.defaults;
-const view={a:0,x:460,y:370,r:40,flight:{tx:0,ty:0},zoom:.09};
+const view={a:0,x:460,y:370,r:40,flight:{tx:0,ty:0,ex:0,ey:0,ratio:Carto.OUTER_RATIO},zoom:.09};
 const pose=opts=>model.shellPose(view,opts,920,740);
 near(model.oceanState(view,o).level,2.32);
 near(model.domeZ(o,0)*model.MODEL_RADIUS_KM,16000);

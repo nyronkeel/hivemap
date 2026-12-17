@@ -3,11 +3,13 @@
 // Adjacent sizes differ by ~10-13% in linear resolution. Count wall time
 // as well as frames to avoid reallocating the ocean target every other RAF.
 function framePacer(){
-  const pixels=[1370000,1130000,950000,770000,620000,500000,400000,320000,255000,202000,161000,128000,102000];
-  let level=2,cost=30,count=0,msSince=0,pressure=0,first=0,last=pixels.length-1;
+  const pixels=[4000000,3200000,2600000,2100000,1700000,1370000,1130000,950000,770000,620000,500000,400000,320000,255000,202000,161000,128000,102000];
+  const initial=pixels.indexOf(950000),slowStart=pixels.indexOf(320000),lowest=pixels.indexOf(202000);
+  let terrainLevel;
+  let level=initial,cost=30,count=0,msSince=0,pressure=0,first=0,last=pixels.length-1;
   return {
     get pixels(){return pixels[level]},
-    get preview(){return level>=Math.min(9,last)&&level>first},
+    get preview(){return level>=Math.min(lowest,last)&&level>first},
     // Keep only one rung at either clamp. Otherwise long, slow flights
     // accumulate invisible steps that delay the next visible recovery.
     fit(floor,ceiling){
@@ -16,22 +18,39 @@ function framePacer(){
       while(last>first&&pixels[last-1]<=floor)last--;
       level=Math.max(first,Math.min(last,level));
     },
+    // A fully opaque street replaces the expensive terrain pass. Its
+    // extra pixel budget cannot be sustained when the ground returns.
+    streetOnly(covered){
+      if(covered){
+        terrainLevel??=level;
+        return false;
+      }
+      const saved=terrainLevel;
+      terrainLevel=undefined;
+      if(saved===undefined||level>=saved)return false;
+      level=Math.min(last,saved);
+      count=msSince=pressure=0;cost=30;
+      return true;
+    },
     begin(slow=false){
       count=msSince=pressure=0;cost=30;
-      if(slow)level=Math.min(last,Math.max(7,level));
+      if(slow)level=Math.min(last,Math.max(slowStart,level));
     },
-    update(ms,backlog=ms>43){
+    update(ms,backlog=ms>43,budget=1000/30){
       if(!(ms>0))return false;
       // Repeated stalls are the strongest signal on slow devices. Limit
       // their weight so a single interruption cannot dominate a flight.
       ms=Math.min(ms,360);
       msSince+=ms;
-      cost=.8*cost+.2*Math.min(ms,112);
+      cost=.8*cost+.2*Math.min(ms*(1000/30)/budget,112);
       count++;
       if(backlog)pressure++;
       const busy=pressure*3>=count;
-      const change=cost>36.5&&count>=5&&msSince>=260&&(busy||level<9)?1:
-        cost<26&&count>=16&&msSince>=260&&!busy?-1:0;
+      // At 30 Hz one missed refresh (50 ms on a 60 Hz display) moves
+      // the average to 36.7 ms. Keep detail through that single hiccup.
+      const change=cost>60&&count>=3&&busy?2:
+        cost>39&&count>=5&&msSince>=260&&(busy||level<lowest)?1:
+        cost<24&&count>=16&&msSince>=260&&pressure*6<count?-1:0;
       if(!change){
         if(count>30){pressure>>=1;count>>=1}
         return false;

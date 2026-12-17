@@ -405,7 +405,7 @@ function createDistricts(gl,main){
   const target=gl.TEXTURE_2D_ARRAY;
   const {materials,triangle}=mapEngines.get(gl);
   let paint,height,grid,program,pending=false,u,size,demBorn=0,visible=null,failed=false,relief,activeKey='',since;
-  let street,patch,request,samples,lowest=0;
+  let street,patch,request,samples,lowest=0,highest=0;
   let caster,castU,mask,buffer,shadow;
   function arrayTexture(unit,w,n,format=gl.RGBA8){
     gl.activeTexture(gl.TEXTURE0+unit);
@@ -451,10 +451,10 @@ function createDistricts(gl,main){
     t.blocks=blocks(data.mesh);t.trees=trees(data.trees);
   },t=>{shadow=null;t.blocks?.dispose();t.trees?.dispose()},pixels=>{
     samples??=new Float32Array(192*192);
-    lowest=Infinity;
+    lowest=Infinity;highest=-Infinity;
     for(let i=0;i<samples.length;i++){
       const z=pixels[i*4]*256+pixels[i*4+1]+pixels[i*4+2]/256-32768;
-      lowest=Math.min(lowest,z);
+      lowest=Math.min(lowest,z);highest=Math.max(highest,z);
       samples[i]=z;
     }
     const nodes=relief||new Float32Array(193*193);
@@ -725,22 +725,34 @@ function createDistricts(gl,main){
     let changing=stream.demReady()&&now-demBorn<450||patch&&now-patch.born<250;
     const list=[];
     const sin=Math.sin(v.a),cos=Math.cos(v.a);
-    // Test the lowest measured point of this window. A fixed allowance
-    // would drop a visible tile on the far side of a steep valley.
-    const floorDepth=vs>=0?(eyeHeight-lowest*level+2)*vs+25:25;
+    // Test each clip plane against the full relief and building prism.
+    // Walls sink 1.6 m into the ground. Buffered roofs are clipped to tile
+    // UVs in the fragment shader, and shadows already have a separate pass.
+    const floor=lowest*level-eyeHeight-2,groundTop=highest*level-eyeHeight;
     function inFront(t){
-      if(vs<0)return true;
-      let behind=true,toLeft=true,toRight=true;
+      // Tree UVs stay at the trunk. Allow half of the tallest billboard
+      // (city-worker) in both camera axes, plus floating-point tolerance.
+      const canopy=t.trees?23:0,margin=.1+canopy*.5;
+      const topZ=groundTop+Math.max(canopy,t.counts.tallest||0);
+      const padX=margin*(focal+Math.max(f.x0,innerWidth-f.x0));
+      const padY=margin*(focal+Math.max(y0,innerHeight-y0));
+      let behind=true,toLeft=true,toRight=true,above=true,below=true;
       for(let j=0;j<=1;j++)for(let i=0;i<=1;i++){
         const u=t.x+i-left-ox,w=t.y+j-top-oy;
         const dx=m[0]*u+m[2]*w,dy=m[1]*u+m[3]*w;
-        const depth=-(dx*sin+dy*cos)*vc+floorDepth;
-        const lateral=(dx*cos-dy*sin)*focal;
-        if(depth>0)behind=false;
-        if(lateral>=-depth*f.x0)toLeft=false;
-        if(lateral<=depth*(innerWidth-f.x0))toRight=false;
+        const back=dx*sin+dy*cos,lateral=(dx*cos-dy*sin)*focal;
+        for(let k=0;k<2;k++){
+          const z=k?topZ:floor,depth=-back*vc-z*vs;
+          const vertical=(z*vc-back*vs)*focal;
+          if(depth>=-margin)behind=false;
+          if(lateral+padX>=-depth*f.x0)toLeft=false;
+          if(lateral-padX<=depth*(innerWidth-f.x0))toRight=false;
+          if(vertical-padY<=depth*y0)above=false;
+          if(vertical+padY>=-depth*(innerHeight-y0))below=false;
+          if(!behind&&!toLeft&&!toRight&&!above&&!below)return true;
+        }
       }
-      return !behind&&!toLeft&&!toRight;
+      return false;
     }
     // D tracks the orbit, not an explicit camera's altitude or field of view.
     // Use the actual lens test for its nine tiles, including wide overhead shots.

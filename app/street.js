@@ -60,18 +60,16 @@ function startStreetLayer(canvas){
   if(!gl)return;
   const districts=createDistricts(gl,null);
   const antialias=createAntialias(gl,null,()=>{dirty=true});
-  let fence;
+  const queue=mapFrameQueue(gl,paint);
   function paint(v,opts,sky){
     beginMapFrame(gl,null);
     gl.clearColor(.17,.24,.31,1);gl.clear(gl.COLOR_BUFFER_BIT);
     districts.draw(v,opts,sky,v.flight.scale);
     antialias();
-    if(fence)gl.deleteSync(fence);
-    fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);gl.flush();
+    queue.finish();
   }
-  paint.busy=()=>fence&&gl.clientWaitSync(fence,0,0)===gl.TIMEOUT_EXPIRED;
   paint.release=()=>{
-    if(fence)gl.deleteSync(fence);
+    queue.release();
     antialias.release();
     districts.dispose();
     gl.clearColor(0,0,0,0);
