@@ -149,22 +149,15 @@ function centralView(cam){
   const v=getView(cam);
   return {...v,adjusted:tiled(),r:v.r*(o.outer?OUTER_RATIO:1)};
 }
-// Keep the full orbit at a neighbour's viewing distance. Finish steering
-// before the overview controls disappear and hold centre until the last
-// outside shell has faded. The map then regains its own pan/zoom anchor.
+// Steer a zoom into the central cell. Manual panning stays available
+// throughout the entrance, across the overview and at street level.
 const hiveOrbit=z=>ease01((.69-z)/.43);
 const nearestYaw=(angle,from)=>from+wrapX((angle-from)/180)*180;
 function constrain(){
-  if(o.outer&&o.hive){
-    const fan=3.55*ease01((goal.zoom-.102)/.145)*hiveOrbit(goal.zoom);
-    const max=(fan+1.04*ease01((goal.zoom-.84)/.38))/OUTER_RATIO;
-    if(!max){goal.tx=goal.ty=0;return}
-    const k=Math.min(1,max/Math.max(.00001,Math.hypot(goal.tx,goal.ty)));
-    goal.tx*=k;goal.ty*=k;return;
-  }
-  if(goal.zoom<=1){goal.tx=goal.ty=0;return}
-  const dist=Math.hypot(goal.tx,goal.ty);
-  const k=Math.min(1,(o.outer?1.061/OUTER_RATIO:1.04)*Math.min(1,1.3*(goal.zoom-1))/Math.max(.00001,dist));
+  // All 37 cell centres lie within 7.5 radii of the home cell.
+  const radius=o.outer&&o.hive?(1.04+(7.5-1.04)*hiveOrbit(goal.zoom))/OUTER_RATIO:
+    o.outer?1.061/OUTER_RATIO:1.04;
+  const k=Math.min(1,radius/Math.max(.00001,Math.hypot(goal.tx,goal.ty)));
   goal.tx*=k;goal.ty*=k;
 }
 function onStreet(){
@@ -258,7 +251,10 @@ function advanceCamera(dt){
   // Keep enough of the approach in front of us to finish a large turn.
   if(steering&&remaining>24)speed=Math.min(speed,Math.log(.84/cam.zoom)*angle);
   const dist=Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty);
-  const clearance=dist?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
+  // Dragging a block at a shallow street angle can cross many screen
+  // widths. Keep the street lens and height throughout a local move.
+  const walking=goal.zoom===maxZoom()&&cam.zoom===goal.zoom&&dist*MODEL_RADIUS_KM<.15;
+  const clearance=dist&&!walking?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
   const destination=Math.min(goal.zoom,clearance);
   // Ease out first when jumping across continents, then descend on the same axis.
   const travel=(steering?Math.min(.34,t):t)*Math.min(1,clearance/cam.zoom);

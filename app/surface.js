@@ -14,7 +14,7 @@ function terrainCamera(v){
 }
 
 // Continuous orbit and perspective rays onto the map, surrounding continents and a continuous ice field.
-async function createSurface(canvas, loadingImages) {
+async function createSurface(canvas, loadingImages, compact=false) {
   const gl=mapContext(canvas);
   if (!gl) return null;
   const shaders=createShaderBatch(gl);
@@ -664,10 +664,11 @@ async function createSurface(canvas, loadingImages) {
     return job.program;
   }
   function readHive(){
-    const small=innerWidth<700||navigator.deviceMemory<=4;
     return Promise.allSettled([hiveImage('hive',small?1024:2048),hiveImage('basin',2048),
       hiveImage('ledge',small?512:1024)]);
   }
+  const small=compact||innerWidth<700||navigator.deviceMemory<=4;
+  draw.compact=compact;
   // Prepare shaders and geometry now, but don't decode another set of
   // full-resolution images until the base uploads release their bitmaps.
   let caps,cavern,basins,mist,ocean,neighbours,linked,failedAt=-Infinity;
@@ -962,7 +963,7 @@ async function createSurface(canvas, loadingImages) {
     }
     return fences.length;
   }
-  draw.busy=()=>pending()>=(canvas.width*canvas.height<260000?3:2);
+  draw.busy=()=>pending()>=(compact?1:canvas.width*canvas.height<260000?3:2);
   draw.lastFrameReady=()=>{
     const fence=fences.at(-1);
     return ()=>!fence||!fences.includes(fence)||gl.clientWaitSync(fence,0,0)!==gl.TIMEOUT_EXPIRED;
@@ -1019,7 +1020,9 @@ async function createSurface(canvas, loadingImages) {
       gl.scissor(Math.floor(L[0])-span,Math.floor(canvas.height-L[1])-span,2*span+1,2*span+1);
     }
     const fast=o.moving&&o.lowMotion;
-    const samples=o.volume?(fast?1:o.moving||o.quality<.9?3:o.quality>1?8:5):1;
+    // At country scale, avoid enabling full cloud self-shadow and a
+    // high-DPI terrain pass in the same frame on small devices.
+    const samples=o.volume?(fast?1:o.moving||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
     const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4):0;
     function renderSurface({p,terrainQuality,locations,swell,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,homesLoc,strengthLoc},weight=1,depth=false){

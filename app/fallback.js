@@ -294,6 +294,9 @@ function createFallback(canvas, images) {
       swirl.data[k+3]=255*eye*body*(1-smooth(r-.28));
     }
     storm.putImageData(swirl,0,0);
+    const world={ice:ice.canvas,strip,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas};
+    // A disconnected tab may have the Earth but no cached outer worlds.
+    if(!images.hive)return world;
     const side=images.hive.width,hive=layer(side,side,true);
     hive.drawImage(images.hive,0,0);
     // The overview encodes positive relief above 128 in alpha. Bake the
@@ -319,7 +322,7 @@ function createFallback(canvas, images) {
     const rim=hive.createRadialGradient(side/2,side/2,side*.486,side/2,side/2,side*.5);
     rim.addColorStop(0,'black');rim.addColorStop(1,'transparent');
     hive.globalCompositeOperation='destination-in';hive.fillStyle=rim;hive.fillRect(0,0,side,side);
-    return {ice:ice.canvas,strip,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas,hive:hive.canvas};
+    return {...world,hive:hive.canvas};
   }
   const world=surroundings();
   // WebGL uploads just the red channel of ledge.jpg. Snapshot that same
@@ -574,7 +577,7 @@ function createFallback(canvas, images) {
     ctx.fillStyle=world.haze;
     ctx.fillRect(-320*extent,-320*extent,640*extent,640*extent);
     ctx.restore();
-    if(o.outer&&o.hive){
+    if(o.outer&&o.hive&&world.hive){
       if(extent>10){
         plateau??=distantCaverns();
         ctx.save();ctx.globalAlpha=o.hiveFade??1;
@@ -714,7 +717,7 @@ function createFallback(canvas, images) {
     }
     if(atlas){
       ctx.save();ctx.resetTransform();
-      ctx.filter='brightness('+o.brightness+'%)';
+      if(o.brightness!==100)ctx.filter='brightness('+o.brightness+'%)';
       if(lens){
         const {ox,oy,m}=lens;
         ctx.drawImage(atlas,ox*(1-1/m),oy*(1-1/m),atlas.width/m,atlas.height/m);
@@ -822,7 +825,8 @@ function createFallback(canvas, images) {
       ctx.restore();
     }
     if(!o.outer||!o.hive){
-      cave=null;draw.floor=null;
+      cave=null;
+      if(!lens&&draw.floor){draw.floor.canvas.width=1;draw.floor=null}
       if(plateau){plateau.width=1;plateau=null}
     }
     if(o.outer&&o.hive){

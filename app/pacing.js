@@ -21,7 +21,10 @@ function framePacer(){
       if(slow)level=Math.min(last,Math.max(7,level));
     },
     update(ms,backlog=ms>43){
-      if(!(ms>0)||ms>360)return false;
+      if(!(ms>0))return false;
+      // Repeated stalls are the strongest signal on slow devices. Limit
+      // their weight so a single interruption cannot dominate a flight.
+      ms=Math.min(ms,360);
       msSince+=ms;
       cost=.8*cost+.2*Math.min(ms,112);
       count++;

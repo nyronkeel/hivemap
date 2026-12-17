@@ -55,7 +55,7 @@ Paths in the table are relative to `app/`. Some functions are serialized into wo
 
 Use English for new UI messages. Wrap dynamic strings in `tr()` and add a row in `translations.js` in the order documented there. Static markup is translated at startup. Keep user input and network responses out of HTML templates. Country labels come from the browser’s regional names.
 
-Test `?lang=uk`, `?lang=ru` and `?lang=en` as well as long translations. Check direct links such as `#about`, `#hive`, `#country-UKR`, `#city-prague`, `#ground`, `#stars` and `#orloj`. Use `?canvas=1` to test the fallback. Preserve hashes when changing language.
+Test `?lang=uk`, `?lang=ru` and `?lang=en` as well as long translations. Check direct links such as `#about`, `#hive`, `#country-UKR`, `#city-prague`, `#ground`, `#stars` and `#orloj`. Use `?canvas=1` for Canvas presentation of the GPU scene. Disable WebGL 2 to test CPU fallback. Preserve hashes when changing language.
 
 ## Surface assets
 

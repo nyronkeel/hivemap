@@ -24,8 +24,7 @@ for(const a of [-2.4,-.01,0,1.35,Math.PI])for(const tilt of [7,23,54,76,90]){
   const toward=lightBearing(projectXY(v,...moon),projectXY(v,...sun));
   const bearing=skyBearing(v,sun.map(x=>ratio*x),moon.map(x=>ratio*x));
   near(Math.cos(bearing),toward[0]);near(Math.sin(bearing),toward[1]);
-  // The same protected patch must cover bodies both behind the chart
-  // and between the chart and the camera, with no fade at the sides.
+  // Keep decorative sparks off the chart at all depths.
   const clearance=skyClearance(v,o);
   for(const t of [.2,.7,1.2]){
     near(clearance(ex*ratio*(1-t),ey*ratio*(1-t),ratio*((1-t)*D*s+t*.4)),0);
@@ -46,6 +45,16 @@ for(const a of [-2.4,-.01,0,1.35,Math.PI])for(const tilt of [7,23,54,76,90]){
     near(p[0],foot[0]);near(p[1],foot[1]);
   }
   views++;
+}
+
+// Two orbital discs outside the glass, viewed on the same horizontal
+// ray through the dome. Only the far disc should be occluded.
+for(const labels of [false,true]){
+  const v={s:.1,zoom:1,flight:{D:4,ratio,ex:0,ey:4,z:0,R:50}};
+  const clearance=skyClearance(v,{...o,labels});
+  near(clearance(0,1.4*ratio,.4*ratio,true),1);
+  near(clearance(0,-1.4*ratio,.4*ratio,true),0);
+  near(clearance(0,1.4*ratio,.4*ratio),0);
 }
 
 // A constant albedo lets the test measure the terminator independently

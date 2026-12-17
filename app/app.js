@@ -52,7 +52,8 @@ const scrub=$('#scrub'),dayFormat=new Intl.DateTimeFormat(HiveI18n.language,{day
 const fmt=n=>String(n).padStart(2,'0');
 // Presentation is independent of scene quality, camera and resource selection.
 // With ?canvas=1 copy the finished frame immediately, before the next swap.
-let presentation=new URLSearchParams(location.search).get('canvas')==='1'?earth.getContext('2d'):null;
+const canvasOutput=new URLSearchParams(location.search).get('canvas')==='1';
+let presentation=canvasOutput?earth.getContext('2d'):null;
 let sceneCanvas=presentation?document.createElement('canvas'):earth;
 let dpr=1,gpu=false, bodies={}, prevDate, cloudShift=0, lastCloudTime=time;
 const atlas=createAtlas(()=>dirty=true);
@@ -82,9 +83,9 @@ function displayDetail(){
     gpu&&v.flight.blend>.98?(v.flight.alt<.00055?tr("Near the surface"):v.flight.alt<.0035*o.cloudHeight/100?tr("Cloud altitude"):tr("Above the map"))+'  ·  '+Math.round(cam.zoom)+'×':
     cam.zoom.toFixed(1).replace('.',HiveI18n.decimal)+(tr("×  ·  Level")+" ")+(level+1);
   $('#groundShortcut').hidden=!focus||!!errors||Math.hypot(cam.tx,cam.ty)>1;
-  $('#lower').hidden=!gpu||errors>0;
+  $('#lower').hidden=gpu&&errors>0;
   const urban=renderer?.districts?.current(),district=urban&&renderer.cityStats().roads;
-  const action=v.flight.street||district&&height<12?tr("To the city"):district&&urban.D<2700?tr("Street level"):v.flight.scale>160?(height<12?tr("Ascend"):tr("To the surface")):tr("Descend");
+  const action=!gpu?tr("Retry 3D"):v.flight.street||district&&height<12?tr("To the city"):district&&urban.D<2700?tr("Street level"):v.flight.scale>160?(height<12?tr("Ascend"):tr("To the surface")):tr("Descend");
   if($('#lower').textContent!==action)$('#lower').textContent=action;
   if(text.textContent!==msg)text.textContent=msg;
 }
@@ -92,6 +93,7 @@ $('#groundShortcut').onclick=()=>Lookout.open('ground',true);
 $('#retry').onclick=()=>{atlas.retry();dem?.retry()};
 $('#cityRetry').onclick=()=>{renderer?.districts?.stop();dirty=true};
 $('#lower').onclick=()=>{
+  if(!gpu)return retry3D();
   if($('#lower').textContent===tr("Street level"))return cityWalk();
   if($('#lower').textContent===tr("To the city"))return cityVisit(...CityGeo.fromDisk(cam.tx,cam.ty));
   if($('#lower').textContent===tr("To the surface"))landHere();
@@ -118,6 +120,10 @@ function resize(){
   starfield(stars);
   resolution();dirty=true;
 }
+let tickFrame=0;
+function nextTick(){
+  if(!tickFrame)tickFrame=requestAnimationFrame(tick);
+}
 let activeDraw=false;
 const pacing=framePacer(),fadeDetail=detailFade();
 let fenceBlocked=false,emptyFront=false,refining=false;
@@ -137,12 +143,13 @@ function resolution(capture=false){
   // Canvas warps the hive in strips. Limit that work to one sample per
   // CSS pixel during gestures, independent of GPU timing feedback.
   const refine=!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
-  const adaptive=gpu&&activeDraw&&!capture;
+  const adaptive=activeDraw&&!capture;
   // Avoid reducing a wide display to a tiny stretched preview. Keep
   // adaptive pacing on small windows and cap the extra GPU work on 4K.
   const floor=Math.min(410000,innerWidth*innerHeight*.245);
   if(adaptive)pacing.fit(floor,innerWidth*innerHeight*(dpr*o.quality)**2);
-  const cap=adaptive?Math.max(floor,pacing.pixels):refine?1100000:4000000;
+  const cap=adaptive?Math.max(floor,pacing.pixels):!capture&&renderer?.compact?
+    Math.min(780000,innerWidth*innerHeight*1.6):refine?1100000:4000000;
   const density=Math.min(refine?Math.min(1,dpr*o.quality):dpr*o.quality,Math.sqrt(cap/(innerWidth*innerHeight)));
   const w=Math.max(1,Math.round(innerWidth*density)),h=Math.max(1,Math.round(innerHeight*density));
   if(earth.width!==w||earth.height!==h){earth.width=w;earth.height=h}
@@ -327,9 +334,10 @@ function setTime(ms,auto=false){
   lastCloudTime=time;dirty=true;
 }
 function tick(t){
+  tickFrame=0;
   if(!ready)return;
-  if(!innerWidth||!innerHeight){last=t;requestAnimationFrame(tick);return}
-  if(Telescope.active()){last=t;requestAnimationFrame(tick);return}
+  if(!innerWidth||!innerHeight){last=t;nextTick();return}
+  if(Telescope.active()){last=t;nextTick();return}
   if(Lookout.active()&&!Lookout.flat()){
     const step=Math.max(0,(t-(last||t))/1000);
     if(!document.hidden&&(dirty||playing&&step>=Math.max(.049,.5/Math.max(1,Math.abs(speed))))){
@@ -338,11 +346,11 @@ function tick(t){
       if(active==='observer')observations(Sky.at(time));
     }
     if(document.hidden||!playing)last=t;
-    requestAnimationFrame(tick);return;
+    nextTick();return;
   }
-  if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!activeDraw)){last=t;requestAnimationFrame(tick);return}
+  if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!activeDraw)){last=t;nextTick();return}
   // Do not queue expensive uploads behind an unfinished GPU frame.
-  if(renderer.busy?.()){fenceBlocked=true;return requestAnimationFrame(tick)}
+  if(renderer.busy?.()){fenceBlocked=true;return nextTick()}
   if(!last)last=t;
   const dt=Math.min(1,(t-last)/1000);
   const moving=cameraMoving();
@@ -350,13 +358,12 @@ function tick(t){
     o.ocean&&o.outer&&o.hive&&o.waves>0&&cam.zoom<.415||
     o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
   const fps=(moving||pointers.size||dirty||o.spin)?60:Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
-  const interactive=(gpu||o.outer&&o.hive&&cam.zoom<.84)&&
-    (moving||pointers.size>0&&(gpu||moved)||!!o.spin);
+  const interactive=moving||pointers.size>0&&moved||!!o.spin;
   if(dt>=1/fps-.001||dirty||moving||!gpu&&activeDraw&&!interactive){
     if(activeDraw!==interactive){
       activeDraw=interactive;
+      pacing.begin(!gpu||renderer.compact);
       if(gpu){
-        pacing.begin();
         refining=false;fadeDetail.cancel();
         if(!interactive)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
       }
@@ -365,7 +372,7 @@ function tick(t){
       // resolution on release, even when the clock is paused.
       if(interactive||!gpu){resolution();dirty=true}
     }
-    else if(gpu&&interactive&&pacing.update(dt*1000,fenceBlocked))resolution();
+    else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043))resolution();
     fenceBlocked=false;
     last=t;
     if(playing&&!seeking){
@@ -390,7 +397,7 @@ function tick(t){
       clock();
     }
   }
-  requestAnimationFrame(tick);
+  nextTick();
 }
 function play(flag){
   dirty=true;
@@ -494,15 +501,18 @@ function pickWorld(x,y){
   return true;
 }
 const pointers=new Map();
-let moved=false,drag=false,hiveGesture=null;
+let moved=false,rotateDrag=false,gesture=null;
 function point(e){return {x:e.clientX,y:e.clientY}}
 stage.onpointerdown=e=>{
+  if(pointers.size>=2)return;
   stage.setPointerCapture(e.pointerId);
-  const panDefault=!onStreet()&&goal.zoom>1.1&&(mode==='top'||mode==='north'||goal.zoom>2.2);
-  moved=pointers.size>0;drag=panDefault?!(e.shiftKey||e.altKey||e.button===2):e.shiftKey||e.button===2;
+  moved=pointers.size>0;
+  if(!moved)rotateDrag=e.button===2||e.shiftKey||e.altKey;
   pointers.set(e.pointerId,point(e));$('#tip').hidden=true;
-  hiveGesture=pointers.size===2&&o.outer&&o.hive&&goal.zoom<.84?
-    {...pinch(),pose:{...goal},twist:0}:null;
+  if(pointers.size===2){
+    const [a,b]=pointers.values();
+    gesture={...pinch(),pose:{...goal},twist:0,ay:a.y,by:b.y};
+  }
 };
 function pinch(){
   const [a,b]=pointers.values();
@@ -513,36 +523,31 @@ stage.onpointermove=e=>{
   const old=pointers.get(e.pointerId),dx=e.clientX-old.x,dy=e.clientY-old.y;
   if(!moved&&Math.hypot(dx,dy)<3)return;
   moved=true;
-  const p=pointers.size===2?pinch():null;
+  const previous=gesture&&pinch();
   pointers.set(e.pointerId,point(e));
-  if(p&&hiveGesture){
-    // Pointer events arrive one finger at a time. Measure from the start
-    // of the gesture so that spreading fingers cannot walk the orbit away.
-    const q=pinch(),start=hiveGesture;
-    start.twist+=wrapX((q.a-p.a)/Math.PI)*180;
+  if(gesture){
+    // Touch events arrive separately. Recompute from the initial pose so
+    // alternating fingers do not accumulate drift or tilt on a pinch.
+    const q=pinch(),start=gesture,[a,b]=pointers.values();
+    start.twist+=wrapX((q.a-previous.a)/Math.PI)*180;
     Object.assign(goal,start.pose);
-    zoom(q.d/start.d);
-    const move=1-ease01((Math.abs(q.d-start.d)-4)/16);
-    const x=(q.x-start.x)*move,y=(q.y-start.y)*move;
-    const vertical=Math.abs(y)>Math.abs(x);
-    turn(goal.yaw+start.twist,goal.tilt+(vertical?y*.32:0));
-    if(!vertical&&move)pan(x,y);
-  }else if(p){
-    const q=pinch();zoom(q.d/p.d,p.x,p.y);
-    turn(goal.yaw+wrapX((q.a-p.a)/Math.PI)*180,goal.tilt);
-    if(Math.abs(q.y-p.y)>Math.abs(q.x-p.x)&&Math.abs(q.d-p.d)<6)turn(goal.yaw,goal.tilt+(q.y-p.y)*.32);
-    else pan(q.x-p.x,q.y-p.y);
-  }else if(drag){
-    pan(dx,dy);
-  }else{
+    const dyA=a.y-start.ay,dyB=b.y-start.by;
+    const slide=dyA*dyB>0?Math.sign(dyA)*Math.min(Math.abs(dyA),Math.abs(dyB)):0;
+    zoom(q.d/start.d,start.x,start.y);
+    turn(goal.yaw+start.twist,goal.tilt+slide*.32);
+  }else if(rotateDrag){
     turn(goal.yaw-dx*150/Math.max(360,innerWidth*.65),goal.tilt+dy*90/Math.max(320,innerHeight*.66));
-  }
+  }else pan(dx,dy);
   dirty=true;
 };
-stage.onpointercancel=stage.onlostpointercapture=e=>{pointers.delete(e.pointerId);hiveGesture=null;dirty=true};
+function releasePointer(e){
+  if(!pointers.delete(e.pointerId))return false;
+  gesture=null;dirty=true;
+  return true;
+}
+stage.onpointercancel=stage.onlostpointercapture=releasePointer;
 stage.onpointerup=e=>{
-  pointers.delete(e.pointerId);hiveGesture=null;
-  if(!v||moved||e.button!==0)return;
+  if(!releasePointer(e)||!v||moved||e.button!==0)return;
   const {x,y}=point(e);
   if(Lookout.flat()){
     if(active){closePanel(false);return}
@@ -723,7 +728,7 @@ function panelContent(page){
     case 'countries':return cityInputs()+
       '<div id="results"></div>'+control('central',icon('map')+(" "+tr("Entire central map")),'chosen')+checkbox('borders',tr("Borders"))+checkbox('names',tr("Country names"))+
       (gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):("<p>"+tr("Flight requires WebGL 2. You can still use the 2D view.")+"</p>"))+
-      ("<p>"+tr("Drag to move the map. Hold Shift or the right mouse button to look around the terrain.")+"</p>")+
+      ("<p>"+tr("Drag with one finger or the left mouse button to pan. Drag with the right button or hold Shift while dragging to rotate and tilt")+"</p>")+
       ("<h3>"+tr("Areas within outlines")+"</h3>")+areaPanel()+localScaleReport()+
       ("<p class=\"source\">"+tr("Natural Earth · Areas are approximate. The top view shows all countries at the same area scale. The comparison excludes the ice ring and outer lands.")+"</p>");
     case 'weather':return '<div id="weatherReport" role="status"></div>'+control('refreshWx',tr("Refresh data"))+
@@ -782,17 +787,17 @@ function panelContent(page){
       control('now',tr("Current time"))+("<p>"+tr("1410–2100 · Gregorian calendar, UTC. Celestial positions are approximate for dates in the distant past.")+"</p>");
     case 'speed':return options([-3600,-60,1,30,60,300,900,3600,7200,86400].map(n=>control('rate:'+n,n+'×',n===speed?'chosen':'')))+
       ("<p>"+tr("A negative speed runs time backward.")+"</p>");
-    case 'settings':return HiveI18n.selector()+("<h3>"+tr("Camera")+"</h3>")+(gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):'')+
+    case 'settings':return HiveI18n.selector()+("<h3>"+tr("Camera")+"</h3>")+(gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):control('retry3d',tr("Retry 3D")))+
       zoomInput()+range('tilt',tr("Tilt"),4,90,'°')+range('yaw',tr("Camera longitude"),-180,180,'°')+range('spin',tr("Auto-rotate"),-15,15,tr("°/s"))+
       ("<h3>"+tr("Graphics")+"</h3>"+"<select aria-label=\""+tr("Graphics quality")+"\" data-key=\"quality\">")+[[.7,tr("Eco")],[1,tr("Standard")],[1.4,tr("High")]].map(([n,l])=>'<option value="'+n+'" '+(o.quality===n?'selected':'')+'>'+l+'</option>').join('')+'</select>'+
       range('stars',tr("Starry sky"),0,100)+range('atmosphere',tr("Atmosphere"),0,150)+
       range('brightness',tr("Map brightness"),50,150)+range('terrain',tr("Terrain"),0,200)+range('glint',tr("Reflections on water"),0,150)+range('wind',tr("Cloud drift"),-100,100)+
       ("<h3>"+tr("Scene presets")+"</h3>")+options([control('cinema',tr("Single dome")),control('north',tr("Four lands")),control('light',tr("Full daylight"))])+
       '<hr>'+control('reset',tr("Reset all settings"))+("<p>"+tr("Graphics mode ·")+" ")+(gpu?(presentation?'Three.js · Canvas 2D':'Three.js · WebGL 2'):'Canvas 2D')+'</p>';
-    case 'help':return projectInfo()+("<p>"+tr("Hive shows the cave entrance. Select Fly inside, then drag to rotate the camera. Choose To Earth or zoom in on the center to hide neighboring cells.")+"</p>"+"<p>"+tr("Open the Island guide in Map layers to visit individual islands. Pole zooms in on the polar archipelago. Lands beyond the ice opens two rings of outer lands. Select NASA to see satellite imagery of the Arctic.")+"</p>"+"<p>"+tr("The pole is at the center of the overview map. Lines of latitude form rings. Outlines are adjusted toward the south. The grid preserves the relative areas of present-day countries. Lengths and angles depend on location. Antarctica forms an ice ring around the central map.")+"</p>")+
+    case 'help':return projectInfo()+("<p>"+tr("Select Hive to see the cave entrance, then Fly inside to explore. Choose To Earth or zoom in on the center to hide neighboring cells")+"</p>"+"<p>"+tr("Open the Island guide in Map layers to visit individual islands. Pole zooms in on the polar archipelago. Lands beyond the ice opens two rings of outer lands. Select NASA to see satellite imagery of the Arctic.")+"</p>"+"<p>"+tr("The pole is at the center of the overview map. Lines of latitude form rings. Outlines are adjusted toward the south. The grid preserves the relative areas of present-day countries. Lengths and angles depend on location. Antarctica forms an ice ring around the central map.")+"</p>")+
       ("<p>"+tr("The Sun and Moon are projected onto the dome using approximate astronomical coordinates.")+"</p>")+
       ("<h3>"+tr("Hive")+"</h3>"+"<p>"+tr("Zoom out or choose Hive to see neighboring worlds. Select a cell to zoom in. Choose 3D view to return to the center. Adjust the glass height and transparency under Sky dome.")+"</p>")+
-      ("<h3>"+tr("Controls")+"</h3>"+"<p>"+tr("The magnifying glass opens the country list. In the hive and up close, drag to move the map. Hold Shift while dragging to rotate and tilt the camera. On a phone, swipe up or down with two fingers to tilt. Use two fingers to rotate and zoom the map. The cloud button opens weather controls.")+"</p>"+"<p>"+tr("In the overview, drag to rotate the camera. The arrow keys work at any distance. Zoom with the mouse wheel, two fingers or the + and − keys. Use W, A, S and D to move the camera over the map.")+"</p>")+
+      ("<h3>"+tr("Controls")+"</h3>"+"<p>"+tr("Drag with one finger to pan. Pinch to zoom, twist two fingers to rotate, or slide both up or down to tilt")+"</p>"+"<p>"+tr("Drag with the left mouse button to pan. Drag with the right button or hold Shift while dragging to rotate and tilt. Zoom with the wheel or + and −. Use the arrow keys to turn and W, A, S and D to move. The magnifying glass opens the country list. The cloud opens weather controls")+"</p>")+
       ("<p>"+tr("Press G for Ground view or T for the telescope. Select a point on the central map to place the observer, or tap the outer ocean to toggle land names. Space starts or pauses time. R resets the view and Esc closes the panel.")+"</p>")+
       ("<h3>"+tr("Sources")+"</h3>"+"<p>"+"<a href=\"https://artemjew.ru/antidelusion/flat-earth-dome-model/\" target=\"_blank\" rel=\"noopener\">"+tr("Dome model")+"</a>"+" · "+"<a href=\"https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App\" target=\"_blank\" rel=\"noopener\">"+"Walter Bislin"+"</a>"+"</p>")+
       ("<p>"+tr("Satellite data from NASA, GEBCO and VIIRS. Moon ·")+" "+"<a href=\"https://www.solarsystemscope.com/textures/\" target=\"_blank\" rel=\"noopener\">"+"Solar System Scope"+"</a>"+" (CC BY 4.0)."+"</p>");
@@ -913,6 +918,7 @@ fields.onclick=e=>{
   }
   if(cmd==='visit'&&Lookout.active())Lookout.exit();
   if(cmd==='telescope'){closePanel(false);Telescope.open();return}
+  if(cmd==='retry3d'){closePanel(false);retry3D();return}
   if(cmd==='descent'){descend();return}
   if(cmd==='central'){centralMap();closePanel(false);return}
   if(cmd==='refreshWx'){meteo.refresh();return}
@@ -1029,19 +1035,66 @@ window.addEventListener('resize',()=>{
 front.addEventListener('contextrestored',()=>{dirty=true});
 stars.addEventListener('contextrestored',()=>{starfield(stars);dirty=true});
 document.addEventListener('visibilitychange',()=>last=null);
-let startupId=0;
-async function start(recover=false,expand=false){
+let startupId=0,lastLoss=-Infinity;
+function resetScene(retry){
+  // The Three.js renderer and our native programs must share one live
+  // context. A fresh canvas also works when the driver never restores it.
+  ready=false;last=null;
+  cancelAnimationFrame(tickFrame);tickFrame=0;
+  activeDraw=refining=settling=fenceBlocked=false;
+  clearTimeout(settle);fadeDetail.cancel();
+  document.body.classList.remove('travelling');
+  pointers.clear();gesture=null;moved=false;
+  renderer?.districts?.stop();
+  renderer=null;gpu=false;
+  dem?.dispose();dem=null;heightAt=()=>0;atlas.clear();
+  $('#loading').hidden=false;
+  $('#loading').textContent=retry?tr("Restoring 3D…"):tr("Switching to lightweight mode…");
+  if(retry){
+    const c=earth.cloneNode(false);
+    c.width=c.height=1;
+    earth.replaceWith(c);earth=c;
+    presentation=canvasOutput?earth.getContext('2d'):null;
+    sceneCanvas=presentation?document.createElement('canvas'):earth;
+  }
+}
+function retry3D(){
+  if(gpu||!ready)return;
+  resetScene(true);
+  start('retry').catch(showLoadError);
+}
+function lostScene(event){
+  if(event.target!==sceneCanvas)return;
+  retireMapContext(sceneCanvas);
+  // Do not repeatedly rebuild a map the hardware cannot sustain.
+  const now=performance.now(),retry=now-lastLoss>60000;
+  lastLoss=now;
+  resetScene(retry);
+  start(retry?'retry':'cpu').catch(showLoadError);
+}
+function start(recover=false,expand=false){
   const id=++startupId;
-  const fallback=recover;
-  const small=fallback||innerWidth<700||navigator.deviceMemory<=4;
-  const pose=!fallback&&!expand&&location.hash.startsWith('#view=')&&parseStreetPose(location.hash.slice(6));
+  return loadScene(id,recover,expand).catch(error=>{
+    if(id===startupId)throw error;
+  });
+}
+async function loadScene(id,recover,expand){
+  if(recover){
+    // Let the recovery message paint before synchronous shader setup.
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    if(id!==startupId)return;
+  }
+  const fallback=recover==='cpu';
+  const small=!!recover||innerWidth<700||navigator.deviceMemory<=4;
+  const pose=!recover&&!expand&&location.hash.startsWith('#view=')&&parseStreetPose(location.hash.slice(6));
   // Outside the bundled city centres the terrain is the only offline ground.
   let quick;
   if(pose&&CityGeo.bundled(pose.lat,pose.lon)){
     try{quick=startStreetLayer(sceneCanvas)}catch(error){console.warn(error)}
   }
+  if(!expand&&!fallback)sceneCanvas.addEventListener('webglcontextlost',lostScene,{once:true});
   const loading=quick?{}:loadSurfaceImages(small,!fallback);
-  const drawing=quick||(fallback?null:createSurface(sceneCanvas,loading).catch(error=>{console.warn(error);return null}));
+  const drawing=quick||(fallback?null:createSurface(sceneCanvas,loading,!!recover).catch(error=>{console.warn(error);return null}));
   let [images,initial]=await Promise.all([loading,drawing]);
   // A context loss during the transition from a direct street link may
   // have started a replacement renderer on another canvas.
@@ -1063,12 +1116,14 @@ async function start(recover=false,expand=false){
       images=await loadSurfaceImages(true,false);
       if(id!==startupId){for(const image of Object.values(images))image.close?.();return}
     }
+    sceneCanvas.removeEventListener('webglcontextlost',lostScene);
     const c=earth.cloneNode(false);earth.replaceWith(c);earth=c;
     presentation=null;sceneCanvas=earth;
     const compact=innerWidth<700||navigator.deviceMemory<=4;
     [images.hive,images.ledge]=await Promise.all([
-      hiveImage('hive',1024),hiveImage('ledge',compact?512:1024).catch(()=>null)
+      hiveImage('hive',1024).catch(()=>null),hiveImage('ledge',compact?512:1024).catch(()=>null)
     ]);
+    if(id!==startupId){for(const image of Object.values(images))image?.close?.();return}
     renderer=createFallback(earth,images);
     earth.addEventListener('contextrestored',()=>{dirty=true});
   }
@@ -1078,25 +1133,18 @@ async function start(recover=false,expand=false){
     img?.close?.();delete images[key];
   }
   if(id!==startupId)return;
-  if(gpu&&!expand)sceneCanvas.addEventListener('webglcontextlost',e=>{
-    refining=settling=fenceBlocked=false;clearTimeout(settle);fadeDetail.cancel();
-    e.preventDefault();ready=false;gpu=false;renderer?.districts?.stop();renderer=null;
-    dem?.dispose();atlas.clear();dem=null;heightAt=()=>0;
-    $('#loading').hidden=false;
-    $('#loading').textContent=tr("Switching to lightweight mode…");
-    activeDraw=false;document.body.classList.remove('travelling');
-    start(true).catch(showLoadError);
-  },{once:true});
   // Street links, terrain expansion and context recovery share one loader.
   // It waits for the first paint before fetching or unpacking weather data.
   weatherStartup??=startLocalWeather(meteo,()=>o.live);
-  if(recover){
+  if(recover&&atlasBoot.readyMs!=null){
     cam.zoom=Math.min(cam.zoom,maxZoom());goal.zoom=Math.min(goal.zoom,maxZoom());
+    pacing.begin(true);
     resize();renderer.setWeather?.(meteo);dirty=true;render();
+    if(id!==startupId)return;
     ready=true;$('#loading').hidden=true;
     if(active)updatePanel();
-    notice(tr("2D map · WebGL unavailable"));
-    requestAnimationFrame(tick);return;
+    if(!gpu)notice(tr("2D map · WebGL unavailable"));
+    nextTick();return;
   }
   resize();
   if(location.hash==='#antarctica'){visitIce();cam={...goal}}
@@ -1129,18 +1177,19 @@ async function start(recover=false,expand=false){
     };
     const hiveButton=$('[data-mode="hive"]');
     hiveButton.onpointerenter=hiveButton.onfocus=prewarm;
-    if(o.hive&&gpu&&!(navigator.deviceMemory<=2))setTimeout(()=>schedule(prewarm),450);
+    if(o.hive&&gpu&&!small)setTimeout(()=>schedule(prewarm),450);
   }
   renderer.setWeather?.(meteo);
   pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
   settleResolution();resolution();
   setSpeed(speed);play(playing);clock();render();
+  if(id!==startupId)return;
   ready=true;$('#loading').hidden=true;markAtlasReady();
   if(location.hash==='#about'||location.hash==='#support')showPanel('help');
   if(location.hash==='#stars')Telescope.open();
   if(location.hash==='#ground')Lookout.open('ground');
   if(location.hash==='#orloj'){o.lat=50.08696;o.lon=14.42076;Lookout.open('clock')}
-  requestAnimationFrame(tick);
+  nextTick();
 }
 function showLoadError(e){
   console.error(e);$('#loading').innerHTML=(tr("Map failed to load.")+"<button class=\"glass\" onclick=\"location.reload()\">"+tr("Retry")+"</button>");

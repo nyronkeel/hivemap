@@ -23,7 +23,11 @@ Hive Map combines historical cartography with satellite imagery, street data and
 
 ### Controls and languages
 
-Drag to explore, scroll or pinch to zoom, and hold **Shift** while dragging to rotate or tilt. Use **Space** to play or pause time, **G** for ground view, **T** for the telescope and **R** to reset the camera. The information panel contains more controls.
+The map uses the same controls at every zoom level.
+
+- **Touch** — Drag with one finger to pan. Pinch to zoom, twist two fingers to rotate, or slide both up or down to tilt.
+- **Mouse** — Drag with the left button to pan and scroll to zoom. Drag with the right button or hold **Shift** while dragging to rotate and tilt.
+- **Keyboard** — Use **W, A, S, D** to move, the arrow keys to rotate and tilt, and **+** and **−** to zoom. Press **Space** to play or pause time, **G** for ground view, **T** for the telescope and **R** to reset the camera.
 
 The interface starts in English. Choose a language in **Settings** or open a link below. The language selector saves your preference in the browser.
 

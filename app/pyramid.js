@@ -10,7 +10,8 @@ function createPyramid(invalidate, options) {
     // file finishing after a camera move cannot complete a newer request.
     window.terrainData = (id, uri) => document.currentScript?.atlasTile?.(id, uri);
   }
-  const small = typeof navigator !== 'undefined' && navigator.deviceMemory <= 4;
+  const small = typeof navigator !== 'undefined' && navigator.deviceMemory <= 4 ||
+    typeof innerWidth !== 'undefined' && innerWidth < 700;
   const capacity = Math.floor((small ? 24 : 40) * 1024 ** 2 / (4 * (size + 2 * pad) ** 2));
   const budget = Math.floor(capacity * 0.63);
   // Keep failed IDs separate. A missing branch must not evict its last

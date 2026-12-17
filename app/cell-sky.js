@@ -132,19 +132,25 @@ function orbitPoint(body,angle,o,heights){
   }
   return [x,y,height];
 }
-// Evaluate the clearance of a projected light ray from the central
-// hemisphere. Stop at sea level so the unlit lower half of the projected
-// ellipsoid never hides the near shore. Fade whole sprites, including
-// the halo, without changing their positions or their local irradiance.
+// Decorative lights leave the central chart clear all the way to sea
+// level. For orbiting discs only the segment from eye to source can
+// intersect the dome. The rest of the ray is behind the source.
 function skyClearance(v,o){
   const f=v.flight,r=f.ratio*Math.max(1,o.radius*.01),h=f.ratio*o.domeKm/MODEL_RADIUS_KM;
   const x=f.ex*f.ratio/r,y=f.ey*f.ratio/r,z=(f.z+f.D*v.s)*f.ratio/h;
   const labelSpace=o.labels&&f.R?ease01((v.zoom-.56)/.16)*Math.min(.48,72/f.R):0;
-  return (u,w,a)=>{
+  return (u,w,a,disc=false)=>{
     const dx=u/r-x,dy=w/r-y,dz=a/h-z;
-    const t=clamp(-(x*dx+y*dy+z*dz)/Math.max(1e-8,dx*dx+dy*dy+dz*dz),0,dz<0?-z/dz:Infinity);
+    const length2=Math.max(1e-8,dx*dx+dy*dy+dz*dz);
+    const nearest=-(x*dx+y*dy+z*dz)/length2;
+    const t=clamp(nearest,0,disc?1:dz<0?-z/dz:Infinity);
     const distance=Math.hypot(x+t*dx,y+t*dy,z+t*dz);
-    return ease01((distance-1.19-labelSpace)/.39);
+    const background=ease01((distance-1.19-labelSpace)/.39);
+    if(!disc||nearest<=1)return background;
+    // Ease out of the label margin as the body moves in front, using
+    // depth in dome radii so zooming cannot change the transition.
+    const front=ease01((nearest-1)*Math.sqrt(length2)/.39);
+    return background+(ease01((distance-1)/.19)-background)*front;
   };
 }
 // Homogeneous differences keep the light bearing continuous even when
@@ -225,7 +231,7 @@ function updateCellSkies(state,v,o,sky,visible){
           bearing=skyBearing(v,source,[u,w,z]);
         }
         point(u,w,z,lunar?-1:1,body.size*(lunar?moonRadius:sunRadius),
-          amount*clearance(u,w,z),phase,lunar?bearing:intensity);
+          amount*clearance(u,w,z,true),phase,lunar?bearing:intensity);
       }
     }
     if(!inView||pinpricks<.003)continue;

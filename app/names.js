@@ -11,7 +11,7 @@ function drawCountries(ctx,v,o,highlight){
   const dpr=Math.min(Math.abs(ctx.getTransform().a)||1,Math.sqrt(2350000/(width*height)));
   const w=Math.max(1,Math.round(width*dpr)),h=Math.max(1,Math.round(height*dpr));
   const t=highlight?1:Math.min(1,(v.r-1000)/350);
-  if(gpu&&o.moving){
+  if(o.moving){
     // Every camera pose would invalidate the full transparent overlay.
     // Use the existing foreground canvas for labels during the flight.
     if(o.names){
