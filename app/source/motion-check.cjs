@@ -37,6 +37,23 @@ assert(!pending&&cover.removed);
 delete global.requestAnimationFrame;delete global.cancelAnimationFrame;
 const reducedFade=Function('reduced',read('pacing')+'\nreturn detailFade()')(true);
 reducedFade.hold(frame);reducedFade.reveal();
+// A delayed fence may still be pending on the next animation frame.
+// Keep input responsive without letting submissions grow unbounded.
+{
+  const draw={},freed=[],gl={
+    drawingBufferWidth:1152,drawingBufferHeight:576,TIMEOUT_EXPIRED:1,
+    fenceSync:()=>({ready:false}),clientWaitSync:f=>f.ready?0:1,deleteSync:f=>freed.push(f)
+  };
+  const make=Function('activeDraw',read('shader')+';return mapFrameQueue')(true);
+  const queue=make(gl,draw);
+  queue.finish();
+  assert(!draw.busy()&&draw.busy(true));
+  const ready=draw.lastFrameReady();
+  queue.finish();assert(draw.busy()&&!ready());
+  queue.release();assert(!draw.busy()&&ready()&&freed.length===2);
+  const compact=make(gl,draw,true);
+  compact.finish();assert(draw.busy());compact.release();
+}
 const p=framePacer();
 p.begin(true);
 for(let i=0;i<180;i++)p.update(70,false);
@@ -57,6 +74,19 @@ for(const duration of [24,60,180]){
   assert.equal(motion.pixels,320000);
   for(let i=0;i<6;i++)motion.update(50,true);
   assert(motion.pixels<320000);
+}
+{
+  const budget=framePacer();
+  budget.begin(true);
+  const terrain=budget.pixels;
+  for(let i=0;i<80;i++){
+    assert(!budget.streetOnly(true));
+    budget.update(16,false);
+  }
+  assert(budget.pixels>terrain);
+  assert(budget.streetOnly(false));
+  assert.equal(budget.pixels,terrain);
+  assert(!budget.streetOnly(false));
 }
 for(const n of [1,6,7,8,24,64,128]){
   const {indices,vertices}=basinGrid(n),seen=new Set();
@@ -99,4 +129,43 @@ for(let i=0;i<4;i+=2){
 const stalled=framePacer();
 for(let i=0;i<10;i++)stalled.update(600,true);
 assert(stalled.pixels<950000);
-console.log('OK — cancellable resolution fade, paused Canvas refinement, reduced motion, pressure and basin coverage');
+// Run the actual clock and resolution code with deterministic GPU fences.
+// The first free RAF matters, including on a slow 5 Hz clock.
+const run=Function('framePacer','detailFade',[
+  app.slice(app.indexOf('let tickFrame='),app.indexOf('let layout;')),
+  app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
+  `
+  const gpu=true,ready=true,reduced=true,innerWidth=3840,innerHeight=2160;
+  const dpr=Math.sqrt(2950000/(innerWidth*innerHeight)),cam={zoom:1},earth={},pointers=new Set();
+  const o={quality:1,wind:100},idle=()=>false,document={body:{classList:{toggle:idle}}};
+  const Telescope={active:idle},Lookout=Telescope,clock=idle,requestAnimationFrame=idle;
+  const seeking=false,realtime=false,moved=false,advanceCamera=idle;
+  let playing=true,speed=7200,time=0,elapsed=0,mistClock=0,last=0,dirty=true;
+  let blocked=false,move=true,timer;
+  const cameraMoving=()=>move,renderer={busy:()=>blocked};
+  const setTime=t=>{time=t;dirty=true},render=()=>{dirty=false};
+  const setTimeout=cb=>timer=cb,clearTimeout=()=>{timer=null};
+  return {
+    step(t,busy=false){blocked=busy;tick(t)},
+    release(){move=false;dirty=true},slow(){speed=1},pause(){playing=false;dirty=true},
+    get pixels(){return earth.width*earth.height},get preview(){return o.playbackPreview},
+    get pending(){return timer}
+  };
+  `
+].join('\n'))(framePacer,detailFade);
+let t=100;
+run.step(t);
+for(let i=0;i<15;i++)run.step(t+=60);
+const endOfDrag=run.pixels;
+run.release();run.step(t+=34);
+assert(!run.pending&&run.preview);
+assert.equal(run.pixels,endOfDrag,'releasing the camera must not jump to full DPR');
+run.slow();
+for(let i=1;i<=200*12;i++)run.step(t+=1000/60,i%12===1);
+assert(!run.preview&&Math.abs(run.pixels-2950000)<4000,'idle headroom restores full quality on 4K');
+for(let i=0;i<24;i++){run.step(t+=90,true);run.step(t+=120)}
+assert(run.preview&&run.pixels<endOfDrag*2,'playback still responds to sustained GPU pressure');
+run.pause();run.step(t+=17);assert(run.pending);
+run.pending();run.step(t+=17);
+assert(!run.preview&&Math.abs(run.pixels-2950000)<4000,'a paused view restores full detail');
+console.log('OK — motion, GPU pacing during playback, paused GL and Canvas refinement, fade and basin coverage');

@@ -42,7 +42,9 @@ function createAtlas(invalidate){
   }
   const pyramid=createPyramid(refresh);
   const [ring,hive]=outerTiles(OUTER_RATIO,Hive.span).map(options=>createPyramid(refresh,options));
-  const buffer=layer(1,1);
+  // This canvas is a texture upload source. Keep its pixels CPU-readable
+  // so drawing tile boundaries need not wait for the previous GL frame.
+  const buffer=layer(1,1,true);
   buffer.canvas.addEventListener('contextrestored',()=>refresh());
   let destination='';
   function prefetch(v){

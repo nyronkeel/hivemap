@@ -19,9 +19,36 @@ const shader=read('cavern').split('shader(gl.VERTEX_SHADER,')[1].split('shader(g
 assert.match(shader,/q\.y\*eye\.z-p\.z\*eye\.w/);
 assert.match(shader,/q\.y\*eye\.w\+p\.z\*eye\.z/);
 const {passage}=Hive;
-assert(passage.clear<passage.edge&&passage.edge<Math.min(...Hive.perimeter));
-for(const zoom of [.022,.038,.067,.095])assert.equal(passage.inside(zoom),0);
-for(const zoom of [.224,passage.overlay,.51,.84])assert.equal(passage.inside(zoom),1);
+assert(passage.clear<Math.min(...Hive.perimeter));
+// Check the two bounds of the collision envelope against the actual mesh.
+for(let i=0;i<rock.vertices.length;i+=8){
+  const [x,y,z]=rock.vertices.subarray(i,i+3);
+  assert(Math.hypot(x,y)>6.6&&z<4.35);
+}
+const flightAt=Function('innerWidth','innerHeight',read('scene')+'\n'+read('flight')+`
+  const o={terrain:0,hive:true,outer:true},gpu=true,tiled=()=>true;
+  return viewFrame;
+`);
+for(const [width,height,base] of [[375,812,174],[1280,720,310],[1920,600,236]]){
+  const view=flightAt(width,height),ratio=123/448;
+  for(const tilt of [23,44,90])for(const offset of [0,5.8,-7.5]){
+    const a=tilt*Math.PI/180;
+    let last;
+    for(let i=0;i<=4800;i++){
+      const zoom=.067*Math.exp(i/4800*Math.log(6/.067));
+      if(offset&&zoom>.84)break;
+      const pose={zoom,yaw:90,tx:offset/ratio,ty:0};
+      const {flight:f,s,c}=view(pose,base,ratio,width/2,height/2,Math.sin(a),Math.cos(a));
+      const r=Math.hypot(f.ex,f.ey)*ratio,h=(f.z+f.D*s)*ratio;
+      assert(Math.abs(s*s+c*c-1)<1e-10);
+      if(r>=6.6&&zoom<=.84)assert(h>4.7,'eye below the crest');
+      if(last)assert(Math.hypot(r-last.r,h-last.h)<.009*ratio*f.D,'discontinuous approach');
+      if(tilt<90&&!offset&&zoom>=.224&&zoom<.225)assert(r<5.1&&h<4,'missed the basin');
+      if(last&&!offset)assert(f.D<=last.D+1e-8,'reversed dolly');
+      last={r,h,D:f.D};
+    }
+  }
+}
 // Cover the extreme sizes of the dome, any point on the elliptical cap,
 // and the full range of orbital angles at the lowest permitted hive tilt.
 for(const tilt of [23,26,44,54,90]){
@@ -66,15 +93,16 @@ console.log('Distant mesh, cache hits, invalidation and motion OK');
 // A single ray must agree for WebGL depth, 2D chart positions, and input
 // even at fractional render scale, with a non-central target.
 const library=Function(read('scene')+'\n'+read('flight')+`
-  const o={terrain:0},gpu=true,tiled=()=>true,innerWidth=960,innerHeight=600;
+  const o={terrain:0,hive:true,outer:true},gpu=true,tiled=()=>true,innerWidth=960,innerHeight=600;
   return {viewFrame,projectXY,screenToDisk};
 `)();
 let poses=0;
 const ratio=123/448;
-for(const zoom of [.022,.038,.067,.095,.224,.32,.51,1]){
+for(const zoom of [.022,.038,.067,.095,.16,.18,.20,.224,.32,.51,1]){
   for(const yaw of [-133,-26,0,45,103])for(const tilt of [7,23,26,54,90]){
-    const t=tilt*Math.PI/180,s=Math.sin(t),c=Math.cos(t);
-    const wide=library.viewFrame({zoom,yaw,tx:.19,ty:-.08},247,ratio,480,306,s,c);
+    const t=tilt*Math.PI/180;
+    const wide=library.viewFrame({zoom,yaw,tx:.19,ty:-.08},247,ratio,480,306,Math.sin(t),Math.cos(t));
+    const {s,c}=wide;
     const v={...wide,r:wide.flight.R};
     assert(Number.isFinite(v.flight.D)&&v.flight.D>0);
     const ca=Math.cos(v.a),sa=Math.sin(v.a);
@@ -132,6 +160,20 @@ for(const [i,[x,y]] of shore.entries()){
 assert(Math.hypot(cx,cy)/(3*area2)<.09,'camera no longer near the middle');
 const land=new Int32Array(6),ocean=new Int32Array(6);
 const storm=Hive.storm;
+// Follow a band for a quarter turn in both time directions. Canvas rotates
+// the image, while the shader rotates the incoming sample coordinates.
+const sky=Function('Hive',read('skyvolume')+';return skyVolumeGLSL')(Hive);
+const twist=Function('radius','air','TAU','log','return '+sky.match(/float twist=([^;]+)/)[1]);
+const rotation=read('fallback').match(/ctx\.translate\(cx,cy\);ctx\.rotate\(([^)]+)\)/)[1];
+const paintAngle=Function('o','tau','turns','return '+rotation);
+for(const direction of [-1,1]){
+  const shift=direction/52,angle=paintAngle({cloudShift:shift},2*Math.PI,storm.turns);
+  assert(Math.abs(angle-direction*Math.PI/2)<1e-8,'storm rotation or speed changed');
+  for(const r of [.12,.4,.92]){
+    const sample=x=>twist(r,{x},2*Math.PI,Math.log);
+    assert(Math.abs(angle+sample(shift)-sample(0))<1e-8,'storm phase differs between renderers');
+  }
+}
 let dryDistance=Infinity;
 for(let y=-810;y<=810;y++)for(let x=-810;x<=810;x++){
   const u=x/512,v=y/512,r2=u*u+v*v;

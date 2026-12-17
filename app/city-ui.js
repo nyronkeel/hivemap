@@ -132,7 +132,8 @@ function cityHud(v){
   const s=scene.stats();
   const issue={offline:tr("Outside offline coverage"),network:tr("Can’t connect to map"),timeout:tr("Server didn’t respond"),limited:tr("Request limit reached"),missing:tr("No data for this area"),decode:tr("Data error")};
   const msg=s.errors&&!s.ready?(issue[s.issue]||(o.cityOnline?tr("No data for this area"):tr("Outside offline coverage"))):s.errors+s.ready<9?(tr("Sections")+" ")+s.ready+' / 9':
-    s.errors&&o.cityOnline?tr("Part of this area is unavailable"):s.demError&&o.cityOnline?tr("No local terrain"):
+    s.errors&&s.issue==='offline'?tr("Partial offline coverage"):
+    s.errors?tr("Part of this area is unavailable"):s.demError&&o.cityOnline?tr("No local terrain"):
     a.weather&&o.clouds?(a.weather.time===null?tr("Simulated clouds"):tr("GFS clouds ·"))+' '+Math.round(a.weather.cloud)+'%':'';
   if($('#cityState').textContent!==msg)$('#cityState').textContent=msg;
   $('#cityRetry').hidden=!o.cityOnline||!(s.errors||s.demError);

@@ -13,9 +13,9 @@ const create=Function('innerWidth','innerHeight','reduced',[
     const getView=c=>viewFrame(c,220,OUTER_RATIO,innerWidth/2,innerHeight/2,
       Math.sin(c.tilt*RAD),Math.cos(c.tilt*RAD));
     const cam={tx:7,ty:-6,yaw:858,tilt:70,zoom:.26},goal={...cam};
-    const stage={setPointerCapture(){}},$=()=>({}),v=true,mode='hive';
+    const closePanel=()=>{},stage={setPointerCapture(){}},$=()=>({}),v=true,mode='hive';
     let dirty=false;
-  `,input,'return {cam,goal,stage,zoom,pan,turn,constrain,advanceCamera,cameraMoving,startingTilt,nearestYaw}'
+  `,input,'return {cam,goal,stage,zoom,pan,turn,descend,landHere,hiveVisibility,getView,constrain,advanceCamera,cameraMoving,startingTilt,nearestYaw}'
 ].join('\n'));
 const near=(x,y)=>assert(Math.abs(x-y)<1e-8,x+' != '+y);
 const offset=c=>Math.hypot(c.tx,c.ty);
@@ -26,6 +26,25 @@ for(const [w,h] of [[960,600],[375,667]]){
     Object.assign(map.goal,{zoom:.26,tx:x*448/123,ty:y*448/123});
     map.constrain();
     near(map.goal.tx,x*448/123);near(map.goal.ty,y*448/123);
+  }
+  // Descending from an outer bay must bring the eye through the opening.
+  for(const action of ['descend','landHere']){
+    const trip=create(w,h,false);
+    Object.assign(trip.cam,{tx:0,ty:5.5*448/123,zoom:.26,yaw:0,tilt:23});
+    Object.assign(trip.goal,trip.cam);
+    trip[action]();
+    let alpha=1;
+    for(let i=0;i<240&&trip.cameraMoving();i++){
+      trip.advanceCamera(1/60);
+      const view=trip.getView(trip.cam),f=view.flight;
+      view.zoom=trip.cam.zoom;
+      const weight=trip.hiveVisibility(view);
+      assert(Math.abs(weight-alpha)<.16,'abrupt change at handover');
+      if(Math.hypot(f.ex,f.ey)*f.ratio>=6.6)near(weight,1);
+      alpha=weight;
+    }
+    near(alpha,0);
+    assert(Math.hypot(trip.goal.tx,trip.goal.ty)*123/448<=1.041);
   }
   // One coarse wheel movement and 48 tiny trackpad movements agree.
   const scale=.475/.26;
@@ -77,6 +96,31 @@ for(const [w,h] of [[960,600],[375,667]]){
   Object.assign(cross.goal,{tx:cross.cam.tx-.000003});
   cross.advanceCamera(1/30);
   assert.equal(cross.cam.zoom,33554432,'a 60 m street drag stays at ground level');
+  // At shallow pitch the projected drag can span many screen widths.
+  // Neither the drag nor the easing after release should start a flight.
+  for(const [dx,dy] of [[240,0],[150,70]]){
+    const map=create(w,h,false),z=16000000;
+    Object.assign(map.cam,{tx:.112,ty:.195,tilt:5,yaw:21,zoom:z});
+    Object.assign(map.goal,map.cam);
+    const point=i=>({button:0,pointerId:1,clientX:50+dx*i/6,clientY:200+dy*i/6});
+    map.stage.onpointerdown(point(0));
+    for(let i=1;i<=6;i++){
+      map.stage.onpointermove(point(i));
+      map.advanceCamera(1/60);
+      assert.equal(map.cam.zoom,z,'city drag changed zoom');
+    }
+    map.stage.onpointercancel(point(6));
+    assert(map.cameraMoving()&&map.cam.tx!==.112);
+    for(let i=0;i<180&&map.cameraMoving();i++){
+      map.advanceCamera(1/60);
+      assert.equal(map.cam.zoom,z,'city drag changed zoom after release');
+    }
+    assert(!map.cameraMoving());
+    map.pan(20,0);
+    map.goal.tx+=1;
+    map.advanceCamera(1/60);
+    assert(map.cam.zoom<z,'a new destination must still trigger a flight');
+  }
   const descent=create(w,h,false);
   Object.assign(descent.cam,{tx:0,ty:0,zoom:.022,tilt:54});
   Object.assign(descent.goal,descent.cam,{zoom:33554432,tilt:4});

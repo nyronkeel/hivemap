@@ -300,18 +300,6 @@ const Hive=(()=>{
         Y-(dy*v.s+high*v.c)*r<=(h+2-oy)*(oy<=h+2?maxW:minW);
     };
   }
-  function viewportInside(v,w,h,L,radius){
-    for(const sy of [0,h]){
-      const py=(sy-L[1])*L[2],den=v.s+py*v.c;
-      if(den<=0)return false;
-      const y=((sy-v.y)/v.r+py*L[3])/den;
-      for(const sx of [0,w]){
-        const x=(sx-v.x)/v.r-(sx-L[0])*L[2]*(v.c*y-L[3]);
-        if(x*x+y*y>=radius*radius)return false;
-      }
-    }
-    return true;
-  }
   const lensGLSL=`
     uniform vec4 lens;
     vec4 hiveClip(vec2 px,float axial,vec2 size,float radius){
@@ -332,24 +320,15 @@ const Hive=(()=>{
       vec2 q=(lens.xy-origin.xy+(screenPx-lens.xy)*w)/origin.z;
       return vec3(q.x,q.y*sc.x+axial*sc.y,axial*sc.x-q.y*sc.y);
     }`;
-  // The camera crosses the foreground before the chart overlay
-  // appears. Keep the clear footprint inside the raised outer shelf, even
-  // when looking across the basin at the minimum elevation of 23 degrees.
-  const passage={
-    clear:4.7, edge:5.85, overlay:.34,
-    inside(zoom){
-      // The inside preset rests at .224. Finish the cutaway just before
-      // it settles, so a nearly transparent lip cannot mask the glass.
-      const t=Math.max(0,Math.min(1,(zoom-.158)/.057));
-      return t*t*(3-2*t);
-    }
-  };
+  // The chart overlay only covers the inner basin.
+  const passage={clear:4.7,overlay:.34};
   // Crossfade in source coordinates, before either renderer bends the rings.
   const ringBlend=Object.freeze({start:.745,end:.812});
   // The entire spiral, including its cirrus, fits the strait in bays.webp.
-  const storm={x:.625,y:.705,radius:.155};
+  // Clockwise turns per cloud drift cycle in the map's Y-down coordinates.
+  const storm={x:.625,y:.705,radius:.155,turns:13};
   return {cells,span,sites,nearest,offset,slope,lift,crest,firstRadius,secondRadius,centralRims,chartRadius,
     unbend,perimeter,wall,cliff,passage,storm,ringBlend,
-    lens,lensGLSL,frustum,viewportInside};
+    lens,lensGLSL,frustum};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=Hive;

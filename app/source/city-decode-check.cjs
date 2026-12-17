@@ -46,6 +46,23 @@ assert.equal(sample.roads.length,1);assert.equal(sample.roads[0].bridge,true);
 assert.equal(sample.roads[0].width,6);
 assert.deepEqual(decode(tile.buffer,14,0,0),sample);
 assert.deepEqual(decode(new Uint8Array(),14,0,0).buildings,[]);
+// Only a neighbouring wing with a shared wall corroborates an omitted
+// main building. A tower inside a courtyard must not fill that courtyard.
+const wing=[[24,0],[32,0],[32,24],[24,24]];
+const tower=[[6,6],[9,6],[9,9],[6,9]];
+function hasMainBlock(neighbour,rings=[outer],existing=false){
+  const part=(n,paths,...tags)=>bytes(2,8,n,...bytes(2,...tags),24,3,...bytes(4,...geom(paths)));
+  const input=bytes(3,...string(1,'building'),...part(1,rings,0,0,2,3),
+    ...part(2,[tower],0,1,1,2),...part(3,[neighbour],0,0),
+    ...(existing?part(4,[tower],0,0):[]),
+    ...string(3,'render_height'),...string(3,'render_min_height'),...string(3,'hide_3d'),
+    ...[33,44,32].flatMap(h=>bytes(4,40,h)),...bytes(4,56,1),40,32,120,2);
+  return decode(Uint8Array.from(input),14,0,0).buildings.some(b=>b.id===1);
+}
+assert(hasMainBlock(wing));
+assert(!hasMainBlock(next));
+assert(!hasMainBlock(wing,[outer,inner]));
+assert(!hasMainBlock(wing,[outer],true));
 // Only marine polygons are cutouts. A large lake can also span an
 // entire tile, and a river or harbour may occupy the same coast tile.
 const classes=['ocean','sea','lake','river','pond','reservoir','swimming_pool'];

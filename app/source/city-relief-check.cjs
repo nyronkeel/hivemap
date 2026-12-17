@@ -182,6 +182,41 @@ async function test(){
   assert.deepEqual(diagonals.get('1/1'),[0,1,1,1],'feather the missing northwest corner');
   assert.deepEqual(neighbors.get('1/1'),[1,1,1,1]);
   creation.tiles.get('14/0/0').born=1;
+  // The nine ground-only tiles previously sent 40 grids for this turn.
+  Object.assign(pose.flight.street,{height:150,tilt:75*rad,focal:900});
+  let triangles=0;
+  for(let i=0;i<8;i++){
+    pose.a=i*45*rad;
+    chunks.clear();draw();assert(chunks.has('1/1'));
+    triangles+=chunks.size*grid.index.count/3;
+  }
+  assert(triangles<=24*grid.index.count/3,'skip tiles above and below the lens');
+  pose.a=0;
+  // The summit at (95,63) is visible above the horizon. Looking farther
+  // up hides the entire northern tile unless a tower crosses the bottom.
+  Object.assign(pose.flight.street,{height:75,tilt:-25*rad});
+  chunks.clear();draw();assert(chunks.has('1/0'));
+  pose.flight.street.tilt=-45*rad;
+  chunks.clear();draw();assert(!chunks.has('1/0'));
+  const north=creation.tiles.get('14/1/0');
+  north.counts.tallest=900;
+  chunks.clear();draw();assert(chunks.has('1/0'));
+  delete north.counts.tallest;
+  // Looking straight down, a tree rooted 8 m outside the centre can
+  // overlap the image. Moving away still leaves an off-screen caster.
+  options.terrain=0;
+  Object.assign(pose.flight.street,{height:15,tilt:90*rad});
+  pose.flight.ox=pose.flight.x=1.005;
+  chunks.clear();draw();assert(!chunks.has('0/1'));
+  const west=creation.tiles.get('14/0/1');
+  west.slot=1;west.counts.tallest=50;
+  accept(west,{pixels,mesh:new Float32Array(24),trees:new Float32Array([.9999,.5,23,.5])});
+  draw();assert(draws.get('districts').has(west.trees));
+  pose.flight.ox=pose.flight.x=1.1;
+  draws.clear();chunks.clear();draw(45);
+  assert(!chunks.has('0/1')&&draws.get('district-shadow').has(west.blocks));
+  discard(west);delete west.blocks;delete west.trees;delete west.counts.tallest;
+  options.terrain=100;pose.flight.ox=pose.flight.x=1.5;
   delete pose.flight.street;draw();assert(covers());assert.equal(weather[3],1);
   pose.flight.D=74/2e7;draw();assert(!covers());assert.equal(weather[3],.5);
   pose.flight.D=25/2e7;pose.flight.ox=1.94;

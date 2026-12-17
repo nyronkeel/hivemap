@@ -31,7 +31,8 @@ const skyVolumeGLSL = `
     vec2 d=(p-vec2(${Hive.storm.x},${Hive.storm.y}))*${1.32/Hive.storm.radius};
     float radius=length(d);
     if(radius>1.32)return 0.;
-    float twist=3.2*log(.22+radius)+air.x*TAU*13.;
+    // Sample the inverse rotation of the storm painted by Canvas.
+    float twist=3.2*log(.22+radius)-air.x*TAU*${Hive.storm.turns}.0;
     vec2 w=mat2(cos(twist),sin(twist),-sin(twist),cos(twist))*d;
     float turbulence=outerNoise(.44+.96*w)-.32;
     float cirrus=outerNoise(.43+3.46*w)-.32;

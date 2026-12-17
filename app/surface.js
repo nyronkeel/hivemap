@@ -30,7 +30,8 @@ async function createSurface(canvas, loadingImages, compact=false) {
     ${terrainMaterials}
     uniform highp sampler2D projectionMap;
     uniform vec4 camera, frustum, patchInfo;
-    uniform vec2 centerPx, solarFoot;
+    uniform vec2 centerPx;
+    uniform vec4 solarFoot;
     uniform int terrainSteps;
     uniform float terrainQuality;
     uniform highp sampler2D closeHeight, ridgeMap, hiveMap;
@@ -367,7 +368,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       col+=vec3(.055,.105,.17)*world.y*sat(horizon+.1)*(.35+f);
       return col;
     }
-    vec3 innerColor(vec2 plane,vec2 p,float r,float s,vec3 direction,float footprint,float hitHeight){
+    vec3 innerColor(vec2 plane,vec2 physical,vec2 p,float r,float s,vec3 direction,float footprint,float hitHeight){
       plane/=world.x;
       r/=world.x;
       vec2 raised=plane;
@@ -382,7 +383,13 @@ async function createSurface(canvas, loadingImages, compact=false) {
       float l=textureLod(heightMap,vec3(uv-vec2(.00052,.00048),0.),1.).r;
       float m=textureLod(heightMap,vec3(uv+vec2(.00052,.00048),0.),1.).r;
       float relief=clamp((l-m)*4.7+(detail-.5)*min(h*3.,.22),-.6,.8);
-      float alt=sin(lat)*sun.y+cos(lat)*sun.z*cos(lon-sun.x);
+      // Use physical coordinates before the ice and map UV warps. At
+      // local scale use the true solar altitude for dawn and dusk.
+      vec2 lightDir=physical-solarFoot.xy;
+      vec2 axes=vec2(dot(lightDir,solarFoot.zw),
+                     dot(lightDir,vec2(solarFoot.w,-solarFoot.z))*${daylightAspect});
+      float alt=max(-1.,1.-dot(axes,axes));
+      if(eye.w>0.)alt=mix(alt,sin(lat)*sun.y+cos(lat)*sun.z*cos(lon-sun.x),eye.w);
       float daylight=mix(1.,smoothstep(-.19,.25,alt),sun.w);
       float lit=mix(1.,.76+.40*sqrt(max(0.,alt)),sun.w);
       float pole=world.w*(1.-smoothstep(.046,.18,r));
@@ -392,7 +399,6 @@ async function createSurface(canvas, loadingImages, compact=false) {
       vec3 water=vec3(.018,.10,.235)+albedo*vec3(.9,1.27,1.14);
       water+=vec3(.012,.065,.09)*smoothstep(.05,.4,albedo.b-albedo.r);
       float ripple=noise(p/world.x*vec2(120.,210.))-.5;
-      vec2 lightDir=plane-solarFoot;
       float gleam=exp(-13.*dot(lightDir,lightDir))*smoothstep(.02,.42,alt)*(1.-frustum.y);
       water+=vec3(1.,.75,.41)*gleam*(.36+ripple*.23)*air.z;
       vec3 surface=mix(water,soil,land);
@@ -620,7 +626,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
           // A grazing ray spans many more waves per pixel than a vertical ray.
           float footprint=view.z*max(.001,abs(direction.z))*camera.w/max(1.e-8,rayT);
           if(ice<1.){
-            if(central)result=innerColor(plane,p,r,s,direction,footprint,origin.z+rayT*direction.z)*material.z;
+            if(central)result=innerColor(plane,physical,p,r,s,direction,footprint,origin.z+rayT*direction.z)*material.z;
             else result=beyond(p,q,r,direction,footprint);
           }
           if(ice>0.)result=mix(result,shelfColor(shelf.xy,shelf.z,direction,second)*material.z,ice);
@@ -673,7 +679,11 @@ async function createSurface(canvas, loadingImages, compact=false) {
   // full-resolution images until the base uploads release their bitmaps.
   let caps,cavern,basins,mist,ocean,neighbours,linked,failedAt=-Infinity;
   const skyPoints=createSkyPoints(gl,program,shaders);
-  if(location.hash==='#hive'){linked=linkHive();linked.catch(()=>{});}
+  // A continuous flight can leave no idle frame before the first rim.
+  // Overlap linking with startup on desktop. Textures still load on demand.
+  if(location.hash==='#hive'||o.hive&&o.outer&&!small){
+    linked=linkHive();linked.catch(()=>{linked=null});
+  }
   const chartCaps=createChartCaps(gl,program,shaders);
   const lightsInCell=createCellLights(gl,program,shaders);
   // Submit the city shaders alongside the map programs. A late link
@@ -952,22 +962,8 @@ async function createSurface(canvas, loadingImages, compact=false) {
     }
   };
   if(location.hash==='#hive')await draw.prepareHive(true);
-  // At reduced resolution allow one more pending fence for asynchronous drivers.
-  // This avoids waiting for the browser to report a fence on every single rAF.
-  const fences=[];
   draw.keepsFrame=!!gl.getContextAttributes()?.preserveDrawingBuffer;
-  function pending(){
-    while(fences.length){
-      if(gl.clientWaitSync(fences[0],0,0)===gl.TIMEOUT_EXPIRED)break;
-      gl.deleteSync(fences.shift());
-    }
-    return fences.length;
-  }
-  draw.busy=()=>pending()>=(compact?1:canvas.width*canvas.height<260000?3:2);
-  draw.lastFrameReady=()=>{
-    const fence=fences.at(-1);
-    return ()=>!fence||!fences.includes(fence)||gl.clientWaitSync(fence,0,0)!==gl.TIMEOUT_EXPIRED;
-  };
+  const queue=mapFrameQueue(gl,draw,compact);
   return draw;
   function draw(v,o,sky){
     beginMapFrame(gl,program);
@@ -976,7 +972,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
     const probe=draw.probe;
     probe?.poll();
     const scale=o.atlas?v.flight.scale:0;
-    if(districts.covers(v,o,scale)){
+    if(o.streetOnly){
       history.clear();
       // The street pass owns the horizon. Never trace the same street
       // through the globe-scale elevation map or allocate a grass pass.
@@ -1019,10 +1015,11 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(Math.floor(L[0])-span,Math.floor(canvas.height-L[1])-span,2*span+1,2*span+1);
     }
-    const fast=o.moving&&o.lowMotion;
+    const transitPass=o.moving||o.playbackPreview;
+    const fast=transitPass&&o.lowMotion;
     // At country scale, avoid enabling full cloud self-shadow and a
     // high-DPI terrain pass in the same frame on small devices.
-    const samples=o.volume?(fast?1:o.moving||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
+    const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
     const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4):0;
     function renderSurface({p,terrainQuality,locations,swell,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,homesLoc,strengthLoc},weight=1,depth=false){
@@ -1042,13 +1039,9 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.uniform4f(locations[3],o.clouds/100,glow,o.brightness/100,o.terrain/100);
       gl.uniform4f(locations[4],o.cloudShift,o.atmosphere/100,o.glint/100,o.outer&&o.expanded&&o.atlas?1:0);
       gl.uniform4f(locations[5],o.outer?OUTER_RATIO:1.,o.fog/100,o.grid?1:0,o.atlas?1:0);
-      // Same projection as scene.project(). Compute the subsolar point
-      // in the rotated plane once per pass, including ocean redistribution.
       if(locations[6]){
-        const adjusted=o.atlas;
-        const angle=(adjusted?Carto.forward(sky.sun.lat,sky.sun.lon):sky.sun.lon)*RAD-v.a;
-        const orbit=adjusted?Carto.radius(sky.sun.lat):(90-sky.sun.lat)/180;
-        gl.uniform2f(locations[6],orbit*Math.sin(angle),orbit*Math.cos(angle));
+        const {u,w,ax,ay}=daylightEllipse(sky.sun,o.atlas);
+        gl.uniform4f(locations[6],u,w,ax,ay);
       }
       const radius=v.r*(o.outer?OUTER_RATIO:1);
       const f=v.flight,near=ease01((Math.log2(f.scale)-4)/3);
@@ -1058,7 +1051,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.uniform4f(frustumLoc,f.gain,near,volume,loaded?o.hiveFade:0);
       gl.uniform2f(centerLoc,f.x0*canvas.width/innerWidth,f.y0*canvas.height/innerHeight);
       const height=(.011-.0075*volume)*o.cloudHeight/100;
-      gl.uniform1f(terrainQuality,o.moving||o.quality<.9?3:o.quality>1?8:5);
+      gl.uniform1f(terrainQuality,transitPass||o.quality<.9?3:o.quality>1?8:5);
       gl.uniform4f(met,o.airtime,height,samples,
           satWidth?Math.max(0,Math.log2(satWidth/(radius*3.1))-.6):-1);
       renderMapPass(gl,p,weight,depth);
@@ -1070,7 +1063,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.uniform4f(pass.uniforms.patchLoc,patch[0],patch[1],patch[2]*OUTER_RATIO,patch[3]);
     }
     if(mix<1){
-      if(o.moving){
+      if(transitPass){
         use(transit);renderSurface(transit.uniforms);gl.useProgram(program);
       }else renderSurface(mainUniforms);
     }
@@ -1085,12 +1078,9 @@ async function createSurface(canvas, loadingImages, compact=false) {
     if(isolated)gl.disable(gl.SCISSOR_TEST);
     if(inHive){
       if(probe?.skip!=='basins'){probe?.begin('basins');basins(v,o,dayTexture,patch,neighbours);probe?.end()}
+      // The fixed rock writes depth before the glass and the ocean pass.
+      if(probe?.skip!=='cavern'){probe?.begin('cavern');cavern(v,o);probe?.end()}
     }
-    // On entry composite the near rock *over* the glass, so fractional
-    // coverage cannot punch a hard depth cut through a transparent pane.
-    const stone=inHive&&probe?.skip!=='cavern';
-    const crossing=stone&&Hive.passage.inside(v.zoom)>0.;
-    if(stone){probe?.begin('cavern');cavern(v,o,true,crossing?1:0);probe?.end()}
     if(probe?.skip!=='domes'){
       probe?.begin('domes');
       if(inHive||o.homeSky&&!o.hive)skyPoints(v,neighbours,inHive);
@@ -1101,7 +1091,6 @@ async function createSurface(canvas, loadingImages, compact=false) {
       if(inHive)caps(v,o,reflect,neighbours);
       probe?.end();
     }
-    if(crossing){probe?.begin('cavern');cavern(v,o,true,2);probe?.end()}
   }
   function submit(){
     if(draw.probe?.skip!=='antialias'){
@@ -1109,11 +1098,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       antialias(dayTexture);
       draw.probe?.end();
     }
-    const fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
-    if(fence)fences.push(fence);
-    // The animation frame flushes WebGL on return. Avoid forcing a
-    // second submission after every frame on composited canvases.
-    if(!activeDraw)gl.flush();
+    queue.finish();
   };
 }
 

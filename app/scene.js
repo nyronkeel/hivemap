@@ -135,6 +135,24 @@ function orbitHeight(o,key,radius){
   const requested=o[key+'Km']/MODEL_RADIUS_KM;
   return Math.min(requested,.92*domeZ(o,radius));
 }
+// In the overview the pool of daylight follows the Sun in the plane of
+// the chart. The near end of its ellipse reaches the seasonal polar
+// circle, crossing the pole at the equinox. Leave longitude redistribution
+// to the terrain and to local solar altitude during the descent.
+const daylightAspect=.6;
+function daylightEllipse(sun,atlas){
+  const {lat,lon}=sun;
+  const angle=(atlas?Carto.forward(lat,lon):lon)*RAD;
+  const radius=atlas?Carto.radius(lat):(90-lat)/180;
+  const reach=atlas?radius+Math.sign(lat)*Carto.radius(90-Math.abs(lat)):.5;
+  const x=Math.sin(angle),y=Math.cos(angle);
+  return {u:x*radius,w:y*radius,ax:x/reach,ay:y/reach};
+}
+function daylightAt(x,y,{u,w,ax,ay}){
+  const dx=x-u,dy=y-w;
+  const along=dx*ax+dy*ay,across=(dx*ay-dy*ax)*daylightAspect;
+  return Math.max(-1,1-along*along-across*across);
+}
 function oval(ctx,x,y,r,s,style,line=1,start=0,end=TAU){
   ctx.beginPath();ctx.ellipse(x,y,r,r*s,0,start,end);
   ctx.lineWidth=line;ctx.strokeStyle=style;ctx.stroke();
