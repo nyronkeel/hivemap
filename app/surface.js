@@ -15,15 +15,10 @@ function terrainCamera(v){
 
 // Continuous orbit and perspective rays onto the map, surrounding continents and a continuous ice field.
 async function createSurface(canvas, loadingImages) {
-  // Keep the last complete image for the stationary fade. A browser can
-  // ignore the low-latency hint. Allow a normal swap chain on drivers
-  // that exhibit tearing with transparent overlays.
-  const direct=typeof location!=='undefined'&&!new URLSearchParams(location.search).has('sync');
-  const gl = canvas.getContext('webgl2', {alpha:true, antialias:false, depth:true, premultipliedAlpha:false,
-    desynchronized:direct,preserveDrawingBuffer:direct});
+  const gl=mapContext(canvas);
   if (!gl) return null;
   const shaders=createShaderBatch(gl);
-  const {program,shader}=shaders.begin('earth');
+  const earthPass=shaders.begin('earth'),{shader}=earthPass;
   const vertex=`#version 300 es
     void main() {
       vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
@@ -657,6 +652,7 @@ async function createSurface(canvas, loadingImages) {
   // Some drivers stall every GL command while a new program links, even
   // with KHR_parallel_shader_compile. At zero gain traceHeight exits early.
   shader(gl.FRAGMENT_SHADER,fragment);
+  const {program}=earthPass;
   const flight=shaders.begin('flight');
   flight.shader(gl.VERTEX_SHADER,vertex);
   flight.shader(gl.FRAGMENT_SHADER,fragment.replace('#version 300 es','#version 300 es\n#define TRANSIT_PASS'));
@@ -749,7 +745,7 @@ async function createSurface(canvas, loadingImages) {
   function viewUniforms(p){
     const loc=k=>gl.getUniformLocation(p,k);
     gl.uniform1i(loc('terrainSteps'),84);
-    return {terrainQuality:loc('terrainQuality'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight'].map(loc),
+    return {p,terrainQuality:loc('terrainQuality'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight'].map(loc),
       cameraLoc:loc('camera'),frustumLoc:loc('frustum'),centerLoc:loc('centerPx'),
       homesLoc:loc('homeSources[0]'),strengthLoc:loc('homeStrength'),
       fieldLoc:loc('groundFrame'),detailLoc:loc('groundDetail'),swell:loc('swell'),met:loc('met'),
@@ -973,7 +969,7 @@ async function createSurface(canvas, loadingImages) {
   };
   return draw;
   function draw(v,o,sky){
-    gl.viewport(0,0,canvas.width,canvas.height);
+    beginMapFrame(gl,program);
     // In the fully assembled hive the expensive Earth shader is needed
     // only under the central chart. The other meshes cover the approach.
     const probe=draw.probe;
@@ -1026,7 +1022,7 @@ async function createSurface(canvas, loadingImages) {
     const samples=o.volume?(fast?1:o.moving||o.quality<.9?3:o.quality>1?8:5):1;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
     const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4):0;
-    function renderSurface({terrainQuality,locations,swell,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,homesLoc,strengthLoc}){
+    function renderSurface({p,terrainQuality,locations,swell,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,homesLoc,strengthLoc},weight=1,depth=false){
       const lat=sky.sun.lat*Math.PI/180;
       gl.uniform1f(strengthLoc,o.homeSky?neighbours.strength:0);
       if(o.homeSky&&neighbours.strength)gl.uniform4fv(homesLoc,neighbours.central);
@@ -1062,7 +1058,7 @@ async function createSurface(canvas, loadingImages) {
       gl.uniform1f(terrainQuality,o.moving||o.quality<.9?3:o.quality>1?8:5);
       gl.uniform4f(met,o.airtime,height,samples,
           satWidth?Math.max(0,Math.log2(satWidth/(radius*3.1))-.6):-1);
-      gl.drawArrays(gl.TRIANGLES,0,3);
+      renderMapPass(gl,p,weight,depth);
     }
     probe?.begin('terrain');
     function use(pass){
@@ -1078,13 +1074,7 @@ async function createSurface(canvas, loadingImages) {
     const stems=(!districts.current()||!districts.stats().buildings)&&meadow.visible(v.flight,fields);
     if(mix>0){
       use(local);
-      if(mix<1){
-        gl.enable(gl.BLEND);gl.blendColor(0,0,0,mix);
-        gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA);
-      }
-      if(stems){gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.ALWAYS)}
-      renderSurface(local.uniforms);
-      if(mix<1)gl.disable(gl.BLEND);
+      renderSurface(local.uniforms,mix,stems);
       if(stems)meadow.draw(v,o,sky,patch,fields);
       else gl.useProgram(program);
     }

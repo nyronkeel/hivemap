@@ -1,75 +1,147 @@
 'use strict';
 
-// A batch belongs to one WebGL context. Submit all stages and programs before
-// asking the driver about any of them. Uniform lookups would also force a wait.
+// One renderer per drawing surface, shared by street links and the full map.
+// The camera for a screen pass covers one triangle. The shaders reconstruct
+// world rays from the shared flight pose, including its off-axis projection.
+const mapEngines=new WeakMap();
+function mapContext(canvas){
+  const gl=canvas.getContext('webgl2',{alpha:true,antialias:false,depth:true,
+    premultipliedAlpha:false,desynchronized:false,preserveDrawingBuffer:false});
+  if(!gl||mapEngines.has(gl))return gl;
+  const renderer=new THREE.WebGLRenderer({canvas,context:gl,alpha:true,premultipliedAlpha:false});
+  renderer.autoClear=false;
+  renderer.sortObjects=false;
+  renderer.resetState();
+  const scene=new THREE.Scene(),camera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  const triangle=new THREE.BufferGeometry();
+  triangle.setAttribute('position',new THREE.Float32BufferAttribute([-1,-1,0,3,-1,0,-1,3,0],3));
+  const mesh=new THREE.Mesh(triangle,null),points=new THREE.Points(triangle,null);
+  mesh.frustumCulled=points.frustumCulled=false;
+  points.visible=false;
+  scene.add(mesh,points);
+  mapEngines.set(gl,{renderer,scene,camera,triangle,mesh,points,materials:new Map()});
+  return gl;
+}
+
+// Packed terrain samplers, streamed city batches and the water depth target
+// share this context. Reset before selecting any pass-specific framebuffer.
+function beginMapFrame(gl,main){
+  const {renderer}=mapEngines.get(gl);
+  renderer.resetState();
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+  gl.useProgram(main);
+}
+function renderMapMesh(gl,geometry,material,object=mapEngines.get(gl).mesh){
+  const {renderer,scene,camera,mesh,points}=mapEngines.get(gl);
+  mesh.visible=object===mesh;
+  points.visible=object===points;
+  object.geometry=geometry;
+  object.material=material;
+  renderer.render(scene,camera);
+  renderer.state.buffers.depth.setTest(false);
+  renderer.state.buffers.depth.setFunc(THREE.LessDepth);
+  renderer.state.setBlending(THREE.NoBlending);
+  renderer.state.disable(gl.CULL_FACE);
+  renderer.state.setFlipSided(false);
+}
+function renderMapPoints(gl,geometry,material){
+  renderMapMesh(gl,geometry,material,mapEngines.get(gl).points);
+}
+// The sector worker already supplies contiguous index ranges in bytes.
+// Feed them directly to r187's multi-draw path (which also handles drivers
+// without the extension) without copying a second set of terrain indices.
+function renderMapBatch(gl,geometry,material,offsets,counts,runs){
+  const {mesh}=mapEngines.get(gl);
+  mesh.isBatchedMesh=true;
+  mesh._colorsTexture=null;
+  mesh._multiDrawStarts=offsets;
+  mesh._multiDrawCounts=counts;
+  mesh._multiDrawCount=runs;
+  try{renderMapMesh(gl,geometry,material)}
+  finally{
+    mesh.isBatchedMesh=false;
+    mesh._multiDrawStarts=mesh._multiDrawCounts=null;
+  }
+}
+function renderMapPass(gl,program,weight=1,depth=false){
+  const {materials,triangle}=mapEngines.get(gl);
+  const material=materials.get(program);
+  material.depthTest=material.depthWrite=depth;
+  material.depthFunc=depth?THREE.AlwaysDepth:THREE.LessDepth;
+  material.blending=weight<1?THREE.CustomBlending:THREE.NoBlending;
+  if(weight<1){
+    material.blendSrc=THREE.ConstantAlphaFactor;
+    material.blendDst=THREE.OneMinusConstantAlphaFactor;
+    material.blendAlpha=weight;
+  }
+  renderMapMesh(gl,triangle,material);
+}
+function releaseMapProgram(gl,program){
+  const {materials}=mapEngines.get(gl);
+  materials.get(program)?.dispose();
+  materials.delete(program);
+}
+
+// Submit every material before waiting for a link. In particular, do not
+// block on uniform lookups while other programs or images are still loading.
 function createShaderBatch(gl){
+  const {renderer,scene,camera,mesh,triangle,materials}=mapEngines.get(gl);
   const parallel=gl.getExtension('KHR_parallel_shader_compile');
-  const stages=new Map(),jobs=[],initializers=[];
+  const jobs=[],initializers=[];
   let promise;
-
-  function release(failed){
-    for(const {program,parts} of jobs){
-      if(failed)gl.deleteProgram(program);
-      else for(const stage of parts)gl.detachShader(program,stage);
-    }
-    for(const stage of stages.values())gl.deleteShader(stage);
-    stages.clear();
-    jobs.length=initializers.length=0;
-  }
-
-  function begin(name){
+  function begin(name,options={}){
     if(promise)throw Error('Shader batch already submitted');
-    const program=gl.createProgram(),parts=[];
-    if(!program){release(true);throw Error(name+': cannot create WebGL program')}
-    jobs.push({name,program,parts});
+    const job={name,shader};
+    jobs.push(job);
     function shader(type,source){
-      if(promise)throw Error('Shader batch already submitted');
-      // Screen-space passes can share exactly the same vertex stage.
-      const key=type+'\n'+source;
-      let stage=stages.get(key);
-      if(!stage){
-        stage=gl.createShader(type);
-        if(!stage){release(true);throw Error(name+': cannot create shader')}
-        stages.set(key,stage);
-        gl.shaderSource(stage,source);
-        gl.compileShader(stage);
-      }
-      gl.attachShader(program,stage);
-      parts.push(stage);
+      if(promise||job.material)throw Error('Shader already submitted');
+      const code=source.replace(/^#version 300 es\s*/,'');
+      if(type===gl.VERTEX_SHADER)job.vertexShader=code;
+      else job.fragmentShader=code;
+      if(!job.vertexShader||!job.fragmentShader)return;
+      const material=new THREE.RawShaderMaterial({
+        name:name.replace(/\W/g,'_'),glslVersion:THREE.GLSL3,
+        vertexShader:job.vertexShader,fragmentShader:job.fragmentShader,
+        depthTest:false,depthWrite:false,blending:THREE.NoBlending,
+        side:THREE.DoubleSide,forceSinglePass:true,toneMapped:false,...options
+      });
+      // A street preview can finish linking after expansion has started.
+      // Its disposal must never remove the new scene's program or uniforms.
+      material.customProgramCacheKey=()=>String(material.id);
+      mesh.visible=true;
+      mesh.geometry=triangle;
+      mesh.material=job.material=material;
+      renderer.compile(mesh,camera,scene);
+      // The pinned r187 renderer owns the program. Keep the native handle
+      // for fixed texture units, uniform blocks and multi-draw extensions.
+      job.program=renderer.properties.get(material).currentProgram.program;
+      materials.set(job.program,material);
     }
-    return {program,shader};
+    return job;
   }
-
   async function link(){
-    let failed=true;
     try{
-      for(const {program} of jobs)gl.linkProgram(program);
       gl.flush();
-      // Yield even on the synchronous fallback, giving decoding and the
-      // geometry worker a chance to start before a blocking LINK_STATUS.
       const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       await pause(0);
-      if(parallel){
-        for(const {program} of jobs){
-          while(!gl.getProgramParameter(program,parallel.COMPLETION_STATUS_KHR)){
-            if(gl.isContextLost())throw Error('WebGL context lost during linking');
-            await pause(12);
-          }
+      for(const {name,program} of jobs){
+        while(parallel&&!gl.getProgramParameter(program,parallel.COMPLETION_STATUS_KHR)){
+          if(gl.isContextLost())throw Error('WebGL context lost during linking');
+          await pause(12);
         }
-      }
-      for(const {name,program,parts} of jobs){
         if(!gl.getProgramParameter(program,gl.LINK_STATUS)){
-          const logs=[gl.getProgramInfoLog(program),...parts.map(stage=>gl.getShaderInfoLog(stage))];
-          throw Error(name+': '+(logs.filter(Boolean).join('\n')||'WebGL linking failed'));
+          const logs=[gl.getProgramInfoLog(program),...(gl.getAttachedShaders(program)||[]).map(s=>gl.getShaderInfoLog(s))];
+          throw Error(name+' '+(logs.filter(Boolean).join('\n')||'WebGL linking failed'));
         }
       }
       for(const init of initializers)init();
-      failed=false;
+    }catch(error){
+      for(const job of jobs)releaseMapProgram(gl,job.program);
+      throw error;
     }finally{
-      release(failed);
+      jobs.length=initializers.length=0;
     }
   }
-
   function afterLink(init){
     if(promise)throw Error('Shader batch already submitted');
     initializers.push(init);

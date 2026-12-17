@@ -50,7 +50,11 @@ function cellLightWeight(budget,i){
 }
 
 function createCellLights(gl,main,batch){
-  const job=batch.begin('central cell lights');
+  const job=batch.begin('central cell lights',{
+    transparent:true,depthWrite:false,depthFunc:THREE.LessDepth,
+    blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneFactor,
+    blendSrcAlpha:THREE.OneFactor,blendDstAlpha:THREE.OneMinusSrcAlphaFactor
+  });
   job.shader(gl.VERTEX_SHADER,`#version 300 es
     precision highp float;
     ${Hive.lensGLSL}
@@ -118,7 +122,7 @@ function createCellLights(gl,main,batch){
       color=vec4(rgb,min(1.,2.*max(rgb.r,max(rgb.g,rgb.b))));
     }`);
   const u={};
-  let vao,buffer,field;
+  let geometry,instances;
   batch.afterLink(()=>{
     for(const key of ['frame','eye','lens','size','exposure','eyePosition','inverseRadius'])
       u[key]=gl.getUniformLocation(job.program,key);
@@ -127,21 +131,20 @@ function createCellLights(gl,main,batch){
     const amount=cellLightVisibility(v,o);
     if(amount<.003)return;
     const detail=cellLightDetail(v,o),budget=cellLightBudget(detail);
-    const next=cellLightField(o);
-    if(!vao){
-      vao=gl.createVertexArray();buffer=gl.createBuffer();
-      gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
-      for(let i=0;i<2;i++){
-        gl.enableVertexAttribArray(i);
-        gl.vertexAttribPointer(i,4,gl.FLOAT,false,32,i*16);
-        gl.vertexAttribDivisor(i,1);
-      }
-    }else gl.bindVertexArray(vao);
-    if(field!==next){
-      field=next;gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
-      gl.bufferData(gl.ARRAY_BUFFER,field.data,gl.STATIC_DRAW);
-      gl.bindBuffer(gl.ARRAY_BUFFER,null);
+    const field=cellLightField(o);
+    if(!geometry){
+      geometry=new THREE.InstancedBufferGeometry();
+      // Preserve the strip's four gl_VertexID values as two triangles.
+      geometry.setIndex([0,1,2,2,1,3]);
+      instances=new THREE.InstancedInterleavedBuffer(field.data,8);
+      geometry.setAttribute('site',new THREE.InterleavedBufferAttribute(instances,4,0));
+      geometry.setAttribute('colour',new THREE.InterleavedBufferAttribute(instances,4,4));
+    }else if(instances.array!==field.data){
+      // Changing dome height moves the same fixed number of emitters.
+      instances.array=field.data;
+      instances.needsUpdate=true;
     }
+    geometry.instanceCount=Math.min(field.count,Math.ceil(budget));
     gl.useProgram(job.program);
     gl.uniform4fv(u.lens,Hive.lens(v));
     gl.uniform4f(u.frame,v.x,v.y,v.r,o.waveTime);
@@ -149,12 +152,9 @@ function createCellLights(gl,main,batch){
     setSkyClearance(gl,u.eyePosition,u.inverseRadius,v,o);
     gl.uniform2f(u.size,gl.drawingBufferWidth,gl.drawingBufferHeight);
     gl.uniform3f(u.exposure,amount*(.36+.64*detail),detail,budget);
-    if(o.hive)gl.enable(gl.DEPTH_TEST);
-    gl.depthMask(false);gl.enable(gl.BLEND);
-    gl.blendFuncSeparate(gl.ONE,gl.ONE,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,Math.min(field.count,Math.ceil(budget)));
-    gl.depthMask(true);gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
-    gl.bindVertexArray(null);gl.useProgram(main);
+    job.material.depthTest=!!o.hive;
+    renderMapMesh(gl,geometry,job.material);
+    gl.useProgram(main);
   };
 }
 

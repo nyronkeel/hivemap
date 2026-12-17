@@ -305,7 +305,12 @@ function setSkyClearance(gl,eyePosition,inverseRadius,v,o){
   gl.uniform3f(eyePosition,f.ex*r,f.ey*r,(f.z+f.D*v.s)*h);
 }
 function createShells(gl,main,preparedScene,shaders,chartOnly=false){
-  const {program,shader}=shaders.begin(chartOnly?'chart caps':'shells');
+  // The vertex shader inverts screen Y. Keep the clockwise faces and
+  // composite the transparent caps from the inside out in one draw.
+  const job=shaders.begin(chartOnly?'chart caps':'shells',{
+    side:THREE.BackSide,transparent:true,blending:THREE.NormalBlending,depthFunc:THREE.LessDepth
+  });
+  const {shader}=job;
   shader(gl.VERTEX_SHADER,`#version 300 es
     layout(location=0) in vec3 position;
     layout(location=1) in vec3 normal;
@@ -410,29 +415,30 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
       if(coverage<.001)discard;
       color=vec4(tint,coverage);
     }`);
+  const {program,material}=job;
   let frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius;
   shaders.afterLink(()=>{
     [frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius]=
       ['frame','pose','eye','bounds','heights','weights','lens','eyePosition','inverseRadius'].map(key=>gl.getUniformLocation(program,key));
   });
-  let vao,vbo,ebo,ibo,packet,mesh,lastKey='',count=0;
+  let geometry,mesh,lastKey='';
   function upload(){
     mesh??=preparedScene?.shells??shellMesh(Hive.cells,chartOnly);
     if(preparedScene)preparedScene.shells=mesh;
-    packet=new mesh.indices.constructor(mesh.indices.length);
-    vao=gl.createVertexArray();vbo=gl.createBuffer();ibo=gl.createBuffer();
-    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
-    gl.bufferData(gl.ARRAY_BUFFER,mesh.data,gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,mesh.indices.byteLength,gl.DYNAMIC_DRAW);
-    for(let i=0;i<2;i++){
-      gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,i*12);
-    }
-    ebo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,ebo);
-    gl.bufferData(gl.ARRAY_BUFFER,mesh.elevation.buffer,gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.FLOAT,false,12,0);
-    gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,1,gl.UNSIGNED_BYTE,false,1,mesh.elevation.byteLength);
-    gl.enableVertexAttribArray(4);gl.vertexAttribPointer(4,1,gl.UNSIGNED_BYTE,true,1,mesh.elevation.byteLength+mesh.data.length/6);
+    geometry=new THREE.BufferGeometry();
+    const vertices=new THREE.InterleavedBuffer(mesh.data,6);
+    geometry.setAttribute('position',new THREE.InterleavedBufferAttribute(vertices,3,0));
+    geometry.setAttribute('normal',new THREE.InterleavedBufferAttribute(vertices,3,3));
+    // View the worker's packed bytes directly. Only corner is normalized,
+    // since the vertex shader already scales profile by 1/120.
+    const {elevation,indices}=mesh,offset=elevation.byteOffset+elevation.byteLength;
+    const profile=new Uint8Array(elevation.buffer,offset,vertices.count);
+    const corner=new Uint8Array(elevation.buffer,offset+vertices.count,vertices.count);
+    geometry.setAttribute('elevation',new THREE.BufferAttribute(elevation,3));
+    geometry.setAttribute('profile',new THREE.BufferAttribute(profile,1));
+    geometry.setAttribute('corner',new THREE.BufferAttribute(corner,1,true));
+    const packet=new indices.constructor(indices.length);
+    geometry.setIndex(new THREE.BufferAttribute(packet,1).setUsage(THREE.DynamicDrawUsage));
     // Only the compact CPU mesh is retained for the next flight.
     if(!chartOnly)for(const c of Hive.cells)shellShapes.delete(c);
   }
@@ -441,44 +447,42 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
     if(!p||preparedScene?.pending||(chartOnly?!p.weights[2]&&!p.weights[3]:!p.weights[0]))return;
     const projection=Hive.lens(v);
     p.visible=Hive.frustum(v,p.w,p.h,projection);
-    if(!vao)upload();
+    if(!geometry)upload();
     const visible=mesh.batches.filter(b=>shellVisible(b,v,p)).sort((a,b)=>a.depth-b.depth||a.radius-b.radius);
-    if(!visible.length){gl.bindVertexArray(null);return}
+    if(!visible.length)return;
     const coarse=!chartOnly&&(o.moving&&v.r<180||v.r<48);
     const key=(coarse?'L':'H')+visible.map(b=>b.serial).join('.');
-    gl.useProgram(program);gl.bindVertexArray(vao);
     // Keep transparency order without a draw call per bubble. Only rebuild
     // the element list when the visible set, detail or depth order changes.
     if(key!==lastKey){
-      count=0;
+      const {index}=geometry,packet=index.array;
+      let count=0;
       for(const b of visible){
         const i=b.offset/packet.BYTES_PER_ELEMENT;
         const range=coarse?b.coarse:mesh.indices.subarray(i,i+b.count);
         packet.set(range,count);count+=range.length;
       }
-      gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER,0,packet,0,count);lastKey=key;
+      geometry.setDrawRange(0,count);
+      index.clearUpdateRanges();
+      index.addUpdateRange(0,count);
+      index.needsUpdate=true;
+      lastKey=key;
     }
-    gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(program);
     setSkyClearance(gl,eyePosition,inverseRadius,v,o);
     gl.uniform4f(frame,v.x,v.y,v.r,ease01((v.zoom-.30)/.31));
     gl.uniform4f(pose,p.ca,p.sa,p.opacity,p.innerRadius);
     gl.uniform3iv(bounds,mesh.bounds);gl.uniform4fv(weights,p.weights);gl.uniform4fv(heights,p.heights);
     gl.uniform4f(eye,v.s,v.c,p.w,p.h);
     gl.uniform4fv(lens,projection);
-    // Screen Y is inverted in the vertex shader. Drop the far face before
-    // rasterisation and draw the transparent caps from the inside out.
-    gl.enable(gl.CULL_FACE);gl.frontFace(gl.CW);gl.cullFace(gl.BACK);
-    if(o.hive)gl.enable(gl.DEPTH_TEST);
-    gl.depthMask(!!writeDepth&&!!o.hive);
-    gl.drawElements(gl.TRIANGLES,count,packet.BYTES_PER_ELEMENT===2?gl.UNSIGNED_SHORT:gl.UNSIGNED_INT,0);
-    gl.disable(gl.CULL_FACE);gl.frontFace(gl.CCW);
-    gl.depthMask(true);gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.BLEND);gl.bindVertexArray(null);gl.useProgram(main);
+    material.depthTest=!!o.hive;
+    material.depthWrite=!!writeDepth&&!!o.hive;
+    renderMapMesh(gl,geometry,material);
+    gl.useProgram(main);
   }
   drawShells.release=()=>{
-    if(!vao)return;
-    gl.deleteVertexArray(vao);gl.deleteBuffer(vbo);gl.deleteBuffer(ebo);gl.deleteBuffer(ibo);
-    vao=vbo=ebo=ibo=packet=null;lastKey='';
+    geometry?.dispose();
+    geometry=null;lastKey='';
   };
   return drawShells;
 }

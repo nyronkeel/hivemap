@@ -4,7 +4,7 @@
 const {chromium}=require('playwright'),path=require('node:path');
 const root=path.resolve(__dirname,'..');
 async function fly(){
-  const gl=earth.getContext('webgl2');
+  const gl=sceneCanvas.getContext('webgl2');
   if(!gpu||!gl||reduced)throw Error('Requires WebGL2 and motion enabled');
   const ext=gl.getExtension('EXT_disjoint_timer_query_webgl2');
   const dev=gl.getExtension('WEBGL_debug_renderer_info');

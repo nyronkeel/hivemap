@@ -283,7 +283,10 @@ function cellDayBinding(gl,program){
 }
 
 function createSkyPoints(gl,main,shaders){
-  const {shader,program}=shaders.begin('neighbour skies');
+  const job=shaders.begin('neighbour skies',{
+    transparent:true,depthWrite:false,depthFunc:THREE.LessDepth,
+    blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneMinusSrcAlphaFactor
+  }),{shader}=job;
   shader(gl.VERTEX_SHADER,`#version 300 es
     precision highp float;
     ${Hive.lensGLSL}
@@ -343,36 +346,35 @@ function createSkyPoints(gl,main,shaders){
       float coverage=max(disc,.57*max(rgb.r,max(rgb.g,rgb.b)));
       color=vec4(rgb*light.y,min(1.,coverage*light.y));
     }`);
-  let frame,eye,size,lens,vao,buffer;
+  const {program,material}=job;
+  let frame,eye,size,lens,geometry,points;
   shaders.afterLink(()=>{
     [frame,eye,size,lens]=['frame','eye','size','lens'].map(s=>gl.getUniformLocation(program,s));
   });
   function draw(v,state,testDepth){
     if(!state.count)return;
-    if(!vao){
-      vao=gl.createVertexArray();buffer=gl.createBuffer();
-      gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
-      gl.bufferData(gl.ARRAY_BUFFER,state.points.byteLength,gl.DYNAMIC_DRAW);
-      for(let i=0;i<2;i++){
-        gl.enableVertexAttribArray(i);
-        gl.vertexAttribPointer(i,4,gl.FLOAT,false,32,i*16);
-      }
-    }else{
-      gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+    if(!geometry){
+      geometry=new THREE.BufferGeometry();
+      points=new THREE.InterleavedBuffer(state.points,8).setUsage(THREE.DynamicDrawUsage);
+      geometry.setAttribute('site',new THREE.InterleavedBufferAttribute(points,4,0));
+      geometry.setAttribute('appearance',new THREE.InterleavedBufferAttribute(points,4,4));
     }
-    gl.bufferSubData(gl.ARRAY_BUFFER,0,state.points,0,state.count*8);
+    // updateCellSkies fills the visible prefix of one reusable array.
+    points.clearUpdateRanges();
+    points.addUpdateRange(0,state.count*8);
+    points.needsUpdate=true;
+    geometry.setDrawRange(0,state.count);
     gl.useProgram(program);
     gl.uniform4fv(lens,Hive.lens(v));gl.uniform3f(frame,v.x,v.y,v.r);
     gl.uniform4f(eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
     gl.uniform2f(size,gl.drawingBufferWidth,gl.drawingBufferHeight);
-    if(testDepth)gl.enable(gl.DEPTH_TEST);
-    gl.depthMask(false);gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.POINTS,0,state.count);
-    gl.disable(gl.BLEND);gl.depthMask(true);gl.disable(gl.DEPTH_TEST);
-    gl.bindVertexArray(null);gl.bindBuffer(gl.ARRAY_BUFFER,null);gl.useProgram(main);
+    material.depthTest=!!testDepth;
+    renderMapPoints(gl,geometry,material);
+    gl.useProgram(main);
   }
   draw.release=()=>{
-    if(vao){gl.deleteVertexArray(vao);gl.deleteBuffer(buffer);vao=buffer=null}
+    geometry?.dispose();
+    geometry=points=null;
   };
   return draw;
 }

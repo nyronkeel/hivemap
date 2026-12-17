@@ -18,7 +18,7 @@ Function('gl','batch',read('antialias')+';antialiasProgram(gl,batch)')(gl,check)
 Function('gl','batch',read('optics')+';const o=batch.begin("optics");o.shader(gl.VERTEX_SHADER,opticsVertex);o.shader(gl.FRAGMENT_SHADER,opticsFragment)')(gl,check);
 const earth=read('surface').split('  function readHive()')[0]+'}';
 const run=Function('Hive','gl','batch',[
-  'const OUTER_RATIO=123/448,createShaderBatch=()=>batch;',
+  'const OUTER_RATIO=123/448,createShaderBatch=()=>batch,THREE={},mapContext=()=>gl;',
   ...['scene','glacier','atmosphere','skyvolume','cavern','waves','materials','shore','ground','meadow','city-draw','optics','ocean','basins','shells','mist'].map(read),
   read('cell-lights'),read('cell-sky'),'createCellLights(gl,null,batch);createSkyPoints(gl,null,batch);createMist(gl,null,batch);',
   'meadowProgram(gl,batch);cityProgram(gl,batch);',

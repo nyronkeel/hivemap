@@ -43,7 +43,7 @@ function createMeteo(onChange){
   const source='https://clouds.matteason.co.uk/images/4096x2048/clouds.jpg';
   const interval=3*3600000, localTime=Date.UTC(2026,11,15,4,34,25);
   const small=innerWidth<700 || navigator.deviceMemory<=4 || navigator.hardwareConcurrency<=4 ||
-    navigator.connection?.saveData || location.search.includes('canvas=1');
+    navigator.connection?.saveData;
   const width=small?2048:4096;
   const slot=ms=>Math.round(ms/interval)*interval;
   const localSlot=Date.UTC(2026,11,15,3);

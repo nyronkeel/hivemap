@@ -39,7 +39,9 @@ cd hivemap
 python3 -m http.server 8080 --bind 127.0.0.1 --directory app
 ```
 
-Open [localhost](http://127.0.0.1:8080/). The web version uses static files and needs no package installation or API keys. For full 3D flight, use a browser with WebGL 2. A Canvas 2D overview is available when 3D rendering is unavailable.
+Open [localhost](http://127.0.0.1:8080/). The web version uses static files and needs no package installation or API keys. Both editions bundle Three.js locally. Full 3D flight requires WebGL 2.
+
+The standard view and `?sync=1` use the same synchronized renderer. If a browser has trouble displaying the map, try [Canvas presentation](https://hivemap.coderseed.win/?canvas=1). It copies the completed Three.js frame to a 2D canvas and keeps the same camera, textures and flight controls. Without WebGL 2, the map switches to a lightweight 2D overview with limited depth and no street flight.
 
 The map includes terrain, a weather snapshot, a star catalog and parts of Kyiv, Paris, Prague and New York. The browser calculates the sky for your location and time. The ground and city views sample the same cloud grid as the map.
 
@@ -78,6 +80,7 @@ The [0BSD license](LICENSE) covers the project's original code. The libraries, f
 
 | Component | Source and terms |
 | --- | --- |
+| 3D rendering | [Three.js r187](https://github.com/mrdoob/three.js/tree/r187) © 2010–2026 three.js authors. The MIT notice is in [vendor/three.js](app/vendor/three.js). |
 | Solar and lunar positions, phases, sidereal time and seasons | [Astronomy Engine 2.1.19](https://github.com/cosinekitty/astronomy) © 2019–2023 Don Cross. The MIT notice is in [vendor/astronomy.js](app/vendor/astronomy.js). |
 | Building roofs and courtyards | [Earcut](https://github.com/mapbox/earcut) © 2026 Mapbox. The ISC notice is in [city-mesh.js](app/city-mesh.js). |
 | Star positions, magnitudes and constellation outlines | XHIP, E. Anderson and Ch. Francis (2012), prepared by Olaf Frohn for [d3-celestial](https://github.com/ofrohn/d3-celestial/tree/7e720a3de062059d4c5400a379146a601d9010e0/data). The project selects 2,565 stars, normalizes right ascension and encodes constellation lines as pairs of HIP identifiers. The [BSD 3-Clause](https://github.com/ofrohn/d3-celestial/blob/7e720a3de062059d4c5400a379146a601d9010e0/LICENSE) notice is in [catalog.js](app/catalog.js). |

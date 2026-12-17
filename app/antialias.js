@@ -3,7 +3,7 @@
 // Edge-directed FXAA on the completed 3D layer. This includes silhouettes
 // traced in fragment shaders, with labels and controls on separate layers.
 function antialiasProgram(gl,batch){
-  const {program,shader}=batch.begin('antialias');
+  const job=batch.begin('antialias'),{shader}=job;
   shader(gl.VERTEX_SHADER,`#version 300 es
     void main() {
       vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
@@ -68,6 +68,7 @@ function antialiasProgram(gl,batch){
       float alpha=mix(center.a,side.a,weight);
       result=vec4(mix(center.rgb*center.a,side.rgb*side.a,weight)/max(alpha,1e-6),alpha);
     }`);
+  const {program}=job;
   return program;
 }
 
@@ -79,7 +80,7 @@ function createAntialias(gl,main,redraw){
   async function prepare(){
     const batch=createShaderBatch(gl),pass=antialiasProgram(gl,batch);
     await batch.ready();
-    if(disposed||gl.isContextLost()){gl.deleteProgram(pass);return}
+    if(disposed||gl.isContextLost()){releaseMapProgram(gl,pass);return}
     limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
     program=pass;
     redraw();
@@ -113,14 +114,14 @@ function createAntialias(gl,main,redraw){
     else return;
     gl.copyTexSubImage2D(target,0,0,0,0,0,w,h);
     gl.useProgram(program);
-    gl.drawArrays(gl.TRIANGLES,0,3);
+    renderMapPass(gl,program);
     gl.useProgram(main);
     gl.bindTexture(target,dayTexture);
   }
   apply.release=()=>{
     disposed=true;
     if(texture)gl.deleteTexture(texture);
-    if(program)gl.deleteProgram(program);
+    if(program)releaseMapProgram(gl,program);
     texture=program=null;
   };
   return apply;

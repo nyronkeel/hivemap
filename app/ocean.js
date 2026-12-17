@@ -194,7 +194,7 @@ function createOcean(gl,main,batch){
     gl.uniform4f(u.eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
     gl.uniform4f(u.sea,level,film,volume,o.iceCover*.01);
     gl.uniform2f(u.size,gl.drawingBufferWidth,gl.drawingBufferHeight);
-    gl.drawArrays(gl.TRIANGLES,0,3);
+    renderMapPass(gl,sea.program);
     bind(0,day);gl.useProgram(main);
   }
   return {begin,finish,release:discardTarget};

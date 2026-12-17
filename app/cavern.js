@@ -193,7 +193,11 @@ const caveMistGLSL=`
 `;
 
 function createCavern(gl,main,preparedScene,shaders){
-  const {program,shader}=shaders.begin('cavern');
+  const job=shaders.begin('cavern',{
+    transparent:true,blending:THREE.NormalBlending,
+    depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth
+  });
+  const {shader}=job;
   shader(gl.VERTEX_SHADER,`#version 300 es
     ${Hive.lensGLSL}
     layout(location=0) in vec3 p;
@@ -530,6 +534,7 @@ function createCavern(gl,main,preparedScene,shaders){
       float alpha=smoothstep(.0,3.5,band.x);
       color=vec4(col,alpha*frame.w*cover);
     }`);
+  const {program,material}=job;
   let eye,size,frame,optics,tide,lens,cameraCell,membrane,rockPass;
   shaders.afterLink(()=>{
     const loc=n=>gl.getUniformLocation(program,n);
@@ -544,8 +549,7 @@ function createCavern(gl,main,preparedScene,shaders){
     gl.uniform1i(loc('colonyCaps'),1);
     gl.uniform1i(loc('iceMap'),6);gl.uniform1i(loc('stone'),14);gl.useProgram(main);
   });
-  const multi=gl.getExtension('WEBGL_multi_draw');
-  let vao,vbo,ibo,count,geometry,counts,offsets,rockMap,dayMap,glassMap;
+  let mesh,geometry,counts,offsets,rockMap,dayMap,glassMap;
   draw.stone=(photo,day)=>{
     dayMap=day;
     if(!photo)return;
@@ -556,7 +560,8 @@ function createCavern(gl,main,preparedScene,shaders){
     gl.generateMipmap(gl.TEXTURE_2D);gl.bindTexture(gl.TEXTURE_2D,day);
   };
   function upload(){
-    const {vertices,indices,full,glass}=geometry??=preparedScene?.cavern??cavernMesh();count=full;
+    mesh??=preparedScene?.cavern??cavernMesh();
+    const {vertices,indices,glass}=mesh;
     // The Earth elevation sampler uses the array target on unit 1.
     // Its separate 2D target stays resident until the hive is released.
     const width=Math.sqrt(glass.length/4);
@@ -566,20 +571,20 @@ function createCavern(gl,main,preparedScene,shaders){
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,width,width,0,gl.RGBA,gl.UNSIGNED_BYTE,glass);
     gl.generateMipmap(gl.TEXTURE_2D);
-    const tiles=geometry.bounds.length/6;
+    const tiles=mesh.bounds.length/6;
     counts??=new Int32Array(tiles);offsets??=new Int32Array(tiles);
-    vao=gl.createVertexArray();vbo=gl.createBuffer();ibo=gl.createBuffer();
-    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
-    gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
-    for(let i=0;i<3;i++){
-      gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,i===2?2:3,gl.FLOAT,false,32,i*12);
-    }
+    // Both LODs reference the same packed worker vertices and index buffer.
+    geometry=new THREE.BufferGeometry();
+    const data=new THREE.InterleavedBuffer(vertices,8);
+    geometry.setAttribute('p',new THREE.InterleavedBufferAttribute(data,3,0));
+    geometry.setAttribute('norm',new THREE.InterleavedBufferAttribute(data,3,3));
+    geometry.setAttribute('slope',new THREE.InterleavedBufferAttribute(data,2,6));
+    geometry.setIndex(new THREE.BufferAttribute(indices,1));
   }
   // Project each sector's fixed bounding box. Joining adjacent
   // runs costs no per-frame allocations and never copies triangle indices.
   function visible(v,w,h,ca,sa,coarse,L){
-    const b=geometry.bounds,unit=count/(b.length/6)/(coarse?4:1);
+    const {bounds:b,full:count}=mesh,unit=count/(b.length/6)/(coarse?4:1);
     const start=coarse?count:0,c=Math.abs(ca),s=Math.abs(sa);
     const intersects=Hive.frustum(v,w,h,L);
     let size=0,contiguous=false;
@@ -600,11 +605,11 @@ function createCavern(gl,main,preparedScene,shaders){
     if(!o.hive)return;
     const L=Hive.lens(v);
     if(inside===1&&Hive.viewportInside(v,w,h,L,Hive.passage.clear))return;
-    if(!vao){upload();gl.bindVertexArray(null)}
+    if(!geometry)upload();
     const ca=Math.cos(v.a),sa=Math.sin(v.a),runs=visible(v,w,h,ca,sa,o.moving||v.r<12,L);
     if(!runs)return;
     if(rockMap){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rockMap)}
-    gl.useProgram(program);gl.bindVertexArray(vao);
+    gl.useProgram(program);
     gl.uniform2f(size,w,h);gl.uniform4f(eye,ca,sa,v.s,v.c);
     gl.uniform4fv(lens,L);
     const f=v.flight;
@@ -614,18 +619,16 @@ function createCavern(gl,main,preparedScene,shaders){
     gl.uniform1i(rockPass,pass);
     gl.uniform2f(membrane,o.shells&&o.shellHeight?o.shellOpacity*.01:0,o.shellHeight*.01);
     gl.uniform4f(frame,v.x,v.y,v.r,o.hiveFade);gl.uniform3f(optics,o.brightness*.01,o.fog*.01,o.cloudShift);
-    gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-    gl.enable(gl.DEPTH_TEST);
     if(!keepDepth)gl.clear(gl.DEPTH_BUFFER_BIT);
-    if(multi&&runs>1)multi.multiDrawElementsWEBGL(gl.TRIANGLES,counts,0,gl.UNSIGNED_SHORT,offsets,0,runs);
-    else for(let i=0;i<runs;i++)gl.drawElements(gl.TRIANGLES,counts[i],gl.UNSIGNED_SHORT,offsets[i]);
-    gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);gl.bindVertexArray(null);gl.useProgram(main);
-    if(rockMap)gl.bindTexture(gl.TEXTURE_2D,dayMap);
+    renderMapBatch(gl,geometry,material,offsets,counts,runs);
+    gl.useProgram(main);
+    if(rockMap){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,dayMap)}
   }
   draw.release=()=>{
     if(glassMap){gl.deleteTexture(glassMap);glassMap=null}
     if(rockMap){gl.deleteTexture(rockMap);rockMap=null}
-    if(vao){gl.deleteVertexArray(vao);gl.deleteBuffer(vbo);gl.deleteBuffer(ibo);vao=vbo=ibo=null}
+    geometry?.dispose();
+    geometry=null;
   };
   return draw;
 }

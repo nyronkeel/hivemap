@@ -2,7 +2,9 @@
 // twilight mask changes with time. Panning and orbiting reuse the polar maps.
 function createFallback(canvas, images) {
   'use strict';
-  const ctx = canvas.getContext('2d');
+  // Both perspective steps read back the completed map. Keep both sides
+  // CPU-backed so an accelerated canvas cannot stall on each strip copy.
+  const ctx = canvas.getContext('2d',{willReadFrequently:true});
   const skies=makeCellSkies();
   const tau = 2 * Math.PI;
   const N = Math.min(screen.width, screen.height) < 650 || navigator.deviceMemory <= 2 ? 1024 : 1536;
@@ -320,6 +322,28 @@ function createFallback(canvas, images) {
     return {ice:ice.canvas,strip,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas,hive:hive.canvas};
   }
   const world=surroundings();
+  // WebGL uploads just the red channel of ledge.jpg. Snapshot that same
+  // relief before startup closes the bitmap. Overlay uses 128 as neutral.
+  function rockPattern(photo){
+    if(!photo)return null;
+    const n=photo.width,src=layer(n,n,true);
+    src.drawImage(photo,0,0);
+    const pixels=src.getImageData(0,0,n,n),p=pixels.data;
+    for(let i=0;i<p.length;i+=4){
+      const mineral=128+2.1*(p[i]-110);
+      p[i]=p[i+1]=p[i+2]=mineral;
+    }
+    src.putImageData(pixels,0,0);
+    const pattern=ctx.createPattern(src.canvas,'repeat');
+    src.canvas.width=1;
+    if(!pattern?.setTransform)return null;
+    // Invert the shader's scar * shelf XY projection. Both the nearby
+    // lip and the distant plateau sample the same world-space coordinates.
+    const a=.02609,b=-.0562,c=.04661,d=.05948,k=1/(n*(a*d-b*c));
+    pattern.setTransform({a:d*k,b:-b*k,c:-c*k,d:a*k});
+    return pattern;
+  }
+  const rock=rockPattern(images.ledge);
   // A single, world-locked relief for all the surrounding caverns. The
   // flattened hive is sampled once, never per neighbour on a camera turn.
   const horizon=90;
@@ -329,9 +353,13 @@ function createFallback(canvas, images) {
     const sheet=layer(side),thumb=layer(144);
     thumb.drawImage(world.hive,0,0,144,144);
     sheet.translate(side/2,side/2);sheet.scale(side/(2*horizon),side/(2*horizon));
-    sheet.fillStyle='#504b46';sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
+    sheet.fillStyle='#434950';sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
     sheet.globalCompositeOperation='overlay';
-    sheet.globalAlpha=.72;
+    if(rock){
+      sheet.fillStyle=rock;
+      sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
+    }
+    sheet.globalAlpha=rock ? .42 : .72;
     // The source bitmap is released after boot. Reuse the opaque core
     // of the resident ice field, mirroring the seams of adjacent sheets.
     for(let i=-1;i<=1;i++)for(let j=-1;j<=1;j++){
@@ -354,10 +382,10 @@ function createFallback(canvas, images) {
         rim.lineTo(d*Math.cos(t),d*Math.sin(t));
       }
       rim.closePath();
-      sheet.lineWidth=.62;sheet.strokeStyle='#7b7771';sheet.stroke(rim);
+      sheet.lineWidth=.62;sheet.strokeStyle='#636d77';sheet.stroke(rim);
       sheet.clip(rim);
       const ledge=sheet.createLinearGradient(-7,-8,6,9);
-      ledge.addColorStop(0,'#1c2028');ledge.addColorStop(.76,'#4e4f53');ledge.addColorStop(1,'#93918b');
+      ledge.addColorStop(0,'#121d28');ledge.addColorStop(.76,'#373f49');ledge.addColorStop(1,'#788997');
       sheet.fillStyle=ledge;sheet.fill(rim);
       sheet.translate(0,.35);sheet.scale(.91,.91);
       sheet.clip(rim);
@@ -450,22 +478,29 @@ function createFallback(canvas, images) {
       stratum(8.59,.09,.38,'#9fbfcc','#e7f5f6');
       stratum(8.71,.18,.23,'#3e6275','#93b5c7');
       stratum(8.79,.34,.15,'#182334','#354352');
-      stratum(8.94,.61,.68,'#312c2c','#6a5545');
-      stratum(9.08,.94,.24,'#251f21','#493b34');
-      stratum(9.07,1.13,.9,'#403332','#856b51');
-      stratum(9.25,1.49,.39,'#302a28','#664939');
-      stratum(9.28,1.67,.7,'#4b3b32','#907153');
-      stratum(9.53,1.96,.84,'#302a27','#664939');
-      stratum(9.45,2.2,.76,'#513e33','#a78967');
-      stratum(9.6,2.39,.76,'#8a6e55','#d3b690');
-      stratum(9.72,lip,.9,'#71533f','#b49c7a');
-      stratum(10.18,lip,.44,'#584334','#8c755f');
-      stratum(10.83,lip,1.25,'#433b37','#625647');
-      // Ice relief provides fine grain common to rock and frozen patches.
+      stratum(8.94,.61,.68,'#1c2731','#435161');
+      stratum(9.08,.94,.24,'#141e28','#2e3b46');
+      stratum(9.07,1.13,.9,'#25303a','#556675');
+      stratum(9.25,1.49,.39,'#1c242c','#3e4955');
+      stratum(9.28,1.67,.7,'#2c3640','#5b6b78');
+      stratum(9.53,1.96,.84,'#202931','#404c56');
+      stratum(9.45,2.2,.76,'#333f4c','#64798a');
+      stratum(9.6,2.39,.76,'#627480','#a9bcc9');
+      stratum(9.72,lip,.9,'#4c5860','#7e8d98');
+      stratum(10.18,lip,.44,'#373f47','#606971');
+      stratum(10.83,lip,1.25,'#32383e','#50565b');
       tile.save();
       const cut=contour(8.46,0,.45);
       cut.rect(-36,-36,72,72);
       tile.clip(cut,'evenodd');
+      if(rock){
+        tile.save();
+        tile.beginPath();tile.rect(-14,-14,28,28);
+        tile.translate(0,-4.24*c);tile.scale(1,s);tile.rotate(a);
+        tile.globalCompositeOperation='overlay';tile.fillStyle=rock;
+        tile.fill();
+        tile.restore();
+      }
       tile.clip(contour(10.67,lip,1.0));
       tile.translate(0,-lip*c);
       tile.scale(1,s);tile.rotate(a);
@@ -483,12 +518,12 @@ function createFallback(canvas, images) {
         }
       }
       tile.globalCompositeOperation='overlay';
-      tile.globalAlpha=.75;
+      tile.globalAlpha=rock ? .44 : .75;
       tile.drawImage(world.ice,-39,-39,78,78);
       tile.restore();
       tile.save();
       tile.globalCompositeOperation='source-atop';
-      tile.globalAlpha=.31;tile.rotate(a);
+      tile.globalAlpha=rock ? .14 : .31;tile.rotate(a);
       tile.drawImage(world.ice,-39,-39,78,78);
       tile.restore();
       // Only the plateau beyond the rim recedes into the surrounding fog.
@@ -802,7 +837,7 @@ function createFallback(canvas, images) {
       // In the 2D fallback warp the completed layer in narrow screen
       // strips before the caps. The central chart stays exactly level.
       if(v.c>.01){
-        const copy=draw.floor??=layer(canvas.width,canvas.height);
+        const copy=draw.floor??=layer(canvas.width,canvas.height,true);
         const w=canvas.width,h=canvas.height;
         if(copy.canvas.width!==w||copy.canvas.height!==h){
           copy.canvas.width=w;copy.canvas.height=h;
@@ -850,7 +885,7 @@ function createFallback(canvas, images) {
     }
     if(lens){
       const w=canvas.width,h=canvas.height;
-      const copy=draw.floor??=layer(w,h);
+      const copy=draw.floor??=layer(w,h,true);
       if(copy.canvas.width!==w||copy.canvas.height!==h){
         copy.canvas.width=w;copy.canvas.height=h;
       }

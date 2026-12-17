@@ -72,6 +72,24 @@ async function surfaceTest(){
     for(const key of Object.keys(canvas))assert.deepEqual(canvas[key],gl[key]);
   }
   const code=read('fallback'),draws=[];
+  // Canvas must use the same red-only relief and world scale regardless
+  // of decode size. The startup bitmap is closed before the first draw.
+  const rock=Function('layer','ctx',
+    code.slice(code.indexOf('  function rockPattern('),code.indexOf('  const rock=rockPattern('))+';return rockPattern')(
+    width=>({
+      canvas:{width},drawImage(){},
+      getImageData(){return {data:new Uint8ClampedArray([110,9,4,255,110,212,190,255,145,9,4,255])}},
+      putImageData({data}){this.canvas.data=data}
+    }),
+    {createPattern({data},mode){
+      assert.equal(mode,'repeat');
+      return {data,setTransform(matrix){this.matrix=matrix}};
+    }});
+  assert.equal(rock(null),null);
+  const small=rock({width:512}),large=rock({width:1024});
+  assert.deepEqual([...small.data.slice(0,8)],[128,128,128,255,128,128,128,255]);
+  assert(small.data[8]>small.data[0]);
+  for(const key of ['a','b','c','d'])assert.equal(small.matrix[key],2*large.matrix[key]);
   const ctx=new Proxy({drawImage(image){draws.push([image,this.filter])}},{get:(obj,key)=>obj[key]??(()=>{})});
   const backdrop=Function('Hive','world','ctx','canvas','clamp',
     code.slice(code.indexOf('  function drawChart('),code.indexOf('  // Keep the 2-D renderer useful'))+';return backdrop')(
