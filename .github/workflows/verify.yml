@@ -1,0 +1,49 @@
+name: Verify Hive Map
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install shader and image validators
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends glslang-tools webp libjpeg-turbo-progs
+      - name: Check flight, rendering, city data, weather and translations
+        run: |
+          for file in app/*.js app/source/flight-profile.cjs; do node --check "$file"; done
+          for check in motion hive-camera hive-motion antialias shader ground ocean \
+            city-relief city-stream city-decode city-mesh street flight-stream tile \
+            weather weather-worker visual local-weather language observer orloj; do
+            node "app/source/$check-check.cjs"
+          done
+      - name: Validate the standalone build
+        run: |
+          python3 -B app/source/build.py
+          node app/source/materials-check.cjs
+          git diff --exit-code --stat
+      - name: Package the tracked web runtime without offline helpers or generator inputs
+        run: |
+          git archive --format=tar --output=site.tar HEAD:app -- . \
+            ':(exclude)source' ':(exclude)nations.js' ':(exclude)realms.js'
+          sha256sum site.tar
+      - name: Save the verified main build
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: site-${{ github.sha }}
+          path: site.tar
+          if-no-files-found: error
+          compression-level: 0

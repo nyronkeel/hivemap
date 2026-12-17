@@ -57,6 +57,26 @@ for(const [w,h] of [[960,600],[375,667]]){
     if(burst.cam.zoom>=.84)assert(Math.abs(burst.cam.yaw-burst.goal.yaw)<24);
   }
   assert(!burst.cameraMoving());
+  const cross=create(w,h,false);
+  Object.assign(cross.cam,{tx:0,ty:0,tilt:5,yaw:0,zoom:33554432});
+  Object.assign(cross.goal,cross.cam,{tx:1,yaw:150});
+  let low=cross.cam.zoom;
+  for(let i=0;i<720&&cross.cameraMoving();i++){
+    const old={...cross.cam};
+    cross.advanceCamera(i===0?1:1/60);
+    assert(Math.abs(Math.log(cross.cam.zoom/old.zoom))<=.16+1e-8);
+    assert(Math.abs(old.yaw-cross.cam.yaw)<=24.00001);
+    low=Math.min(low,cross.cam.zoom);
+  }
+  assert(low<100&&!cross.cameraMoving());
+  const descent=create(w,h,false);
+  Object.assign(descent.cam,{tx:0,ty:0,zoom:.022,tilt:54});
+  Object.assign(descent.goal,descent.cam,{zoom:33554432,tilt:4});
+  for(let i=0;i<640&&descent.cameraMoving();i++){
+    descent.advanceCamera(1/60);
+    if(descent.cam.zoom<.84)assert(descent.cam.tilt>=23);
+  }
+  assert(!descent.cameraMoving());
   // Twisting across +/-pi rotates only a few degrees. A pinch whose
   // midpoint drifts sideways must still enter the central cell.
   const d=create(w,h,false),s=d.stage;

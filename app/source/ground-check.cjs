@@ -3,17 +3,40 @@
 const fs=require('node:fs'),assert=require('node:assert/strict');
 const root=__dirname+'/../',Carto=require('../projection.js');
 const read=f=>fs.readFileSync(root+f+'.js','utf8');
-const lib=Function('Carto',read('scene')+'\n'+read('flight')+`
+const lib=Function('Carto',[read('scene'),read('flight'),read('surface')].join('\n')+`
   const o={terrain:105},gpu=true,tiled=()=>true;
   heightAt=(x,y)=>.45+.23*Math.sin(x*114)*Math.cos(y*112);
   let innerWidth,innerHeight;
-  return {screenToDisk,projectXY,make(w,h,c,r){
+  return {screenToDisk,projectXY,terrainCamera,make(w,h,c,r){
     innerWidth=w;innerHeight=h;
     const a=RAD*c.tilt;
     const v=viewFrame(c,w*.42,r,w/2,h/2,Math.sin(a),Math.cos(a));
     v.r*=r;return v;
   }};
 `)(Carto);
+// A direct street link must keep its lens when no city data is available.
+// Reconstruct the shader eye and horizontal field of view at two pixel ratios.
+for(const [w,h,dpr,ratio] of [[1280,720,.75,Carto.OUTER_RATIO],[390,844,2,1]]){
+  const [tx,ty]=Carto.xy(51.051639,13.739433);
+  const v=lib.make(w,h,{tx,ty,yaw:-76,tilt:4,zoom:2**25},ratio);
+  v.r*=dpr/ratio;
+  assert.equal(lib.terrainCamera(v),v);
+  const f=v.flight;
+  f.y0-=35;
+  for(const weight of [.5,1]){
+    const tilt=(4-64*weight)*Math.PI/180,focal=w*.5/Math.tan(Math.PI/12);
+    f.street={weight,tilt,focal,height:f.alt*2e7+(300-1.8)*weight};
+    const view=lib.terrainCamera(v),p=view.flight;
+    assert.notEqual(p,f);
+    assert(Math.abs(p.tx+Math.sin(v.a)*view.c*p.D-f.ex)<1e-12);
+    assert(Math.abs(p.ty+Math.cos(v.a)*view.c*p.D-f.ey)<1e-12);
+    assert(Math.abs((p.z+view.s*p.D-f.floor)*2e7-f.street.height)<1e-7);
+    assert(Math.abs(p.alt*2e7-f.street.height)<1e-7);
+    assert(Math.abs(Math.atan2(view.s,view.c)-tilt)<1e-12);
+    assert(Math.abs(view.r*ratio*p.D/dpr-((1-weight)*f.R*f.D+weight*focal))<1e-8);
+    assert.equal(p.y0,h/2-35*(1-weight));
+  }
+}
 let poses=0;
 for(const [w,h] of [[1120,670],[375,812],[1920,1080]])
 for(const ratio of [Carto.OUTER_RATIO,1])

@@ -128,6 +128,7 @@ const skyVolumeGLSL = `
     } else if(c >= 0.) return base;
     if(enter >= leave) return base;
 
+    #ifndef TRANSIT_PASS
     // The projected shadow can be visible even from below the cloud base.
     vec3 endPoint = origin+direction*farDistance;
     // A ray above the horizon can still hit the uphill side of a valley.
@@ -144,6 +145,7 @@ const skyVolumeGLSL = `
         base *= 1.-.33*shadow.mask*above*sunlit*amount;
       }
     }
+    #endif
     if(abs(direction.z) > 1.e-7) {
       vec2 bounds = (vec2(bottom,top)-origin.z)/direction.z;
       enter = max(enter,min(bounds.x,bounds.y));
@@ -158,7 +160,13 @@ const skyVolumeGLSL = `
     vec3 first = origin+direction*enter;
     vec3 middle = first+direction*(.5*distanceInCloud);
     vec3 last = first+direction*distanceInCloud;
+    #ifdef TRANSIT_PASS
+    // Integrate a single sample over the actual visible interval, including
+    // when the eye passes through the layer. Keep the same lighting model.
+    const int steps = 1;
+    #else
     int steps = met.z <= 1. ? 1 : (met.z <= 3. ? 6 : (met.z <= 5. ? 10 : 16));
+    #endif
     FlightCloud mid = flightCloudAt(middle.xy,age,blend);
     if(world.x<.9&&dot(middle.xy,middle.xy)>1.)mid.mask=max(mid.mask,vortex(middle.xy*world.x));
     FlightCloud front = mid, back = mid;

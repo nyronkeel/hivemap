@@ -21,6 +21,15 @@ function tileRegion(changes,v,width,height){
   return w>0&&h>0&&w*h<.68*width*height ? {x,y,w,h}:null;
 }
 
+// The portable build uses the same visibility limits to omit unused levels.
+function outerTiles(ratio,span){
+  return [
+    {prefix:'ring/',max:4,coverage:null,inner:ratio-.003,hole:ratio-.012,residentLevel:0},
+    {prefix:'hive/',max:4,coverage:null,inner:.991/span,hole:.97/span,residentLevel:2}
+  ];
+}
+if(typeof module!=='undefined')module.exports=outerTiles;
+
 function createAtlas(invalidate){
   let changed=true, key='',visible=false,ringVisible=false,hiveVisible=false;
   let changes=null;
@@ -32,8 +41,7 @@ function createAtlas(invalidate){
     changed=true;invalidate();
   }
   const pyramid=createPyramid(refresh);
-  const ring=createPyramid(refresh,{prefix:'ring/',max:4,coverage:null,inner:OUTER_RATIO-.003,hole:OUTER_RATIO-.012});
-  const hive=createPyramid(refresh,{prefix:'hive/',max:4,coverage:null,inner:.991/Hive.span,hole:.97/Hive.span,residentLevel:2});
+  const [ring,hive]=outerTiles(OUTER_RATIO,Hive.span).map(options=>createPyramid(refresh,options));
   const buffer=layer(1,1);
   buffer.canvas.addEventListener('contextrestored',()=>refresh());
   let destination='';
@@ -65,12 +73,12 @@ function createAtlas(invalidate){
     // A tile is located in the map plane, independently of camera rotation.
     // Quantise the origin so small pans never re-upload a full texture.
     const size=navigator.deviceMemory<=4||innerWidth<700?1280:1792;
-    // The motion buffer can be several times smaller than the window.
-    // At half-octave precision 2^.25 samples cover one output pixel even
-    // when the nearest cached level rounds down. Do not waste bandwidth
-    // sampling at the screen density when the active framebuffer is smaller.
+    // Sample for the active flight buffer with headroom for cached zoom levels.
     const density=gpu&&moving?Math.min(1,Math.max(.5625,1.20*earth.width/innerWidth)):1;
-    const target=Math.ceil(size*density/64)*64;
+    // Reserve room for rotation and panning without uploading a 1.8k
+    // square into a much smaller flight buffer at each zoom step.
+    const span=gpu&&moving?Math.max(768,Math.hypot(earth.width,earth.height)*1.12):size;
+    const target=Math.ceil(Math.min(size*density,span)/64)*64;
     let width=gpu?target:earth.width,height=gpu?target:earth.height;
     const distance=Math.hypot(v.flight.tx,v.flight.ty)*OUTER_RATIO;
     const contour=gpu&&borders&&v.r>1060&&distance<.65&&v.flight.scale<150;
@@ -82,16 +90,17 @@ function createAtlas(invalidate){
     if(gpu&&enabled){
       const f=v.flight;
       const limit=neighbors&&distance>1.3?512:Math.hypot(f.tx,f.ty)<.14?32768:8192;
-      const divisions=moving?2:3;
+      const divisions=moving?1:3;
       const full=Math.min(limit,Math.max(neighbors?(useHive?64:48):ringView?160:256,
         Math.pow(2,Math.round(Math.log2(v.r)*divisions)/divisions)));
-      const r=full*target/size;
+      const ratio=Math.min(1,Math.ceil(size*density/64)*64/size);
+      const r=full*ratio;
       // Centre the tile window on the same inverse lookup as the shader.
       // In the outer belts a few percent of a radius can exceed a whole
       // screen at high zoom. Keep quantization in the original tile frame.
       const sample=distance>.835*OUTER_RATIO&&distance<1?
         Hive.chartRadius(f.tx,f.ty,distance,true)/distance:1;
-      const dx=Math.round(f.tx*sample*full/128)*128*target/size,dy=Math.round(f.ty*sample*full/128)*128*target/size;
+      const dx=Math.round(f.tx*sample*full/128)*128*ratio,dy=Math.round(f.ty*sample*full/128)*128*ratio;
       // Tighten the texture around the *entire* visible chart at low zoom.
       // Keep r, tile density, seam padding and the outer 10.5% blend unchanged.
       if(!useHive){
@@ -153,14 +162,34 @@ function createAtlas(invalidate){
         const {x,y,r,s}=ringView;
         buffer.save();
         buffer.translate(x,y);buffer.scale(r,r*s);
-        const fade=buffer.createRadialGradient(0,0,.934,0,0,1);
-        fade.addColorStop(0,'black');fade.addColorStop(1,'transparent');
+        const {start,end}=Hive.ringBlend;
+        const fade=buffer.createRadialGradient(0,0,start,0,0,end);
+        // Approximate WebGL smoothstep in the same source coordinates.
+        for(let i=0;i<=8;i++){
+          const t=i/8;
+          fade.addColorStop(t,'rgba(0,0,0,'+(1-t*t*(3-2*t))+')');
+        }
         buffer.fillStyle=fade;buffer.globalCompositeOperation='destination-in';
         buffer.fillRect(-1.01,-1.01,2.02,2.02);
         buffer.restore();
       }
     }
-    if(hiveVisible)hive.draw(buffer,{...v,r:v.r*Hive.span/OUTER_RATIO},region);
+    if(hiveVisible){
+      // GL masks neighbour tiles with the cell material. In Canvas they
+      // share one buffer with the chart, so clip to the actual divide.
+      if(!gpu){
+        const radius=v.r/OUTER_RATIO,c=Math.cos(v.a),s=Math.sin(v.a);
+        buffer.save();buffer.beginPath();
+        buffer.rect(0,0,innerWidth,innerHeight);
+        for(const [i,[x,y]] of Hive.cells[0].edge.entries()){
+          const u=v.x+radius*(x*c-y*s),w=v.y+radius*v.s*(x*s+y*c);
+          if(i)buffer.lineTo(u,w);else buffer.moveTo(u,w);
+        }
+        buffer.closePath();buffer.clip('evenodd');
+      }
+      hive.draw(buffer,{...v,r:v.r*Hive.span/OUTER_RATIO},region);
+      if(!gpu)buffer.restore();
+    }
     pyramid.draw(buffer,v,region);
     if(extraIslands&&distance<1.1)paintRareIslands(buffer,v);
     if(contour)countryLines(buffer,v,width,height);

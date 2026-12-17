@@ -18,39 +18,69 @@ function createFallback(canvas, images) {
     return tile.getContext('2d', {willReadFrequently: read});
   }
 
-  function project() {
-    const delta=Carto.grid();
-    const longitudeAt=(x,y,r)=>{
-      const angle=Math.atan2(x,y)/tau+.5;
-      return (angle+delta[Math.min(1024,Math.round(r*1024))*2049+Math.round(angle*2048)]/360+1)%1;
-    };
-    const W = 2 * N;
-    const src = layer(W, N, true);
-    src.imageSmoothingQuality = 'high';
-    const lookup = new Uint32Array(N * N);
-    const fade = new Uint8Array(N * N);
-    for (let y = 0, i = 0; y < N; y++) {
-      const v = (y + .5) * 2 / N - 1;
-      for (let x = 0; x < N; x++, i++) {
-        const u = (x + .5) * 2 / N - 1;
-        const f = Math.sqrt(u*u + v*v);
-        fade[i] = 255*(1-smooth((f-.91)/.086));
-        const lat=Carto.latitude(f);
-        const column = Math.floor(W*longitudeAt(u,v,f));
-        lookup[i] = Math.min(N - 1, Math.floor((90-lat)*N/180)) * W + column;
+  // The atlas comes from the same resident chart as its outer lands.
+  // Keep the NASA inputs only until that alternative is first requested.
+  const W=2*N,lookup=new Uint32Array(N*N),fade=new Uint8Array(N*N);
+  const clouds=layer(N),lights=layer(N);
+  const source={};
+  for(const key of ['day','elevation','land','lights']){
+    source[key]=images[key];
+    delete images[key]; // ownership passes to this renderer
+  }
+  function sample(key,color=false){
+    const src=layer(W,N,true);
+    src.imageSmoothingQuality='high';
+    src.drawImage(source[key],0,0,W,N);
+    const pixels=src.getImageData(0,0,W,N).data;
+    src.canvas.width=1;
+    if(color)return pixels;
+    const channel=new Uint8Array(N*N);
+    for(let i=0;i<channel.length;i++)channel[i]=pixels[4*lookup[i]];
+    return channel;
+  }
+  let adjusted,land,weather;
+  function project(atlas){
+    if(adjusted===atlas)return;
+    adjusted=atlas;
+    const delta=atlas&&Carto.grid();
+    for(let y=0,i=0;y<N;y++){
+      const v=(y+.5)*2/N-1;
+      for(let x=0;x<N;x++,i++){
+        const u=(x+.5)*2/N-1,r=Math.sqrt(u*u+v*v);
+        const f=Hive.chartRadius(u,v,r*OUTER_RATIO,true)/OUTER_RATIO;
+        fade[i]=255*(1-smooth((f-.91)/.086));
+        if(!fade[i])continue;
+        const angle=Math.atan2(u,v)/tau+.5;
+        const lon=atlas?angle+delta[Math.round(f*1024)*2049+Math.round(angle*2048)]/360:angle;
+        const row=atlas?(90-Carto.latitude(f))/180:f;
+        lookup[i]=Math.min(N-1,Math.floor(row*N))*W+Math.floor(W*((lon+1)%1));
       }
     }
-    function sample(image, color = false) {
-      src.drawImage(image, 0, 0, W, N);
-      const pixels = src.getImageData(0, 0, W, N).data;
-      if (color) return pixels;
-      const channel = new Uint8Array(N * N);
-      for (let i = 0; i < channel.length; i++) channel[i] = pixels[4 * lookup[i]];
-      return channel;
+    land=sample('land');
+    const tmp=lights.createImageData(N,N),d=tmp.data,value=sample('lights');
+    for(let i=0,p=0;i<value.length;i++,p+=4){
+      const v=value[i];
+      d[p]=255;d[p+1]=142+v*.32;d[p+2]=44+v*.42;d[p+3]=Math.max(0,v-3)*2.65;
     }
-    const land = sample(images.land);
-    const height = sample(images.elevation);
-    const rgb = sample(images.day, true);
+    lights.putImageData(tmp,0,0);
+    for(let i=0;i<A.length;i++){
+      const x=(i%M+.5)*2/M-1,y=(Math.floor(i/M)+.5)*2/M-1;
+      const r=Hive.chartRadius(x,y,Math.hypot(x,y)*OUTER_RATIO,true)/OUTER_RATIO;
+      const lat=atlas?Carto.latitude(r):90-180*r,lon=Math.atan2(x,y)*360/tau;
+      const angle=Math.PI*(90-lat)/180;
+      A[i]=Math.cos(angle);B[i]=Math.sin(angle);
+      longitude[i]=(atlas?Carto.inverse(lat,lon):lon)*tau/360;
+      nightFade[i]=1-smooth((r-.87)/.118);
+    }
+    lastSun=null;
+    if(weather){run='';draw.setWeather(weather)}
+  }
+  function nasa(){
+    const height=sample('elevation'),rgb=sample('day',true);
+    for(const key of ['day','elevation']){
+      source[key].close?.();
+      delete source[key];
+    }
     // Store the relief adjustment in the unused alpha channel of the base map.
     const base = new Uint8ClampedArray(N*N*4);
     for (let i = 0; i < lookup.length; i++) {
@@ -67,33 +97,22 @@ function createFallback(canvas, images) {
       base[p+2] = (1-ice)*((60+1.14*b+29*shelf)*water + (5+1.19*b)*soil) + frost*247;
       base[p+3] = 128 + Math.max(-65, Math.min(85, shade)) * soil;
     }
-    const tmp=src.createImageData(N,N),d=tmp.data,value=sample(images.lights);
-    for(let i=0,p=0;i<value.length;i++,p+=4){
-      const v=value[i];
-      d[p]=255;d[p+1]=142+v*.32;d[p+2]=44+v*.42;d[p+3]=Math.max(0,v-3)*2.65;
-    }
-    const clouds=layer(N).canvas, lights=layer(N).canvas;
-    lights.getContext('2d').putImageData(tmp,0,0);
-    src.canvas.width = src.canvas.height = 1;
-    // Keep the map indices for weather updates instead of reprojecting
-    // millions of pixels on each new forecast. The offset grid can be freed.
-    return {base, clouds, lights, land, fade,lookup};
+    return base;
   }
-  const map = project();
-  const day = layer(N);
-  const pixels = day.createImageData(N, N);
-  let terrain, brightness;
+  let day,base,terrain,brightness;
   function colorize(o) {
+    base??=nasa();
+    day??=layer(N);
     if (o.terrain === terrain && brightness === o.brightness) return;
     terrain = o.terrain;
     brightness = o.brightness;
-    const d = pixels.data, b = map.base;
+    const pixels=day.createImageData(N,N),d=pixels.data,b=base;
     for (let p = 0; p < d.length; p += 4) {
       const factor = (1 + (b[p+3]-128)*terrain/17000) * brightness/100;
       d[p] = b[p]*factor;
       d[p+1] = b[p+1]*factor;
       d[p+2] = b[p+2]*factor;
-      d[p+3] = map.fade[p/4];
+      d[p+3] = fade[p/4];
     }
     day.putImageData(pixels, 0, 0);
   }
@@ -105,13 +124,6 @@ function createFallback(canvas, images) {
   const A = new Float32Array(M*M), B = new Float32Array(M*M);
   const longitude=new Float32Array(M*M);
   const nightFade = new Float32Array(M*M);
-  for (let i = 0; i < A.length; i++) {
-    const x = (i%M + .5)*2/M - 1, y = (Math.floor(i/M) + .5)*2/M - 1;
-    const f = Math.sqrt(x*x+y*y), lat=Carto.latitude(f),angle=Math.PI*(90-lat)/180;
-    A[i] = Math.cos(angle);
-    B[i]=Math.sin(angle);longitude[i]=Carto.inverse(lat,Math.atan2(x,y)*360/tau)*tau/360;
-    nightFade[i] = 1-smooth((f-.87)/.118);
-  }
   const night = layer(Math.min(1024, N));
   let lastSun, lastLights, lastBrightness;
   function twilight(sun, o) {
@@ -144,7 +156,7 @@ function createFallback(canvas, images) {
     const strength = o.lights*o.brightness/12000;
     for (let k = strength; k > 0; k--) {
       night.globalAlpha = Math.min(1, k);
-      night.drawImage(map.lights, 0, 0, w, w);
+      night.drawImage(lights.canvas, 0, 0, w, w);
     }
     night.restore();
   }
@@ -235,16 +247,12 @@ function createFallback(canvas, images) {
     cloudTile.putImageData(cloudImage,0,0);
     fogTile.putImageData(mist,0,0);
     const fogBank=ctx.createPattern(fogTile.canvas,'repeat');
-    const ice=layer(N,N,true), ocean=layer(N,N,true);
+    const ice=layer(N,N,true);
     ice.drawImage(images.ice,0,0,N,N);
     const sheet=ice.getImageData(0,0,N,N), d=sheet.data;
     // Keep just the offshore strip, before tinting the ice for the cave.
     const strip=new Uint8Array(N*Math.floor(.32*N));
     for(let i=0,start=N*Math.floor(.155*N);i<strip.length;i++)strip[i]=d[(start+i)*4];
-    ocean.drawImage(images.realms,0,0,N,N);
-    const regions=ocean.getImageData(0,0,N,N), b=regions.data;
-    const heights=new Uint8Array(N*N);
-    for (let i=0;i<heights.length;i++) heights[i]=b[4*i];
     for (let y=0,i=0;y<N;y++) for (let x=0;x<N;x++,i++) {
       const u=(x+.5)*2/N-1, v=(y+.5)*2/N-1;
       const r=Math.sqrt(u*u+v*v);
@@ -257,32 +265,12 @@ function createFallback(canvas, images) {
       d[p+1]=(41+183*f)*lit;
       d[p+2]=(64+176*f)*lit;
       d[p+3]=255*(1-smooth((1.62*r-.91+.16*(vapor-.4)+.09*(detail-.5))/.55));
-      if (r<OUTER_RATIO-.01 || r>=1) { b[p+3]=0; continue; }
-      const ridge=.078*(vapor-.4)+.036*(detail-.5);
-      const shelf=smooth((r-OUTER_RATIO+.01+.15*ridge)/.02);
-      const frost=(1-smooth((r-.855+ridge)/.109))*smooth((Math.abs(r-233/448+.13*ridge)-.008)/.01);
-      const land=b[p+3]/255;
-      const h=heights[i]/255;
-      const water=detail+vapor*.47+.85*(1-frost*shelf);
-      let red=3+9*water, green=16+33*water, blue=37+57*water;
-      if (land>0) {
-        const slope=(heights[i-N-1]-heights[i+N+1])/255;
-        const light=.78+.32*detail+Math.max(-.47,Math.min(.58,2.1*slope));
-        const peaks=smooth((h-.28)/.4), snow=smooth((h-.57)/.25), sand=1-smooth(h/.11);
-        const humid=detail*.55+vapor*.45;
-        red+=(light*(105-56*humid+33*peaks+115*snow+81*sand)-red)*land;
-        green+=(light*(86+20*humid+13*peaks+118*snow+68*sand)-green)*land;
-        blue+=(light*(43+6*humid+46*peaks+155*snow+57*sand)-blue)*land;
-      }
-      b[p]=red; b[p+1]=green; b[p+2]=blue;
-      b[p+3]=255*shelf*Math.max(land,frost)*(1-smooth((r-.985)/.015));
     }
     ice.putImageData(sheet,0,0);
-    ocean.putImageData(regions,0,0);
-    shapeChart(ocean,N/2,N/2,N/2,N/2);
-    const guide=layer(1536,1536,true);
-    guide.drawImage(images.overview,0,0,1536,1536);
-    shapeChart(guide,768,768,384,384);
+    // Keep the entire cell, including the corners outside the ring tiles.
+    const size=images.overview.width,guide=layer(size,size,true);
+    guide.drawImage(images.overview,0,0);
+    shapeChart(guide,size/2,size/2,size/4,size/4);
     // Sample the procedural deck, never the projected weather inside the dome.
     const storm=layer(384,384),swirl=storm.createImageData(384,384);
     const sample=(u,v)=>density[(u&511)+512*(v&511)]/255-.32;
@@ -329,7 +317,7 @@ function createFallback(canvas, images) {
     const rim=hive.createRadialGradient(side/2,side/2,side*.486,side/2,side/2,side*.5);
     rim.addColorStop(0,'black');rim.addColorStop(1,'transparent');
     hive.globalCompositeOperation='destination-in';hive.fillStyle=rim;hive.fillRect(0,0,side,side);
-    return {ice:ice.canvas,strip,ocean:ocean.canvas,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas,hive:hive.canvas};
+    return {ice:ice.canvas,strip,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas,hive:hive.canvas};
   }
   const world=surroundings();
   // A single, world-locked relief for all the surrounding caverns. The
@@ -532,6 +520,12 @@ function createFallback(canvas, images) {
     ctx.drawImage(cave.tile.canvas,x-36*r,y-36*r,72*r,72*r);
     ctx.restore();
   }
+  function drawChart(image,half,brightness){
+    ctx.save();
+    if(brightness!==100)ctx.filter='brightness('+brightness+'%)';
+    ctx.drawImage(image,-half,-half,2*half,2*half);
+    ctx.restore();
+  }
   function backdrop({x,y,r,s,a},o) {
     const w=canvas.width, h=canvas.height;
     const extent=2+Math.max(Math.abs(x),Math.abs(w-x))/r+
@@ -545,7 +539,6 @@ function createFallback(canvas, images) {
     ctx.fillStyle=world.haze;
     ctx.fillRect(-320*extent,-320*extent,640*extent,640*extent);
     ctx.restore();
-    const detailed=o.outer&&o.atlas&&o.expanded;
     if(o.outer&&o.hive){
       if(extent>10){
         plateau??=distantCaverns();
@@ -556,15 +549,15 @@ function createFallback(canvas, images) {
       ctx.save();ctx.globalAlpha=(.04+.12*clamp(o.fog/105))*(o.hiveFade??1);ctx.fillStyle=world.fogBank;
       ctx.translate(o.fogTime*.063%(512/18),-o.fogTime*.02%(512/18));
       ctx.scale(1/18,1/18);ctx.fillRect(-18*extent-512,-18*extent-512,36*extent+1024,36*extent+1024);ctx.restore();
-      ctx.drawImage(world.hive,-Hive.span,-Hive.span,Hive.span*2,Hive.span*2);
+      drawChart(world.hive,Hive.span,o.brightness);
     }
-    else if(!detailed)ctx.drawImage(world.ice,-1.62,-1.62,3.24,3.24);
-    if (o.outer) {
-      if(detailed)ctx.drawImage(world.guide,-2,-2,4,4);
-      else ctx.drawImage(world.ocean,-1,-1,2,2);
+    if(o.outer){
+      drawChart(world.guide,2,o.brightness);
+      ctx.restore();
+      return;
     }
-    if(detailed||o.outer&&o.hive){ctx.restore();return}
-    const fog=ctx.createRadialGradient(0,0,o.outer ? .84 : .93,0,0,1.65);
+    ctx.drawImage(world.ice,-1.62,-1.62,3.24,3.24);
+    const fog=ctx.createRadialGradient(0,0,.93,0,0,1.65);
     fog.addColorStop(0,'rgba(49,92,139,0)');
     fog.addColorStop(.44,'rgba(47,86,123,.84)');
     fog.addColorStop(1,'rgba(16,39,69,.19)');
@@ -585,6 +578,8 @@ function createFallback(canvas, images) {
   };
   let frame=0,run='';
   draw.setWeather=feed=>{
+    weather=feed;
+    if(adjusted===undefined)return;
     const {sat,satTime,forecast}=feed.state();
     const next=forecast?forecast.time+'/'+forecast.run:'simulation';
     if(frame===satTime&&run===next)return;
@@ -605,7 +600,7 @@ function createFallback(canvas, images) {
       const f=smooth((Math.abs(v-.5)-.342)/.033);
       return a+(b-a)*f;
     };
-    const polar=map.clouds.getContext('2d');
+    const polar=clouds;
     {
       const dst=polar,n=N;
       const image=dst.createImageData(n,n),out=image.data;
@@ -613,16 +608,16 @@ function createFallback(canvas, images) {
       for(let j=0,k=0;j<n;j++){
         for(let i=0;i<n;i++,k+=4){
           const p=k>>2;
-          if(!map.fade[p])continue;
-          const idx=map.lookup[p],u=(idx%(2*n)+.5)/(2*n),v=(Math.floor(idx/(2*n))+.5)/n;
+          if(!fade[p])continue;
+          const idx=lookup[p],u=(idx%(2*n)+.5)/(2*n),v=(Math.floor(idx/(2*n))+.5)/n;
           // As in the volume shader, break up stretched ocean arcs with
           // detail in disk space. Leave the observed positions on land intact.
-          const ocean=smooth((v-.36)/.3)*(1-map.land[p]/255);
+          const ocean=smooth((v-.36)/.3)*(1-land[p]/255);
           const macro=noise(i>>1,j>>1),detail=noise(j+53,37-i);
           const field=.55*macro+.30*detail+.15*noise(i+j,i-j);
           const a=observed(u,clamp(v+.065*(macro-.5)*ocean));
           const density=clamp(.65+.57*field-ocean*(.59-.33*field));
-          out[k]=235;out[k+1]=245;out[k+2]=255;out[k+3]=a*density*map.fade[p]/255;
+          out[k]=235;out[k+1]=245;out[k+2]=255;out[k+3]=a*density*fade[p]/255;
         }
       }
       dst.putImageData(image,0,0);
@@ -669,13 +664,19 @@ function createFallback(canvas, images) {
     const r = v.r*(o.outer ? OUTER_RATIO : 1);
     ctx.resetTransform();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    colorize(o);
+    project(o.atlas);
+    if(!o.atlas)colorize(o);
     backdrop(v,o);
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(r, r*Math.max(s,.001));
     ctx.rotate(a);
-    ctx.drawImage(day.canvas, -1,-1,2,2);
+    if(!o.atlas)ctx.drawImage(day.canvas,-1,-1,2,2);
+    else if(!o.outer){
+      // A missing central tile must still show the polar lands.
+      ctx.save();ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
+      drawChart(world.guide,2/OUTER_RATIO,o.brightness);ctx.restore();
+    }
     if(atlas){
       ctx.save();ctx.resetTransform();
       ctx.filter='brightness('+o.brightness+'%)';
@@ -684,12 +685,6 @@ function createFallback(canvas, images) {
         ctx.drawImage(atlas,ox*(1-1/m),oy*(1-1/m),atlas.width/m,atlas.height/m);
       }else ctx.drawImage(atlas,0,0);
       ctx.restore();
-    }
-    if(o.outer&&o.atlas){
-      ctx.save();ctx.scale(1/OUTER_RATIO,1/OUTER_RATIO);
-      ctx.beginPath();ctx.rect(-2,-2,4,4);ctx.moveTo(.79,0);
-      ctx.arc(0,0,.79,0,tau);ctx.clip('evenodd');
-      ctx.drawImage(world.guide,-2,-2,4,4);ctx.restore();
     }
     if(o.outer&&o.hive&&o.hiveFade<1){
       // Cover the overview and streamed neighbour tiles in a single pass.
@@ -709,7 +704,8 @@ function createFallback(canvas, images) {
     // Keep the soft daytime glow separate from the ocean-only glint.
     // The existing twilight mask below attenuates both on the night side.
     const overview=o.shading?1-smooth((v.flight.scale-.8)/4.5):0;
-    const [u,w]=Carto.xy(sky.sun.lat,sky.sun.lon);
+    const angle=sky.sun.lon*tau/360,radius=(90-sky.sun.lat)/180;
+    const [u,w]=o.atlas?Carto.xy(sky.sun.lat,sky.sun.lon):[radius*Math.sin(angle),radius*Math.cos(angle)];
     if(overview>0){
       ctx.save();
       ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
@@ -731,7 +727,7 @@ function createFallback(canvas, images) {
       const shine = ctx.createRadialGradient(0,0,0,0,0,1);
       shine.addColorStop(0,'#ffecb5');
       shine.addColorStop(1,'rgba(255,209,127,0)');
-      ctx.globalAlpha = (1-map.land[i]/255)*o.glint/195;
+      ctx.globalAlpha = (1-land[i]/255)*o.glint/195;
       ctx.fillStyle = shine;
       ctx.fillRect(-1,-1,2,2);
       ctx.restore();
@@ -745,7 +741,7 @@ function createFallback(canvas, images) {
       const opacity = o.clouds*o.brightness/8500;
       for (let k = opacity; k > 0; k--) {
         ctx.globalAlpha = Math.min(1, k);
-        ctx.drawImage(map.clouds, -1,-1,2,2);
+        ctx.drawImage(clouds.canvas, -1,-1,2,2);
       }
       ctx.restore();
     }
@@ -775,7 +771,7 @@ function createFallback(canvas, images) {
       ctx.globalAlpha=clamp(o.clouds/140);ctx.drawImage(world.clouds,-1,-1,2,2);
       ctx.restore();
     }
-    if(o.outer&&o.atlas&&o.expanded){
+    if(o.outer){
       ctx.save();
       ctx.translate(x,y);ctx.scale(v.r,v.r*s);ctx.rotate(a);
       const veil=ctx.createRadialGradient(0,0,.84,0,0,1.42);

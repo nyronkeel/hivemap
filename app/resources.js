@@ -31,15 +31,33 @@ function atlasScript(src){
     document.head.append(script);
   });
 }
+// The offline packer reads this JSON table too. Build inputs live outside
+// terrain/ and must never be shown as loading frames.
+const surfaceFiles=Object.freeze({
+  "ice":"terrain/base/ice-gpu.png",
+  "moon":"terrain/base/moon-gpu.png",
+  "lights":"terrain/base/lights.jpg",
+  "land":"terrain/base/land.png",
+  "elevation":"terrain/base/elevation-gpu.png",
+  "day":"terrain/base/day.jpg",
+  "overview":"terrain/base/bays.webp",
+  "realms":"terrain/relief.webp",
+  "materials":"terrain/base/materials.jpg",
+  "observed":"terrain/base/observed.jpg",
+  "hive":"terrain/hive.webp",
+  "basin":"terrain/basin.webp",
+  "ledge":"terrain/ledge.jpg"
+});
+
 async function startLocalWeather(meteo,live){
   // Wait for one actual paint opportunity before unpacking the GRIB grids.
   await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
   if(typeof Forecast==='undefined'){
     if(location.protocol==='file:'){
-      await Promise.allSettled([atlasScript('forecast.js'),atlasScript('observed.js')]);
+      await Promise.allSettled([atlasScript('forecast.js'),atlasScript('observed.js'),atlasScript('weather-data.js')]);
     }else{
-      globalThis.OBSERVED='terrain/base/observed.jpg';
-      await atlasScript('terrain/base/forecast.js').catch(()=>{});
+      globalThis.OBSERVED=surfaceFiles.observed;
+      await atlasScript('forecast.js').catch(()=>{});
     }
   }
   // Missing local records are handled by the weather service. Its online
@@ -92,7 +110,7 @@ let hiveArchive;
 const hiveFiles=new Map();
 async function hiveImage(key,size){
   if(!globalThis.hiveImages){
-    if(location.protocol!=='file:')return loadImage('terrain/'+key+(key==='ledge'?'.jpg':'.webp'),size,1,hiveFiles);
+    if(location.protocol!=='file:')return loadImage(surfaceFiles[key],size,1,hiveFiles);
     await (hiveArchive??=new Promise((resolve,reject)=>{
       const script=document.createElement('script');
       script.src='hive-data.js';
@@ -104,19 +122,18 @@ async function hiveImage(key,size){
   return loadImage(globalThis.hiveImages[key],size,1);
 }
 
-async function loadSurfaceImages(small,materials=true){
+async function loadSurfaceImages(small,webgl=true){
   atlasBoot.decodeStartMs=performance.now();
   if(typeof textures==='undefined'&&location.protocol==='file:'){
-    await Promise.all(['textures.js','overview.js','relief.js'].map(atlasScript));
+    await Promise.all((webgl?['textures.js','relief.js']:['textures.js']).map(atlasScript));
   }
   const width=small?2048:4096;
-  const images={},queue=['ice','moon','lights','land','elevation','day','overview','realms'];
-  if(materials)queue.push('materials');
+  const images={},queue=['ice','moon','lights','land','elevation','day','overview'];
+  // Canvas never reads the height mask or the fine detail sampler.
+  if(webgl)queue.push('realms','materials');
   function source(k){
-    if(typeof textures!=='undefined')return k==='overview'?overviewData:k==='realms'?reliefData:textures[k];
-    if(k==='overview')return 'terrain/base/bays.webp';
-    if(k==='ice'||k==='elevation'||k==='moon')return 'terrain/base/'+k+'-gpu.png';
-    return k==='realms'?'terrain/relief.webp':'terrain/base/'+k+(k==='land'?'.png':'.jpg');
+    if(typeof textures==='undefined')return surfaceFiles[k];
+    return k==='realms'?reliefData:textures[k];
   }
   // Bound parallel decoding to avoid allocating multiple full-size bitmaps
   // while the driver links programs and the geometry worker is running.
@@ -126,7 +143,7 @@ async function loadSurfaceImages(small,materials=true){
       if(k==='materials'){
         try{
           if(typeof materialData==='undefined'&&location.protocol==='file:')await atlasScript('materials-data.js');
-          const url=typeof materialData==='undefined'?'terrain/base/materials.jpg':materialData;
+          const url=typeof materialData==='undefined'?surfaceFiles.materials:materialData;
           images.materials=await loadImage(url,2048,.5);
         }catch(e){console.warn('Optional texture unavailable',e)}
         continue;

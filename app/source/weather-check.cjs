@@ -3,10 +3,12 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const src=name=>fs.readFileSync(path.join(__dirname,'..',name+'.js'),'utf8');
 const GFS=Function(src('forecast')+';return Forecast')();
+const file=fs.readFileSync(path.join(__dirname,'../terrain/base/weather.grib2'));
+const bytes=file.buffer.slice(file.byteOffset,file.byteOffset+file.byteLength);
 const hour=3600000, key=Date.UTC(2026,11,15,3), now=key+30*hour;
-const original=GFS.cached();
+const original=GFS.cached(bytes);
 assert.equal(original.time,key);
-assert.equal(original.total.length,720*361);
+for(const name of ['low','mid','high','total','u','v'])assert.equal(original[name].length,720*361);
 let local;
 assert.equal(GFS.cycle(key,now),key-3*hour);
 assert.equal(GFS.cycle(key+3*hour,now),key-3*hour);
@@ -35,7 +37,7 @@ function fire(){
   assert.equal(delay,850);queue.delete(id);return fn();
 }
 (async()=>{
-  local=await GFS.cachedAsync();
+  local=await GFS.cachedAsync(undefined,bytes);
   const m=create(()=>{}),state=m.state;
   m.follow(key);m.start(false);await fire();
   assert(state().valid&&!state().sat);

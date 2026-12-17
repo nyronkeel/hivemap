@@ -21,6 +21,33 @@ const terrainMaterials=`
     float two=swatch(mat2(-1.914,1.04,-1.04,-1.914)*p+.41,tile,px*.459);
     return one*(1.-.75*smoothstep(940.,4700.,px))+.68*two;
   }
+  // Bridge the source map and metre-scale ground with two bands spanning
+  // ~18 and ~5 km. Evaluate at the same map point in all three programs.
+  vec3 regionalDetail(vec3 base,vec2 xy,float px,float height,float pale,float dry){
+    float visible=smoothstep(36000.,205000.,px)*(1.-smoothstep(8.e6,45.e6,px));
+    if(visible<.001)return base;
+    vec2 p=mat2(.91,.414,-.414,.91)*xy*1100.;
+    float ridge=smoothstep(.03,.16,height);
+    float woods=swatch(p,4.,px/1100.);
+    // Olive vegetation, like sand, has little blue. Use red versus
+    // green to keep lowland fields visible through the summer tint.
+    float farms=swatch(p*1.72,0.,px/1892.);
+    float arid=dry*smoothstep(.012,.112,base.r-base.g);
+    float field=smoothstep(.105,.30,base.g)*(1.-ridge)*(1.-arid)*(1.-pale);
+    float folds=mix(woods,farms,field);
+    vec2 q=mat2(-.81,.59,-.59,-.81)*xy*3850.+woods*.035;
+    float fine=swatch(q,3.,px/3850.);
+    float crags=swatch(p+.041*fine,7.,px/1100.);
+    float detail=mix(folds,crags,max(ridge,pale))+(.57-.31*field)*fine;
+    vec3 tone=base*(1.+clamp(detail*.89,-.39,.33));
+    tone+=field*farms*vec3(.185,.068,-.018);
+    // Keep vegetation tint out of alpine snow. Preserve local contrast
+    // on illuminated slopes without tinting sand or lowland fields.
+    float snow=ridge*pale*(1.-dry);
+    float luminance=dot(tone,vec3(.25,.62,.13));
+    tone=mix(tone,vec3(.93,.975,1.035)*luminance,snow*.83);
+    return mix(base,tone,visible*(1.-.44*arid));
+  }
   vec3 landDetail(vec3 base,vec2 p,float px,float h,float slope,float gain){
     float on=smoothstep(180.,1820.,px);
     if(on<=0.)return base;

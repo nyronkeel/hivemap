@@ -238,8 +238,13 @@ function decodeCity(bytes,z,x,y){
       const bases=out.buildings.filter(b=>b.minHeight===0).map(box);
       for(const outline of outlines){
         const {x,y,w,h}=box(outline);
-        const cap=caps.find(p=>Math.abs(p.b.height-outline.height)<2&&Math.abs(p.x-x)<w*.1&&
-          Math.abs(p.y-y)<h*.1&&p.w>w*.65&&p.w<=w*1.05&&p.h>h*.65&&p.h<=h*1.05);
+        const cap=caps.find(p=>{
+          // A cornice can overhang the shaft and start exactly at its top.
+          const joined=Math.abs(p.b.minHeight-outline.height)<.5;
+          const limit=joined?1.15:1.05;
+          return (joined||Math.abs(p.b.height-outline.height)<2)&&Math.abs(p.x-x)<w*.1&&
+            Math.abs(p.y-y)<h*.1&&p.w>w*.65&&p.w<=w*limit&&p.h>h*.65&&p.h<=h*limit;
+        });
         if(!cap||bases.some(p=>Math.abs(x-p.x)<p.w*.5&&Math.abs(y-p.y)<p.h*.5))continue;
         const support={...outline,height:cap.b.minHeight,support:true};
         out.buildings.push(support);bases.push(box(support));

@@ -10,7 +10,7 @@ From the repository root, serve the app over HTTP. No build or package installat
 python3 -m http.server 8080 --bind 127.0.0.1 --directory app
 ```
 
-Open [the local map](http://127.0.0.1:8080/). Relative URLs are resolved from `app/`. Some weather, address and city features use external services.
+Open [the local map](http://127.0.0.1:8080/). Relative URLs are resolved from `app/`. Only global cloud updates may contact external services by default. Keep city loading opt-in and submit online address queries only on explicit request. Location changes must never trigger point-weather requests.
 
 ## Make changes
 
@@ -32,7 +32,9 @@ node app/source/orloj-check.cjs
 node app/source/weather-check.cjs
 ```
 
-For visual changes, inspect the affected views on desktop and mobile. Test keyboard and touch controls, zoom and transitions between views. Check the browser console for loading or shader errors. Keep screenshots, logs and local test output outside the repository.
+For visual changes, test the affected views on desktop and mobile with keyboard and touch. Watch the actual flight live or review a short recording directly. Use individual frames for diagnosis. Check for loading and shader errors. Keep recordings, screenshots and logs outside the repository.
+
+With Playwright and WebGL2 available, run `node app/source/flight-profile.cjs` to measure a fixed offline descent from the hive to a Prague street at 1280 × 720. Set `CHROME` to a local Chromium executable if needed. Compare startup, frame intervals, internal resolution and tracked texture and mesh memory on the same GPU. The rate measures renderer submissions during motion.
 
 ## Find the right module
 
@@ -42,7 +44,7 @@ For visual changes, inspect the affected views on desktop and mobile. Test keybo
 | Ice walls and cell layout | `hive.js`, `glacier.js`, `cavern.js` |
 | Detail levels and rendering | `arctic.js`, `pyramid.js`, `surface.js`, `shader.js`, `antialias.js`, `fallback.js` |
 | City search, decoding and geometry | `city-ui.js`, `city-worker.js`, `city-decode.js`, `city-mesh.js` |
-| Weather and time | `meteorology.js`, `forecast.js`, `local-weather.js`, `sky.js` |
+| Weather and time | `meteorology.js`, `forecast.js`, `sky.js` |
 | Observation, telescope and clock | `observer.js`, `observer-math.js`, `starlight.js`, `telescope.js`, `orloj.js` |
 | Settings, languages and project links | `app.js`, `i18n.js`, `translations.js`, `about.js` |
 
@@ -54,9 +56,25 @@ Use English for new UI messages. Wrap dynamic strings in `tr()` and add a row in
 
 Test `?lang=uk`, `?lang=ru` and `?lang=en` as well as long translations. Check direct links such as `#about`, `#hive`, `#country-UKR`, `#city-prague`, `#ground`, `#stars` and `#orloj`. Use `?canvas=1` to test the fallback. Preserve hashes when changing language.
 
+## Surface assets
+
+`surfaceFiles` in `resources.js` is the shared manifest for the web loader and offline packer. Both renderers use the same source pixels. Resolution, shading and perspective vary by view.
+
+| Files under `app/` | Purpose |
+| --- | --- |
+| `terrain/base/bays.webp` and `terrain/ring/` | Overview and detailed outer lands. Use the same cell transform and blend limits in `hive.js` for Canvas and WebGL, including loading frames. |
+| `terrain/base/day.jpg`, `land.png`, `lights.jpg`, `*-gpu.png` | Day color, land mask, night lights, elevation, ice and Moon. The GPU suffix also applies to files shared with Canvas. |
+| Numbered folders under `terrain/` and `terrain/height/` | Projected map tiles and numeric terrain heights. `arctic.js` defines the resident and streamed levels. |
+| `terrain/hive.webp`, `basin.webp`, `relief.webp`, `ledge.jpg` | Neighboring cells, basin heights, outer relief and cliffs. |
+| `terrain/base/materials.jpg` and `ground*.webp` | Reusable detail textures and ground relief. |
+| `terrain/base/observed.jpg` and `weather.grib2` | Saved cloud mask and forecast. Sample them through `meteo.cloudAt` for local conditions. |
+| `source/inputs/` | Generator inputs only. Never display them directly or bundle them as extra surface textures. |
+
 ## Data and releases
 
-- Use the checked-in tiles for normal development. Running `python3 -B app/source/build.py` from the root validates tile dimensions, refreshes derived assets and writes the optional single-file edition. It requires Node.js and Pillow.
+- Write commits, pull requests, reviews, replies and repository documentation in English. Keep the localized interface in its target languages.
+- A deployment request includes a pull request, passing checks and an AI review of the latest commit. Address and reply to every finding, resolve the threads and obtain a clean review after any fixes. Only then merge, verify the main build, retain a rollback and check the deployed site.
+- Use the checked-in tiles for normal development. Running `python3 -B app/source/build.py` from the root validates tiles, writes ignored helpers for local file access and packages `HiveMap.html`. It requires Node.js and Python 3. Only the optional `--refresh-textures` flag needs Pillow and overwrites the ice, elevation and Moon derivatives.
 - The C++ terrain generators are separate from the web build. They need external source rasters and intermediate files. Work in a scratch directory with enough disk space. Compare regenerated results before replacing tracked tiles.
 - Run the relevant `app/source/*-check.cjs` scripts with Node. The image checks use libwebp and libjpeg command-line tools. The city network check uses external services. Keep screenshots, logs and benchmark output outside the source tree.
 - For a fork, review the project links, funding configuration and author’s note before publishing. Do not copy personal appeals into an unrelated project. Never commit credentials, private keys or deployment configuration.

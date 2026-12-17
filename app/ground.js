@@ -154,7 +154,7 @@ const groundGLSL=`
     if(w<1.){
       const vec2 taps[4]=vec2[4](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1));
       // One shared lookup site also keeps shader compilation small.
-      for(int i=0;i<min(4,int(view.w));i++)g+=taps[i]*heightAt(xy+taps[i]*.000015);
+      for(int i=0;i<min(4,terrainSteps);i++)g+=taps[i]*heightAt(xy+taps[i]*.000015);
       g/=.00003;
     }
     if(w>0.){
@@ -188,7 +188,13 @@ const groundGLSL=`
       float shoal=smoothstep(.14,.46,base.g-base.r);
       // A sloping shore can share a pixel with the horizontal water.
       // Project the wave footprint against sea level, not the cliff normal.
-      float waterPixel=metres/(view.z*world.x*camera.w*max(.001,-rd.z));
+      // Differentiate the ray-plane hit along both pixel axes. A single
+      // incidence correction blurs the sides of even a top-down view.
+      float focal=view.z*world.x*camera.w;
+      vec2 offset=vec2(gl_FragCoord.x,view.w-gl_FragCoord.y)-centerPx;
+      float drop=max(.001*focal,eye.x*focal+eye.y*offset.y);
+      float span=length(vec2(focal,eye.y*offset.x));
+      float waterPixel=metres*max(.001,-rd.z)*max(drop,span)/(drop*drop);
       result=closeWater(base,p,max(.0001,waterPixel),rd,light,shoal);
     }
     if(land>0.){
@@ -202,28 +208,31 @@ const groundGLSL=`
       float stone=max(cliff,smoothstep(.088,.21,relief+.063*rock+.024*grain));
       float frost=cold*(1.-cliff*.9);
       float desert=dry*(1.-cold);
-      vec2 tile=vec2(0.);
-      if(stone>.45)tile=vec2(1.,0.);
-      if(desert>.45&&cliff<.5)tile=vec2(0.,1.);
-      if(frost>.46)tile=vec2(1.);
+      // Keep fractional coverage at the edge of each biome. Previously
+      // a material threshold could paint a whole low hill in a flat colour.
+      float bare=smoothstep(.24,.68,stone);
+      float sand=smoothstep(.23,.71,desert)*(1.-smoothstep(.26,.72,cliff));
+      float snow=smoothstep(.16,.83,frost);
       float lod=clamp(log2(max(.001,metres/21.)),0.,8.);
       float span=4.*exp2(floor(lod));
       vec2 warp=vec2(rock,textureLod(ridgeMap,u.yx*2.,1.).r-.5);
       vec2 q=p+warp*1.35;
       q+=vec2(.39,.24)*textureLod(ridgeMap,u*16.,3.).r;
-      vec3 soil=groundSample(q,span,pixel,tile,rd,light,hill);
-      vec3 coarse=groundSample(q,span*2.,pixel,tile,rd,light,hill);
-      soil=mix(soil,coarse,smoothstep(.0,1.,fract(lod)));
-      if(frost>.12&&frost<.85){
-        vec2 other=vec2(1.,1.-tile.y);
-        vec3 face=groundSample(q,span,pixel,other,rd,light,hill);
-        float weight=smoothstep(.12,.85,frost);
-        soil=mix(soil,face,tile.y>.5?1.-weight:weight);
-      }
-      if(tile.x+tile.y==0.){
-        float tuft=textureLod(ridgeMap,u*8.,1.).r;
-        soil=mix(soil,vec3(.46,.365,.202),.35*smoothstep(.49,.85,tuft));
-        soil*=vec3(.81,.683,.76);
+      vec4 weights=vec4((1.-bare)*(1.-sand),bare*(1.-sand),sand,0.)*(1.-snow);
+      weights.w=snow;
+      vec3 soil=vec3(0.);
+      for(int i=0;i<min(4,terrainSteps);i++){
+        if(weights[i]<.001)continue;
+        vec2 tile=vec2(i&1,i>>1);
+        vec3 fine=groundSample(q,span,pixel,tile,rd,light,hill);
+        vec3 coarse=groundSample(q,span*2.,pixel,tile,rd,light,hill);
+        vec3 sampleColor=mix(fine,coarse,smoothstep(.0,1.,fract(lod)));
+        if(i==0){
+          float tuft=textureLod(ridgeMap,u*8.,1.).r;
+          sampleColor=mix(sampleColor,vec3(.46,.365,.202),.35*smoothstep(.49,.85,tuft));
+          sampleColor*=vec3(.81,.683,.76);
+        }
+        soil+=weights[i]*sampleColor;
       }
       // A wet texel of the low-resolution plate is not a useful albedo
       // for an elevated patch, even when the water blend is already zero.
@@ -233,6 +242,7 @@ const groundGLSL=`
       float macro=textureLod(ridgeMap,u,2.).r-.5;
       soil*=clamp(.97+.21*macro+.26*rock+.13*grain,.65,1.26);
       soil=mix(soil,base*(.68+.54*max(0.,dot(light,hill))),.37*smoothstep(80.,2900.,metres)*dryPlate);
+      soil=regionalDetail(soil,xy,METRES/pixel,relief,snow,sand);
       result=mix(result,soil,land);
     }
     vec3 night=vec3(.043,.064,.106)+result*vec3(.29,.36,.48);

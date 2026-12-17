@@ -1,25 +1,34 @@
 """Bundle the completed offline atlas and validate the tile inventory."""
-import base64, json, re, subprocess
+import argparse, base64, json, re, subprocess
 from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 dst = root.parent / 'HiveMap.html'
 blobs = root / 'terrain'
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--refresh-textures',action='store_true',help='Resize the source ice, elevation and Moon images with Pillow')
+args=parser.parse_args()
 subprocess.run(['node',str(root/'source/pack-borders.cjs')],check=True,cwd=root)
+outer=json.loads(subprocess.check_output(['node','-e',"""
+    const layers=require('./arctic.js')(require('./projection.js').OUTER_RATIO,require('./hive.js').span);
+    console.log(JSON.stringify(layers));
+"""],cwd=root))
 
-def inventory(prefix, levels):
-    """Include the full ring disk, even the center skipped by the viewer."""
+def inventory(prefix, levels, first=0, hole=0):
+    """Match pyramid.js, including its integer test for the unpainted center."""
     if prefix=='height/':
         for x in range(36):
             for y in range(18):
                 yield f'height/{x}/{y}'
         return
-    for z in range(levels):
+    for z in range(first,levels):
         n = 1 << z
         area = range(n) if z < 6 else range(7*n//16, 9*n//16)
         for x in area:
             for y in area:
-                dx = max(0, abs(2*x+1-n)-1)
-                dy = max(0, abs(2*y+1-n)-1)
+                ax,ay=abs(2*x+1-n),abs(2*y+1-n)
+                if hole and (ax+1)**2+(ay+1)**2 <= (hole*n)**2:
+                    continue
+                dx,dy=max(0,ax-1),max(0,ay-1)
                 if dx*dx + dy*dy < n*n:
                     yield f'{prefix}{z}/{x}/{y}'
 
@@ -38,14 +47,27 @@ def tile_size(data):
         return tuple(int.from_bytes(data[i:i+3], 'little') + 1 for i in (24, 27))
     return None
 
-if tile_size((blobs/'relief.webp').read_bytes()) != (2048,2048):
-    raise ValueError('Invalid exterior relief dimensions')
-if tile_size((blobs/'hive.webp').read_bytes()) != (2048,2048):
-    raise ValueError('Invalid hive dimensions')
+# Use the web loader's exact files for local helpers and the portable build.
+resources=(root/'resources.js').read_text()
+files=json.loads(re.search(r'const surfaceFiles=Object.freeze[(]({.*?})[)];',resources,re.S)[1])
+if args.refresh_textures:
+    from PIL import Image
+    for key,size in [('ice',(2048,1536)),('moon',(800,400)),('elevation',(2048,1024))]:
+        target=root/files[key]
+        tmp=target.with_suffix('.png.part')
+        with Image.open(root/'source'/'inputs'/(key+'.jpg')) as raw:
+            channel=raw if key=='moon' else raw.getchannel(0)
+            channel.resize(size,Image.Resampling.LANCZOS).save(tmp,'PNG',compress_level=4)
+        tmp.replace(target)
+for key in ('realms','hive','basin','overview'):
+    if tile_size((root/files[key]).read_bytes())!=(2048,2048):
+        raise ValueError(f'Invalid texture dimensions for {key}')
+
 urls = []
-for prefix, levels in [('', 8), ('ring/', 5), ('hive/', 5), ('height/', 1)]:
+layers=[(layer['prefix'],layer['max']+1,layer['residentLevel']+1,layer['hole']) for layer in outer]
+for prefix,levels,first,hole in [('',8,0,0),*layers,('height/',1,0,0)]:
     start = len(urls)
-    for key in inventory(prefix, levels):
+    for key in inventory(prefix,levels,first,hole):
         p = blobs / (key + '.webp')
         data = p.read_bytes()
         if tile_size(data) != ((600,600) if prefix=='height/' else (516,516)):
@@ -56,77 +78,40 @@ for prefix, levels in [('', 8), ('ring/', 5), ('hive/', 5), ('height/', 1)]:
             uri = 'data:image/webp;base64,' + base64.b64encode(data).decode()
             sidecar.write_text(f'window.terrainData("{key}","{uri}");\n')
     print(f'{len(urls)-start} tiles verified in {blobs/prefix}')
-(root/"relief.js").write_text("const reliefData='data:image/webp;base64,"+base64.b64encode((root/"terrain"/"relief.webp").read_bytes()).decode()+"';\n")
-def encoded_hive(key):
-    if key=='ledge':
-        data=(blobs/'ledge.jpg').read_bytes()
-        if not data.startswith(b'\xff\xd8'):
-            raise ValueError('Missing cliff texture')
-        return "ledge:'data:image/jpeg;base64,"+base64.b64encode(data).decode()+"'"
-    raw=(blobs/(key+'.webp')).read_bytes()
-    if tile_size(raw)!=(2048,2048):
-        raise ValueError('Invalid dimensions for '+key)
-    return key+":'data:image/webp;base64,"+base64.b64encode(raw).decode()+"'"
-(root/'hive-data.js').write_text('globalThis.hiveImages={'+','.join(map(encoded_hive,('hive','basin','ledge')))+'};\n')
-coasts=(blobs/'base'/'bays.webp').read_bytes()
-if tile_size(coasts)!=(2048,2048):
-    raise ValueError('Run node source/margins.cjs to build the central coast')
-(root/'overview.js').write_text("const overviewData='data:image/webp;base64,"+base64.b64encode(coasts).decode()+"';\n")
+def image_uri(key):
+    path=root/files[key]
+    mime={'.png':'png','.jpg':'jpeg','.webp':'webp'}[path.suffix]
+    return f'data:image/{mime};base64,'+base64.b64encode(path.read_bytes()).decode('ascii')
 
-# HTTP clients consume the original compressed binary assets. Keep the source
-# tables for local files and the portable document, without recompression.
-def write_base_assets():
-    folder=blobs/'base'
-    folder.mkdir(exist_ok=True)
-    def store(name,data):
-        path=folder/name
-        if not path.exists() or path.read_bytes()!=data:
-            path.write_bytes(data)
+def image_table(keys):
+    return '{'+','.join(key+":'"+image_uri(key)+"'" for key in keys)+'}'
 
-    layers=re.findall(r"(\w+):\s*'data:image/(jpeg|png);base64,([^']+)'",(root/'textures.js').read_text())
-    if {key for key,_,_ in layers}!={'moon','ice','clouds','lights','land','elevation','day'}:
-        raise ValueError('Unexpected texture keys')
-    for key,kind,value in layers:
-        store(key+('.jpg' if kind=='jpeg' else '.png'),base64.b64decode(value,validate=True))
-    # Prepare single-channel GPU resources at their native sampling size.
-    # Do this offline to avoid decoding the full source in every new tab.
-    from PIL import Image
-    from io import BytesIO
-    for key,size in [('ice',(2048,1536)),('moon',(800,400)),('elevation',(2048,1024))]:
-        src=folder/(key+'.jpg')
-        target=folder/(key+'-gpu.png')
-        if target.exists() and target.stat().st_mtime_ns>=src.stat().st_mtime_ns:
-            continue
-        with Image.open(src) as raw, BytesIO() as out:
-            channel=raw.getchannel(0) if key!='moon' else raw
-            channel.resize(size, Image.Resampling.LANCZOS).save(out,'PNG',compress_level=4)
-            store(target.name,out.getvalue())
-    photo=(root/'observed.js').read_text().split("data:image/jpeg;base64,",1)[1].split("'",1)[0]
-    store('observed.jpg',base64.b64decode(photo,validate=True))
+def write_helpers():
+    # Keep GL-only samplers and neighbouring cells out of the Canvas payload.
+    shared=('ice','moon','lights','land','elevation','day','overview')
+    (root/'textures.js').write_text('const textures='+image_table(shared)+';\n')
+    (root/'hive-data.js').write_text('globalThis.hiveImages='+image_table(('hive','basin','ledge'))+';\n')
+    for key,name,identifier in [('realms','relief','reliefData'),('materials','materials-data','materialData'),
+                                ('observed','observed','OBSERVED')]:
+        (root/(name+'.js')).write_text(f"const {identifier}='{image_uri(key)}';\n")
 
-    # Extract the six original GRIB records, preserving every byte. The tiny
-    # decoder and the snapshot load independently after first presentation.
-    code=(root/'forecast.js').read_text()
-    table=re.search(r'const snapshot=(\[.*?\]);',code,flags=re.S)
-    chunks=[base64.b64decode(i,validate=True) for i in json.loads(table[1])]
-    if len(chunks)!=6 or any(t[:4]!=b'GRIB' or t[-4:]!=b'7777' for t in chunks):
-        raise ValueError('Invalid offline forecast records')
-    store('weather.grib2',b''.join(chunks))
-    sizes=[len(t) for t in chunks]
-    code=code[:table.start()]+f'const sizes={sizes};'+code[table.end():]
-    code,n=re.subn(r'const raw=atob\(snapshot\[i\]\).*?raw.charCodeAt\(j\);',
-                   'const offset=sizes.slice(0,i).reduce((a,b)=>a+b,0);\n'
-                   '      const bytes=new Uint8Array(buffer,offset,sizes[i]);',code,flags=re.S)
-    if n!=1 or 'function cached()' not in code:
-        raise ValueError('Unknown GFS unpacker')
-    code=code.replace('function cached()', 'function cached(buffer=globalThis.atlasForecastBuffer)')
-    store('forecast.js',code.encode())
+    data=(blobs/'base'/'weather.grib2').read_bytes()
+    chunks=[]
+    pos=0
+    while pos<len(data):
+        size=int.from_bytes(data[pos+8:pos+16],'big')
+        if not 20<=size<=550000 or pos+size>len(data) or data[pos:pos+4]!=b'GRIB' or data[pos+size-4:pos+size]!=b'7777':
+            raise ValueError('Invalid offline forecast record')
+        chunks.append(base64.b64encode(data[pos:pos+size]).decode('ascii'))
+        pos+=size
+    if len(chunks)!=6:
+        raise ValueError('Expected six offline forecast records')
+    (root/'weather-data.js').write_text('globalThis.weatherSnapshot='+json.dumps(chunks)+';\n')
+    return chunks
 
-write_base_assets()
+weather=write_helpers()
 page=(root/'index.html').read_text()
-material=(blobs/'base'/'materials.jpg').read_bytes()
-(root/'materials-data.js').write_text("const materialData='data:image/jpeg;base64,"+base64.b64encode(material).decode()+"';\n")
-base_scripts=('textures.js','observed.js','forecast.js','relief.js','overview.js','materials-data.js')
+base_scripts=('textures.js','observed.js','weather-data.js','forecast.js','relief.js','materials-data.js')
 page=page.replace('<!-- Deferred base assets. -->','\n'.join(
     f'<script defer src="{js}"></script>' for js in base_scripts))
 page=page.replace('<!-- Deferred hive textures. -->','<script defer src="hive-data.js"></script>')
@@ -163,22 +148,17 @@ def asset(stream,key,data):
 
 def offline_source(stream,js):
     code=(root/js).read_text()
-    if js=='textures.js':
-        code=re.sub(r"\bclouds:\s*'data:image/[^']+',?",'',code)
     if js=='arctic.js':
         if "base:'terrain/'" not in code or 'embedded:null' not in code:
             raise ValueError('Unknown standalone terrain configuration')
         return code.replace("base:'terrain/'",'base:null').replace('embedded:null','embedded:atlasTiles')
-    if js=='forecast.js':
-        table=re.search(r'const snapshot=(\[.*?\]);',code,flags=re.S)
-        if not table:
-            raise ValueError('Missing offline forecast snapshot')
+    if js=='weather-data.js':
         keys=[]
-        for i,record in enumerate(json.loads(table[1])):
+        for i,record in enumerate(weather):
             keys.append(f'snapshot-{i}')
             asset(stream,keys[-1],record)
-        return code[:table.start()]+f'const snapshot=atlasEntries({json.dumps(keys)});'+code[table.end():]
-    if js in ('textures.js','hive-data.js','relief.js','overview.js','materials-data.js','observed.js'):
+        return f'globalThis.weatherSnapshot=atlasEntries({json.dumps(keys)});'
+    if js in ('textures.js','hive-data.js','relief.js','materials-data.js','observed.js'):
         def image(match):
             key=js+'-'+str(match.start())
             asset(stream,key,match[2])
@@ -211,7 +191,10 @@ def write_city_tiles(stream):
             data=path.read_bytes()
             if not re.fullmatch(r'\d+/\d+/\d+',key) or not data.startswith(magic):
                 raise ValueError(f'Invalid city tile: {key}')
-            asset(stream,'city-'+key,base64.b64encode(data).decode())
+            value=base64.b64encode(data).decode('ascii')
+            helper=path.with_name(path.name[:-len(suffix)]+'.js')
+            helper.write_text(f"globalThis.citySeeds??={{}};globalThis.citySeeds['{key}']='{value}';\n")
+            asset(stream,'city-'+key,value)
 
 tmp=dst.with_suffix('.html.part')
 with tmp.open('w') as stream:

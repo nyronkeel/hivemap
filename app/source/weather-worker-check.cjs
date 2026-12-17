@@ -9,8 +9,8 @@ const source=fs.readFileSync(path.join(root,'forecast.js'),'utf8');
 const file=fs.readFileSync(path.join(root,'terrain/base/weather.grib2'));
 const bytes=file.buffer.slice(file.byteOffset,file.byteOffset+file.byteLength);
 const valid=Date.UTC(2026,11,15,3);
-const exits=[];
-let active=0,transfers=0,requests=0;
+const exits=[],requests=[];
+let active=0,transfers=0;
 class Background {
   constructor(url){
     const blob=resolveObjectURL(url);
@@ -42,14 +42,19 @@ class Background {
 }
 const labels=['LCDC:low cloud layer','MCDC:middle cloud layer','HCDC:high cloud layer',
   'TCDC:entire atmosphere','UGRD:700 mb','VGRD:700 mb'];
+const records=[],cloudRanges=[];
 let pos=0;
 const index=labels.map((key,i)=>{
   const line=(i+1)+':'+pos+':d=2026121500:'+key+':3 hour fcst:';
+  const start=pos;
   pos+=file.readUInt32BE(pos+12);
+  if(i<4)cloudRanges.push('bytes='+start+'-'+(pos-1));
+  records.push(file.toString('base64',start,pos));
   return line;
 }).concat('7:'+file.length+':').join('\n');
+assert.equal(pos,file.length);
 async function localTransport(url,{headers}){
-  requests++;
+  requests.push(url.endsWith('.idx')?'index':headers.Range);
   let packet=index,status=200;
   if(!url.endsWith('.idx')){
     const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(headers.Range);
@@ -58,9 +63,9 @@ async function localTransport(url,{headers}){
   }
   return new Response(packet,{status,headers:{'content-length':String(packet.length)}});
 }
-function service(worker){
-  return Function('Worker','fetch','Date',source+';return Forecast')(
-    worker,localTransport,class extends Date{static now(){return valid+3600000}});
+function service(worker,weatherSnapshot){
+  return Function('Worker','fetch','Date','globalThis',source+';return Forecast')(
+    worker,localTransport,class extends Date{static now(){return valid+3600000}},{weatherSnapshot});
 }
 function verify(out){
   assert.equal(out.time,valid);
@@ -69,6 +74,18 @@ function verify(out){
   const digest=createHash('sha256').update(out.bands).update(out.wind).digest('hex');
   assert.equal(digest,'95db91d4d6a751135778ae195dd4134163ab6fe16700e12feedba720a59e070b');
   assert.equal(active,0);
+}
+async function liveClouds(forecast,local){
+  const live=await forecast.fetchAt(valid);
+  // Both wind records are listed in the index but must never be downloaded.
+  assert.deepEqual(requests.splice(0),['index',...cloudRanges]);
+  assert.equal(live.time,valid);
+  assert.deepEqual(live.bands,local.bands);
+  assert.equal(live.wind.length,720*361*2);
+  assert(live.wind.every(value=>Math.abs(value-128)<=18));
+  assert(live.wind.some(value=>value!==128));
+  assert.equal(active,0);
+  return live;
 }
 // Exercise the actual relief worker with tiny stand-ins for its unrelated
 // terrain tables. If the weather module is absent it still produces terrain.
@@ -86,7 +103,8 @@ const prepare=Function('Worker','meteo','simulatedWeather',`
   return prepareFields();
 `);
 async function test(){
-  const forecast=service(Background),start=performance.now();
+  // The standalone HTML uses a proxy that cannot itself cross a worker boundary.
+  const forecast=service(Background,new Proxy(records,{})),start=performance.now();
   const pending=forecast.cachedAsync();
   const sent=performance.now();
   let responding=false;
@@ -94,9 +112,10 @@ async function test(){
   verify(await pending);
   const finished=performance.now();
   assert(responding);
-  verify(await forecast.cachedAsync(undefined,bytes));
-  verify(await forecast.fetchAt(valid));
-  assert.equal(requests,7);
+  const local=await forecast.cachedAsync(undefined,bytes);
+  verify(local);
+  const live=await liveClouds(forecast,local);
+  assert.deepEqual(await liveClouds(service(undefined),local),live);
   assert.equal(transfers,3);
   const controller=new AbortController();
   const interrupted=forecast.cachedAsync(controller.signal);
@@ -104,6 +123,9 @@ async function test(){
   await assert.rejects(interrupted,{name:'AbortError'});
   assert.equal(active,0);
   await assert.rejects(forecast.cachedAsync(controller.signal),{name:'AbortError'});
+  await assert.rejects(service(Background).cachedAsync(),/NOAA GFS/);
+  await assert.rejects(service(Background,records.slice(0,4)).cachedAsync(),/NOAA GFS/);
+  await assert.rejects(forecast.cachedAsync(undefined,bytes.slice(0,12)),/NOAA GFS/);
   await assert.rejects(forecast.cachedAsync(undefined,bytes.slice(0,-1)),/NOAA GFS/);
   const bad=bytes.slice(0);
   new Uint8Array(bad)[0]=0;
@@ -123,7 +145,7 @@ async function test(){
   assert.equal(transfers,5);
   assert.equal(active,0);
   await Promise.all(exits);
-  console.log('GFS OK · embedded, binary, 6 ranges, cancellation, fallback, byte-exact, prewarm ·',
+  console.log('GFS OK · 6 offline fields, 4 live cloud ranges, cancellation, fallback, byte-exact, prewarm ·',
     'dispatch',Math.round(sent-start),'ms, ready',Math.round(finished-start),'ms');
 }
 test().catch(error=>{console.error(error);process.exitCode=1});

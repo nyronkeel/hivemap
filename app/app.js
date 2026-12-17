@@ -31,7 +31,7 @@ all('[data-icon]').forEach(n=>n.insertAdjacentHTML('afterbegin',icon(n.dataset.i
 const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const DAY=86400000,demo=/[?&](?:run|demo)=/.test(location.search),initialTime=demo?Date.UTC(2026,8,26,7,40):Date.now();
 const defaults={
-  districts:true,buildings:true,woods:true,streetNames:true,cityOnline:true,
+  districts:true,buildings:true,woods:true,streetNames:true,cityOnline:false,
   domeKm:16000,sunKm:6000,moonKm:5500,iceAnchor:true,radius:100,opacity:83,dome:true,meridians:true,
   hive:true,ocean:true,waterLevel:50,iceCover:45,waves:82,foam:65,nested:true,shells:true,shellOpacity:80,shellHeight:100,
   outer:true,expanded:true,realmLabels:false,currents:false,extra:false,fog:94,
@@ -55,6 +55,7 @@ const atlas=createAtlas(()=>dirty=true);
 const tiled=()=>o.atlas;
 const minZoom=()=>o.outer&&o.hive ? .022 : .5;
 const maxZoom=()=>tiled()?(gpu?33554432:256):9;
+let weatherStartup;
 const meteo=createMeteo(()=>{
   renderer?.setWeather?.(meteo);dirty=true;
   if(Lookout.active())Lookout.refresh();
@@ -133,6 +134,7 @@ function resolution(capture=false){
   // Avoid reducing a wide display to a tiny stretched preview. Keep
   // adaptive pacing on small windows and cap the extra GPU work on 4K.
   const floor=Math.min(410000,innerWidth*innerHeight*.245);
+  if(activeDraw&&!capture)pacing.fit(floor,innerWidth*innerHeight*(dpr*o.quality)**2);
   const cap=activeDraw&&!capture?Math.max(floor,pacing.pixels):refine?1100000:4000000;
   const density=Math.min(refine?Math.min(1,dpr*o.quality):dpr*o.quality,Math.sqrt(cap/(innerWidth*innerHeight)));
   const w=Math.max(1,Math.round(innerWidth*density)),h=Math.max(1,Math.round(innerHeight*density));
@@ -171,15 +173,15 @@ function getView(camera=cam){
   return viewFrame(camera,base,ratio,w/2,y,s,c);
 }
 function render(){
+  meteo.follow(time,playing?speed:0);
   if(Lookout.active()&&!Lookout.flat()){
     $('#cityCredit').hidden=true;renderer?.districts?.stop();dirty=false;Lookout.draw();return;
   }
-  if(!renderer.quick)meteo.follow(time,playing?speed:0);
   wide=getView();wide.zoom=cam.zoom;v={...wide,adjusted:tiled(),r:wide.r*(o.outer?OUTER_RATIO:1)};
   const sky=Sky.at(time);
   const d=earth.width/innerWidth;
   o.moving=activeDraw||settling;
-  o.lowMotion=o.moving&&pacing.preview;
+  o.lowMotion=activeDraw&&pacing.preview;
   o.cloudShift=cloudShift;
   o.fogTime=mistClock;o.waveTime=elapsed;
   if(stars.chart!==!o.outer)starfield(stars);
@@ -189,7 +191,8 @@ function render(){
   if(!clearOnly||!emptyFront)beginOverlay(ctx,innerWidth,innerHeight);
   emptyFront=clearOnly;
   if(renderer.quick)streetFrame(v);
-  if(renderer.quick&&v.flight.street){
+  // The target may be a street ahead of the eye at an offline tile edge.
+  if(renderer.quick&&v.flight.street&&(o.cityOnline||CityGeo.bundled(...CityGeo.fromDisk(v.flight.ex,v.flight.ey)))){
     displayDetail();displayHive();bodies={};
     renderer(v,o,sky);cityHud(v);
     $('#dial').style.transform='rotate('+cam.yaw+'deg)';
@@ -202,8 +205,12 @@ function render(){
     start(false,true).catch(showLoadError);return;
   }
 
-  const destination=gpu&&v.adjusted&&selectedCode?(activeDraw?centralView(goal):v):null;
-  if(gpu){atlas.prefetch(destination);dem?.prefetch(destination)}
+  const zoomApproach=activeDraw&&goal.zoom>cam.zoom&&goal.zoom>128;
+  const destination=gpu&&v.adjusted&&(selectedCode||zoomApproach)?(activeDraw?centralView(goal):v):null;
+  if(gpu){
+    if(destination)atlas.prefetch(destination);
+    dem?.prefetch(destination,v);
+  }
   if(o.borders&&destination?.adjusted&&destination.r>1000&&destination.flight.scale<150)prepareCountryPaths();
   if(dem?.update(v)){
     // The GPU now sees a different height patch. Re-anchor the eye in
@@ -215,9 +222,8 @@ function render(){
   streetFrame(v);
   // Near Earth, stop submitting the cavern and all neighbouring worlds.
   const hiveFade=o.outer&&o.hive ? 1-ease01((cam.zoom-.35)/.49) : 0;
-  const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive};
+  const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
   renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&goal.zoom<.85);
-  // The resident 1152px chart already exceeds the projected central disk.
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
   // The resident plate covers four radii in 1536–2048 texels.
   // During flight skip redundant mosaic uploads. At rest the atlas refines
@@ -226,6 +232,8 @@ function render(){
   const useTiles=!resident&&(!scene.hive||(gpu?wide.r*d>111:cam.zoom>.17));
   const mosaic=atlas.update(v,tiled()&&useTiles,earth,renderer,o.lost,
     o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,o.moving);
+  // Promote useful predictions to visible requests before dropping the rest.
+  if(gpu&&!destination)atlas.prefetch(null);
   displayDetail();
   displayHive();
   renderer({...wide,x:wide.x*d,y:wide.y*d,r:wide.r*d,zoom:cam.zoom},scene,sky,mosaic);
@@ -616,10 +624,7 @@ $('#photo').onclick=()=>{
   }
   const credit=[];
   if(renderer.districts?.current())credit.push('OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · Mapzen Terrain Tiles');
-  const weather=renderer.districts?.current()?.weather;
-  if(weather?.status==='ready'&&o.clouds){
-    credit.push('Open-Meteo · '+new Date(weather.time).toISOString().slice(0,16).replace('T',' ')+' UTC · '+weather.temp+(" "+tr("°C · Cloud cover")+" ")+weather.cloud+'%');
-  }else if(o.clouds){
+  if(o.clouds){
     const m=meteo.state();
     if(m.sat&&m.valid)credit.push('Contains modified EUMETSAT data · Matt Eason');
     credit.push(m.forecast?'NOAA GFS · '+new Date(m.forecast.time).toISOString().slice(0,16).replace('T',' ')+' UTC'+
@@ -704,7 +709,7 @@ function panelContent(page){
       ("<p class=\"source\">"+tr("Natural Earth · Areas are approximate. The top view shows all countries at the same area scale. The comparison excludes the ice ring and outer lands.")+"</p>");
     case 'weather':return '<div id="weatherReport" role="status"></div>'+control('refreshWx',tr("Refresh data"))+
       checkbox('live',tr("Auto-refresh every 3 hours"))+'<hr>'+range('clouds',tr("Cloud opacity"),0,100)+
-      range('cloudHeight',tr("Layer altitude"),0,220)+range('wind',tr("Wind speed"),-200,200)+
+      range('cloudHeight',tr("Layer altitude"),0,220)+range('wind',tr("Cloud drift"),-200,200)+
       (gpu?checkbox('volume',tr("Volumetric lighting")):("<p>"+tr("Canvas 2D · flat cloud layer")+"</p>"))+
       ("<p>"+tr("The forecast covers the central dome. If data is missing, clouds are based on a previous forecast from the last 72 hours or simulated. Outer clouds and the vortex are simulated separately.")+"</p>")+
       '<p class="source"><a href="https://clouds.matteason.co.uk/" target="_blank" rel="noopener">Matt Eason</a> · Contains modified EUMETSAT data · <a href="https://registry.opendata.aws/noaa-gfs-bdp-pds/" target="_blank" rel="noopener">NOAA GFS</a></p>';
@@ -749,7 +754,7 @@ function panelContent(page){
       control('domeReset',tr("Original shape"));
     case 'orloj':return Lookout.help();
     case 'observer':return control('look',icon('horizon')+(" "+tr("Ground")),'primary')+options([control('globeSky',tr("Sky")),control('orloj',tr("Orloj"))])+
-      ("<p>"+tr("Choose a point on the map or use the sliders. Select the UTC clock to change the time. Automatic weather updates send the selected coordinates and date to Open-Meteo.")+"</p>")+checkbox('marker',tr("Observer marker"))+
+      ("<p>"+tr("Choose a point on the map or use the sliders. Select the UTC clock to change the time.")+"</p>")+checkbox('marker',tr("Observer marker"))+
       range('lat',tr("Latitude"),-90,90,'°',.01)+range('lon',tr("Longitude"),-180,180,'°',.01)+checkbox('rays',tr("Lines to celestial bodies"))+
       ("<div class=\"data\" id=\"obResult\">"+"</div>"+"<p>"+tr("Altitudes are calculated using the WGS84 ellipsoid without refraction. You can enable atmospheric correction separately in Ground view.")+"</p>")+control('visit',tr("Zoom to point"));
     case 'date':return ("<label class=\"row\">"+tr("Date")+"<input id=\"dayInput\" type=\"date\" min=\"1410-01-01\" max=\"2100-12-31\" required value=\"")+new Date(time).toISOString().slice(0,10)+'"></label>'+
@@ -771,7 +776,7 @@ function panelContent(page){
       ("<h3>"+tr("Controls")+"</h3>"+"<p>"+tr("The magnifying glass opens the country list. In the hive and up close, drag to move the map. Hold Shift while dragging to rotate and tilt the camera. On a phone, swipe up or down with two fingers to tilt. Use two fingers to rotate and zoom the map. The cloud button opens weather controls.")+"</p>"+"<p>"+tr("In the overview, drag to rotate the camera. The arrow keys work at any distance. Zoom with the mouse wheel, two fingers or the + and − keys. Use W, A, S and D to move the camera over the map.")+"</p>")+
       ("<p>"+tr("Press G for Ground view or T for the telescope. Select a point on the central map to place the observer, or tap the outer ocean to toggle land names. Space starts or pauses time. R resets the view and Esc closes the panel.")+"</p>")+
       ("<h3>"+tr("Sources")+"</h3>"+"<p>"+"<a href=\"https://artemjew.ru/antidelusion/flat-earth-dome-model/\" target=\"_blank\" rel=\"noopener\">"+tr("Dome model")+"</a>"+" · "+"<a href=\"https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App\" target=\"_blank\" rel=\"noopener\">"+"Walter Bislin"+"</a>"+"</p>")+
-      ("<p>"+tr("Satellite data from NASA, GEBCO and VIIRS. Moon and clouds ·")+" "+"<a href=\"https://www.solarsystemscope.com/textures/\" target=\"_blank\" rel=\"noopener\">"+"Solar System Scope"+"</a>"+" (CC BY 4.0)."+"</p>");
+      ("<p>"+tr("Satellite data from NASA, GEBCO and VIIRS. Moon ·")+" "+"<a href=\"https://www.solarsystemscope.com/textures/\" target=\"_blank\" rel=\"noopener\">"+"Solar System Scope"+"</a>"+" (CC BY 4.0)."+"</p>");
   }
 }
 function renderSearch(query=''){
@@ -825,7 +830,12 @@ all('[data-panel]').forEach(n=>{
   n.onclick=()=>active===n.dataset.panel?closePanel():showPanel(n.dataset.panel);
 });
 fields.onkeydown=e=>{
-  if(e.target.id==='countryQuery'&&e.key==='Enter'){e.preventDefault();const hit=$('#nearby button')||$('#results button');if(hit)hit.click();else if(gpu)addressLookup()}
+  if(e.target.id!=='countryQuery'||e.key!=='Enter'||e.isComposing)return;
+  e.preventDefault();
+  const hit=$('#nearby button')||$('#results button');
+  if(hit)hit.click();
+  // Only the dedicated online button may submit an address to Photon.
+  else if(gpu&&!$('#addressBox').hidden)$('#addressBox button').focus();
 };
 fields.addEventListener('change',event=>{
   if(event.target.id==='language')HiveI18n.change(event.target.value);
@@ -844,6 +854,10 @@ fields.oninput=e=>{
   if(k==='iceAnchor'&&val)o.radius=defaults.radius;
   if(k==='quality')resolution();
   if(k==='live')meteo.auto(val);
+  if(k==='cityOnline'){
+    if(active==='countries')renderSearch($('#countryQuery').value);
+    else if(!val)cityRequest?.abort();
+  }
   if(k==='lat'||k==='lon'){o.marker=true;$('[data-key=marker]').checked=true}
   if(k==='outer'||k==='hive'){
     if(!val&&(mode==='hive'||beyondCenter(cam)))selectMode('3d',true);
@@ -1001,7 +1015,9 @@ async function start(recover=false,expand=false){
   const id=++startupId;
   const fallback=recover||location.search.includes('canvas=1');
   const small=fallback||innerWidth<700||navigator.deviceMemory<=4;
-  const quick=!fallback&&!expand&&location.hash.startsWith('#view=')&&parseStreetPose(location.hash.slice(6))&&startStreetLayer(earth);
+  const pose=!fallback&&!expand&&location.hash.startsWith('#view=')&&parseStreetPose(location.hash.slice(6));
+  // Outside the bundled city centres the terrain is the only offline ground.
+  const quick=pose&&CityGeo.bundled(pose.lat,pose.lon)&&startStreetLayer(earth);
   const loading=quick?{}:loadSurfaceImages(small,!fallback);
   const drawing=quick||(fallback?null:createSurface(earth,loading).catch(error=>{console.warn(error);return null}));
   let [images,initial]=await Promise.all([loading,drawing]);
@@ -1045,6 +1061,9 @@ async function start(recover=false,expand=false){
     activeDraw=false;document.body.classList.remove('travelling');
     start(true).catch(showLoadError);
   },{once:true});
+  // Street links, terrain expansion and context recovery share one loader.
+  // It waits for the first paint before fetching or unpacking weather data.
+  weatherStartup??=startLocalWeather(meteo,()=>o.live);
   if(recover){
     cam.zoom=Math.min(cam.zoom,maxZoom());goal.zoom=Math.min(goal.zoom,maxZoom());
     resize();renderer.setWeather?.(meteo);dirty=true;render();
@@ -1087,7 +1106,6 @@ async function start(recover=false,expand=false){
     if(o.hive&&gpu&&!(navigator.deviceMemory<=2))setTimeout(()=>schedule(prewarm),450);
   }
   renderer.setWeather?.(meteo);
-  if(!quick)startLocalWeather(meteo,()=>o.live);
   pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
   settleResolution();resolution();
   setSpeed(speed);play(playing);clock();render();

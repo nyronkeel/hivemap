@@ -41,11 +41,13 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory app
 
 Open [localhost](http://127.0.0.1:8080/). The web version uses static files and needs no package installation or API keys. For full 3D flight, use a browser with WebGL 2. A Canvas 2D overview is available when 3D rendering is unavailable.
 
-The repository includes map tiles, an offline weather snapshot and sample city centers in Kyiv, Paris, Prague and New York. Online address searches, weather updates and additional city tiles send queries or geographic coordinates to the corresponding providers. You can turn off weather updates and online city loading in their panels.
+The map includes terrain, a weather snapshot, a star catalog and parts of Kyiv, Paris, Prague and New York. The browser calculates the sky for your location and time. The ground and city views sample the same cloud grid as the map.
+
+Automatic updates request global cloud data. Turn off **Auto-refresh every 3 hours** in the cloud panel to use saved or simulated clouds. City loading starts off. Enable **Load online** to fetch additional streets and terrain for the area you visit. Typing searches local names. Only the online search button sends the query to Photon.
 
 ### Optional offline edition
 
-With Node.js, Python 3 and Pillow installed, run the following command from the repository root.
+With Node.js and Python 3 installed, run the following command from the repository root.
 
 ```sh
 python3 -B app/source/build.py
@@ -133,10 +135,9 @@ The surface texture combines eight single-channel contrast samples. Processing r
 
 ### Moon, clouds and weather
 
-- INOVE, [Solar System Scope](https://www.solarsystemscope.com/textures/), based on NASA data, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Earth Clouds 2K](https://www.solarsystemscope.com/textures/download/2k_earth_clouds.jpg) drives opacity and motion for simulated clouds. [Moon 2K](https://www.solarsystemscope.com/textures/download/2k_moon.jpg) is projected onto a disk with simulated phases and lighting.
+- INOVE, [Solar System Scope](https://www.solarsystemscope.com/textures/), based on NASA data, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Moon 2K](https://www.solarsystemscope.com/textures/download/2k_moon.jpg) is projected onto a disk with simulated phases and lighting.
 - **Contains modified EUMETSAT data**. [Live Cloud Maps](https://clouds.matteason.co.uk/) by [Matt Eason](https://github.com/matteason/live-cloud-maps) supplies the observed cloud mask. The app reprojects the mask, crops it near the poles and adds wind and volumetric effects.
-- [NOAA NCEP Global Forecast System](https://registry.opendata.aws/noaa-gfs-bdp-pds/) supplies cloud layers and wind.
-- [Open-Meteo](https://open-meteo.com/) provides hourly local weather data under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app selects values for the observation point and simulation time. [Open-Meteo service terms](https://open-meteo.com/en/terms) limit the free hosted API to noncommercial use. For commercial operation, use a suitable plan, replace the service or disable local weather requests.
+- [NOAA NCEP Global Forecast System](https://registry.opendata.aws/noaa-gfs-bdp-pds/) supplies four cloud cover grids. The saved snapshot also contains wind vectors. For online updates, Hive Map computes cloud drift locally. When no usable data is available, a deterministic simulation supplies cloud cover and motion.
 
 ### Polar lands and outer worlds
 

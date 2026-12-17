@@ -10,7 +10,9 @@
 /app/terrain/base/lines.js
 /app/relief.js
 /app/hive-data.js
-/app/overview.js
+/app/textures.js
+/app/observed.js
+/app/weather-data.js
 /app/materials-data.js
 # Local development
 .env

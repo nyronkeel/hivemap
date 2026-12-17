@@ -344,10 +344,12 @@ const Hive=(()=>{
       return t*t*(3-2*t);
     }
   };
+  // Crossfade in source coordinates, before either renderer bends the rings.
+  const ringBlend=Object.freeze({start:.745,end:.812});
   // The entire spiral, including its cirrus, fits the strait in bays.webp.
   const storm={x:.625,y:.705,radius:.155};
   return {cells,span,sites,nearest,offset,slope,lift,crest,firstRadius,secondRadius,centralRims,chartRadius,
-    unbend,perimeter,wall,cliff,passage,storm,
+    unbend,perimeter,wall,cliff,passage,storm,ringBlend,
     lens,lensGLSL,frustum,viewportInside};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=Hive;

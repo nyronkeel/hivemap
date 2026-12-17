@@ -1,7 +1,7 @@
 'use strict';
 // Observing and comparing use one clock, position and Hipparcos catalogue.
 const Lookout=(()=>{
-  let modeName='',saved,canvas,c,weather,wx={},dirtyView=true,lastKey='',lastSky;
+  let modeName='',saved,canvas,c,dirtyView=true,lastKey='',lastSky;
   let yaw=Math.PI,pitch=.39,viewAngle=79,lines=true,showLines=null,bend=true,clouds=true;
   let chartLines=true,clockZero,chosen=null,pan=null,zoomAnchor=0;
   let width,height,ratio,cx,cy,radius,focal,top,bottom;
@@ -64,7 +64,7 @@ const Lookout=(()=>{
     return noise;
   }
   // Project wind-advected cloud optical depth onto the view frustum.
-  // Local coverage is hourly, the fine structure is deterministic.
+  // Sample the same coverage as the map and generate fine structure locally.
   function weatherLayer(day,dusk,field){
     if(!clouds||!field||field.cloud<=0)return;
     const n=cloudNoise(),w=Math.min(560,Math.ceil(width*.57)),h=Math.ceil(w*height/width);
@@ -203,37 +203,28 @@ const Lookout=(()=>{
     c.fillStyle=g;c.fillRect(0,0,width,height);
     Orloj.paint(c,{x:cx,y:cy,r:radius,time,lat:o.lat,lon:o.lon,sky,frame,mechanical:!!type});
   }
-  function report(sun,luna,backup){
+  function report(sun,luna,field){
     const ab=sun.alt>=-.266?tr("Day"):sun.alt>=-6?tr("Twilight"):sun.alt>=-12?tr("Nautical twilight"):sun.alt>=-18?tr("Astronomical twilight"):tr("Night");
     text('#lookSeason',Sky.season(time,o.lat)+' · '+ab);
     text('#lookCoords',Math.abs(o.lat).toFixed(3)+'° '+(o.lat<0?tr("S"):tr("N"))+'  '+Math.abs(o.lon).toFixed(3)+'° '+(o.lon<0?tr("W"):tr("E")));
     text('#lookSun span',degree(sun.alt));text('#lookMoon span',degree(luna.alt));
     $('#lookSun').setAttribute('aria-label',(tr("Sun")+" ")+degree(sun.alt));
     $('#lookMoon').setAttribute('aria-label',(tr("Moon")+" ")+degree(luna.alt));
-    const data=wx.status==='ready'?wx.temp.toFixed(1)+' °C · '+Math.round(wx.cloud)+(tr("% cloud cover ·")+" ")+wx.wind.toFixed(1)+(" "+tr("m/s")):({
-      loading:tr("Loading weather…"),unavailable:tr("No data for this date"),error:tr("Weather unavailable · Retry"),offline:o.live?tr("Paused to load weather"):tr("Auto-refresh off")
-    })[wx.status];
-    text('#lookConditions',data);
-    const model=$('#lookModel');
-    model.hidden=!backup;
-    if(backup)model.textContent=backup.time===null?tr("Simulated clouds"):
-      (tr("GFS clouds ·")+" ")+new Date(backup.time).toISOString().slice(0,16).replace('T',' ')+' UTC';
-    const source=$('#lookWeather a');
-    source.hidden=wx.status!=='ready';
-    if(!source.hidden)source.textContent=wx.source+' · '+fmt(new Date(wx.time).getUTCHours())+':00 UTC · Open‑Meteo';
+    text('#lookConditions',tr("Cloud cover")+' · '+Math.round(field.cloud)+'%');
+    text('#lookModel',field.time===null?tr("Simulated clouds"):
+      tr("GFS clouds ·")+' '+new Date(field.time).toISOString().slice(0,16).replace('T',' ')+' UTC');
     if(modeName!=='clock')text('#lookBearing',flat()?(chosen?(tr("At the zenith ·")+" ")+(chosen.name||'HIP '+chosen.hip):tr("Tap the map to select a point")):modeName==='dome'?tr("Zenith at center · visible stars"):(tr("Azimuth")+" ")+Math.round(wrap(yaw/RAD))%360+(tr("° · altitude")+" ")+degree(pitch/RAD));
   }
   function draw(){
     const key=[Math.floor(time/1000),o.lat,o.lon,modeName,playing,speed,seeking,o.live].join('/');
     if(!dirtyView&&key===lastKey&&!flat())return;
     dirtyView=false;lastKey=key;
-    wx=weather.sample(o.lat,o.lon,time,o.live&&(!playing||Math.abs(speed)<=3600)&&!seeking);
+    const field=meteo.cloudAt(o.lat,o.lon,time);
     const sky=Sky.at(time),dome=modeName==='dome';
     const physical=modeName==='ground'||dome;
     const frame=ObserverMath.frame(o.lat,o.lon,time,physical&&bend);
     const sun=frame.body(sky.sun),luna=frame.body(sky.moon);
-    const backup=modeName==='ground'&&clouds&&wx.status!=='ready'?meteo.cloudAt(o.lat,o.lon,time):null;
-    lastSky={sun,luna};report(sun,luna,backup);
+    lastSky={sun,luna};report(sun,luna,field);
     lines=modeName==='ground'?(showLines??sun.alt<-2):chartLines;
     pressed('#lookLines',lines);
     if(flat()){
@@ -265,8 +256,8 @@ const Lookout=(()=>{
     if(dome||sun.alt<-2||lines)drawStars(dome?1:ease01((-sun.alt-2)/10));else visible.length=0;
     bodies(sky,sun,luna);
     if(!dome){
-      weatherLayer(day,dusk,backup||wx);
-      Horizon.paint(c,{width,height,cx,cy,focal,yaw,pitch,lat:o.lat,lon:o.lon,sun,day,dusk,time,wx});
+      weatherLayer(day,dusk,field);
+      Horizon.paint(c,{width,height,cx,cy,focal,yaw,pitch,lat:o.lat,lon:o.lon,sun,day,dusk,time,wx:{cover:clouds?field.cloud/100:0}});
     }
     compass();
   }
@@ -294,7 +285,6 @@ const Lookout=(()=>{
       const settings={};
       for(const k of ['outer','atlas','map','shading','spin','marker','rays','orbits','sun','moon','labels','autoPhase','overlay','beltSky'])settings[k]=o[k];
       saved={settings,cam:{...cam},goal:{...goal},selectedCode,mode,focus:document.activeElement};
-      weather=LocalWeather.create(refresh);
       if(center&&tiled()&&cam.zoom>2){
         const hit=pickPoint(v,v.flight.x0,v.flight.y0);
         if(hit)Object.assign(o,hit);
@@ -312,7 +302,7 @@ const Lookout=(()=>{
     if(!saved)return;
     closePanel(false);modeName='';$('#lookout').hidden=true;
     document.body.classList.remove('observing');delete document.body.dataset.look;
-    weather.dispose();weather=null;cloudSheet=null;
+    cloudSheet=null;
     canvas.width=canvas.height=1;
     Object.assign(o,saved.settings);cam=saved.cam;goal=saved.goal;
     selectedCode=saved.selectedCode;mode=saved.mode;
@@ -358,7 +348,7 @@ const Lookout=(()=>{
     const stamp=$('#lookCoords').textContent+' · '+new Date(time).toISOString().slice(0,19).replace('T',' ')+' UTC';
     copy.fillText(stamp,12,height-29,width-24);
     copy.fillText(modeName==='clock'?(tr("Orloj ·")+" ")+$('#gears').selectedOptions[0].textContent:
-      modeName==='dome'?tr("XHIP · Sky"):wx.status==='ready'?(tr("Weather from Open-Meteo ·")+" ")+$('#lookConditions').textContent:tr("Ground view"),12,height-11,width-24);
+      modeName==='dome'?tr("XHIP · Sky"):$('#lookConditions').textContent+' · '+$('#lookModel').textContent,12,height-11,width-24);
     const file=modeName;
     copy.canvas.toBlob(blob=>{
       if(!blob)return;
@@ -380,14 +370,7 @@ const Lookout=(()=>{
       notice(bend?tr("Horizon correction +")+(lift*60).toFixed(1)+'′':tr("Geometric altitudes without refraction"));refresh();
     };
     $('#lookClouds').onclick=()=>{clouds=!clouds;pressed('#lookClouds',clouds);refresh()};
-    $('#lookConditions').onclick=()=>{
-      if(wx.status==='error')weather.retry();
-      else if(wx.status==='ready')notice((tr("Precipitation")+" ")+wx.precip+(" "+tr("mm · pressure")+" ")+Math.round(wx.pressure)+(" "+tr("hPa · wind")+" ")+wx.direction+'°');
-      else if(wx.status==='offline'){
-        if(!o.live){o.live=true;meteo.auto(true)}else play(false);
-      }else if(wx.status==='unavailable')showPanel('date');
-      refresh();
-    };
+    $('#lookConditions').onclick=()=>showPanel('weather');
     $('#toPrague').onclick=()=>{o.lat=50.08696;o.lon=14.42076;refresh()};
     $('#clockHelp').onclick=()=>showPanel('orloj');
     $('#alignGears').onclick=()=>{align();notice(tr("Hands aligned with the sky for the selected time"))};
