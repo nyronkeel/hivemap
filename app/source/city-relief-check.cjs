@@ -3,6 +3,9 @@
 // non-planar height field. No WebGL context, worker or network required.
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(__dirname+'/../city-draw.js','utf8');
+const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';return THREE')();
+const triangle=new THREE.BufferGeometry(),materials=new Map(),draws=new Map();
+let accept,discard;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
 const chunks=new Set(),neighbors=new Map(),diagonals=new Map();
@@ -10,8 +13,8 @@ let chunk;
 function resource(){allocated++;return {}}
 function remove(){allocated--}
 const gl=new Proxy({
-  createTexture:resource,createBuffer:resource,createVertexArray:resource,createFramebuffer:resource,
-  deleteTexture:remove,deleteBuffer:remove,deleteVertexArray:remove,deleteFramebuffer:remove,
+  createTexture:resource,createFramebuffer:resource,
+  deleteTexture:remove,deleteFramebuffer:remove,
   isContextLost:()=>false,getUniformLocation:(_,key)=>key,
   uniform4f:(key,...v)=>{
     if(key==='chunk'){chunk=v[0]+'/'+v[1];chunks.add(chunk)}
@@ -44,15 +47,28 @@ const options={districts:true,terrain:100,brightness:100,cityOnline:true,buildin
 const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
   x:1.5,y:1.5,left:0,top:0,ox:1.5,oy:1.5,m:[1000,0,0,1000],span:1000}};
 const seeds=new Set();
-const creation=vm.runInNewContext(source.slice(source.indexOf('function createDistricts'))+'\ncreateDistricts',{
-  cityProgram(){compiles++;return {mesh:{},cast:{},sky:{}}},createShaderBatch:()=>({ready:async()=>{}}),
-  ...Function(fs.readFileSync(__dirname+'/../waves.js','utf8')+';return {setWater,setWaterOrigin}')(),
+const creation=vm.runInNewContext(source+'\ncreateDistricts',{
+  THREE,mapEngines:new Map([[gl,{triangle,materials}]]),
+  releaseMapProgram(_,p){materials.get(p).dispose();materials.delete(p)},
+  createShaderBatch(){
+    compiles++;
+    return {begin(name,options){
+      materials.set(name,new THREE.RawShaderMaterial({name,depthTest:false,depthWrite:false,...options}));
+      return {program:name,shader(){}};
+    },ready:async()=>{}};
+  },
+  renderMapMesh(_,g,material){
+    assert(g.isBufferGeometry);
+    if(!draws.has(material.name))draws.set(material.name,new Set());
+    draws.get(material.name).add(g);
+  },
+  ...Function(fs.readFileSync(__dirname+'/../waves.js','utf8')+';return {setWater,setWaterOrigin,waterGLSL}')(),
   navigator:{deviceMemory:4},performance:{now:()=>now},innerWidth:800,innerHeight:600,
   CityGeo:{frame:f=>f,seeds,geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
   dirty:false,requestAnimationFrame:()=>{},ease01:t=>clamp(t,0,1),RAD:Math.PI/180,clamp,
   cityStream:(_accept,_discard,heights,detail)=>({
-    tiles:new Map(),reset(){this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
-    update(){updates++;if(!upload)heights(pixels)},
+    tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
+    update(){accept=_accept;discard=_discard;updates++;if(!upload)heights(pixels)},
     refine(x,y,width){
       stale=()=>detail({x,y,span:1000,width},pixels,null);
       return true;
@@ -91,8 +107,23 @@ async function test(){
     assert(Math.abs(eye[2]-reference(x,y)-1.75)<1e-6);
     assert(Math.abs(creation.rise(x,y)-reference(x,y))<1e-6);
   }
-  creation.tiles.set('centre',{x:1,y:1,born:1,blocks:{n:6,vao:{}},counts:{tallest:20,roads:1,buildings:1}});
+  const centre={slot:0,x:1,y:1,born:1,counts:{tallest:20,roads:1,buildings:1}};
+  const mesh=new Float32Array(6*8);
+  accept(centre,{pixels,mesh,trees:new Float32Array()});
+  creation.tiles.set('centre',centre);
+  const {pos,extra}=centre.blocks.attributes;
+  assert.equal(pos.data.array,mesh);assert.equal(extra.data,pos.data);
+  assert.deepEqual([pos.data.stride,pos.offset,extra.offset,centre.blocks.drawRange.count],[8,0,4,6]);
   draw(45);assert(solar[0]>0&&drift[0]<0&&shade[3]>0);assert.equal(casts,1);
+  assert(draws.get('district-shadow').has(centre.blocks));
+  pos.data.onUploadCallback();assert.equal(pos.data.array,null);assert.equal(extra.count,6);
+  assert.equal(materials.get('district-shadow').blendEquation,THREE.MaxEquation);
+  assert.equal(materials.get('districts').depthFunc,THREE.LessDepth);
+  for(const name of ['district-sky','districts']){
+    const m=materials.get(name);
+    assert.equal(m.blending,THREE.CustomBlending);assert.equal(m.blendSrcAlpha,THREE.OneFactor);
+    assert.equal(m.depthTest,name==='districts');assert.equal(m.depthWrite,name==='districts');
+  }
   draw(45);assert.equal(casts,1); // unchanged sun reuses the mask
   draw(-45);assert(solar[0]<0&&drift[0]>0);assert.equal(casts,2);
   options.buildings=false;draw(-45);assert.equal(shade[3],0);
@@ -106,9 +137,18 @@ async function test(){
   // Both positions have the same snapped shadow bounds. Only the tree
   // draw distance changes, so the cached caster mask must be invalidated.
   options.woods=true;
-  creation.tiles.set('edge',{slot:2,x:0,y:1,born:1,trees:{n:2,vao:{}},counts:{}});
+  const edge={slot:2,x:0,y:1,born:1,counts:{}};
+  accept(edge,{pixels,mesh:new Float32Array(),trees:new Float32Array(8)});
+  creation.tiles.set('edge',edge);
+  assert(edge.trees.isInstancedBufferGeometry&&edge.trees.attributes.pos.isInstancedBufferAttribute);
+  assert.equal(edge.trees.attributes.corner,edge.trees.attributes.extra);
+  assert.deepEqual([...edge.trees.index.array],[0,1,2,2,1,3]);
+  assert.equal(creation.stats().trees,2);
   Object.assign(pose.flight,{x:1.69,y:1.5,ox:1.69,oy:1.5,span:2000});
   draw();assert.equal(drift[3],1);
+  assert(draws.get('district-shadow').has(edge.trees));
+  assert(draws.get('districts').has(edge.trees));
+  edge.trees.attributes.pos.onUploadCallback();assert.equal(edge.trees.attributes.pos.array,null);
   const withTrees=casts;
   draw();assert.equal(casts,withTrees);
   pose.flight.x=pose.flight.ox=1.71;
@@ -116,7 +156,9 @@ async function test(){
   pose.flight.x=pose.flight.ox=1.69;
   draw();assert.equal(drift[3],1);assert.equal(casts,withTrees+3);
   // The standalone sky must cover every pixel before the world is skipped.
-  creation.tiles.clear();
+  let released=0;
+  for(const g of [centre.blocks,edge.trees])g.addEventListener('dispose',()=>released++);
+  creation.tiles.forEach(discard);creation.tiles.clear();assert.equal(released,2);
   Object.assign(pose.flight,{D:25/2e7,street:{weight:1,tilt:.1,focal:600,height:1.75}});
   draw();assert(!covers());assert.equal(weather[3],0);
   for(let x=0;x<3;x++)for(let y=0;y<3;y++){
@@ -125,6 +167,10 @@ async function test(){
   }
   now+=165;draw();assert(!covers());assert.equal(weather[3],.5);assert.equal(weather[0],.325);
   now+=165;draw();assert(covers());assert.equal(weather[3],1);assert.equal(weather[0],.2);
+  assert(draws.get('district-sky').has(triangle));
+  const grid=[...draws.get('districts')].find(g=>g.attributes.pos.itemSize===2);
+  assert.equal(grid.index.count,64*64*6);
+  grid.addEventListener('dispose',()=>released++);
   // A 125° lens 500 m above the city sees past the adjacent 800 m edges,
   // even though the orbit distance remains just 25 m.
   Object.assign(pose.flight,{x:1.5,y:1.5,ox:1.5,oy:1.5,span:1600,m:[1600,0,0,1600]});
@@ -143,7 +189,8 @@ async function test(){
   assert.deepEqual(neighbors.get('1/1'),[1,1,0,1],'feather only the missing east neighbor');
   assert(!covers());assert.equal(weather[3],0,'do not skip world over missing streets');
   pose.flight.left++;assert(!covers(),'a previous window cannot cover the new position');
-  creation.stop();assert.equal(allocated,0);assert.equal(creation.rise(1,1),0);
+  creation.dispose();assert.equal(allocated,0);assert.equal(creation.rise(1,1),0);
+  assert.equal(released,3);assert.equal(materials.size,0);
   console.log('OK —',points.length**2,'camera heights, shadows, lamps, street continuity, offline coverage, GL release');
 }
 test().catch(error=>{console.error(error);process.exitCode=1});

@@ -67,4 +67,27 @@ for(const n of [1,6,7,8,24,64,128]){
   }
   assert.equal(vertices.length,2*(n+1)**2);assert.equal(seen.size,n*n);
 }
-console.log('OK — cancellable resolution fade, reduced motion, pressure and basin coverage');
+// A paused Canvas hive must redraw at full DPR on the very next frame
+// after either a touch gesture or a keyboard camera step ends.
+const app=read('app');
+const canvasLoop=Function('framePacer','detailFade',[
+  app.slice(app.indexOf('let activeDraw=false'),app.indexOf('let layout;')),
+  app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
+  `
+  const gpu=false,ready=true,playing=false,innerWidth=390,innerHeight=844,dpr=2,speed=1;
+  const o={outer:true,hive:true,quality:1},cam={zoom:.067},earth={},renderer={},pointers=new Set();
+  const idle=()=>false,document={body:{classList:{toggle:idle}}},Telescope={active:idle},Lookout=Telescope;
+  const requestAnimationFrame=idle,clock=idle,frames=[];
+  let last=0,dirty=false,moved=false,motion=false;
+  const cameraMoving=()=>motion,advanceCamera=()=>{motion=false};
+  function render(){frames.push([earth.width,earth.height]);dirty=false}
+  resolution();
+  return {frames,tick,pointers,drag(){moved=dirty=true},step(){motion=true}};
+  `
+].join('\n'))(framePacer,detailFade);
+canvasLoop.pointers.add(1);
+canvasLoop.drag();canvasLoop.tick(100);
+canvasLoop.pointers.clear();canvasLoop.tick(117);
+canvasLoop.step();canvasLoop.tick(134);canvasLoop.tick(151);canvasLoop.tick(168);
+assert.deepEqual(canvasLoop.frames,[[390,844],[780,1688],[390,844],[780,1688]]);
+console.log('OK — cancellable resolution fade, paused Canvas refinement, reduced motion, pressure and basin coverage');

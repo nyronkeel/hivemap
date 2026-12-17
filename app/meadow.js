@@ -2,7 +2,7 @@
 // Local instances only. A 32 m sliding grid stays fixed in world coordinates.
 // The vertex stage reconstructs its roots on the same relief used by rayGap.
 function meadowProgram(gl,batch){
-  const job=batch.begin('meadow');
+  const job=batch.begin('meadow',{depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth});
   job.shader(gl.VERTEX_SHADER,`#version 300 es
     precision highp float;
     uniform highp sampler2D ridgeMap, mosaic;
@@ -70,7 +70,7 @@ function meadowProgram(gl,batch){
   return job.program;
 }
 function createMeadow(gl,main){
-  let pending=false,program=null,u,release=0;
+  let pending=false,program=null,u,geometry,release=0;
   async function prepare(){
     pending=true;
     try{
@@ -78,6 +78,9 @@ function createMeadow(gl,main){
       await batch.ready();
       if(gl.isContextLost())return;
       program=p;
+      // The vertex shader generates six triangles per clump from the IDs.
+      geometry=new THREE.InstancedBufferGeometry();
+      geometry.setDrawRange(0,18);
       u=Object.fromEntries(['ridgeMap','mosaic','patchUV','groundFrame','groundDetail','lens','basis','weather','light']
         .map(k=>[k,gl.getUniformLocation(program,k)]));
       dirty=true;
@@ -88,7 +91,8 @@ function createMeadow(gl,main){
     const show=f.blend>.99&&f.alt*20000000<35&&fields[0].texture&&elevation>1e-6&&elevation<.121;
     if(!show){
       if(program&&!release)release=setTimeout(()=>{
-        gl.deleteProgram(program);program=null;pending=false;release=0;
+        geometry.dispose();geometry=null;
+        releaseMapProgram(gl,program);program=null;pending=false;release=0;
       },4500);
       return false;
     }
@@ -113,9 +117,9 @@ function createMeadow(gl,main){
     const b=o.brightness*.01;
     gl.uniform3f(u.light,b*(.115+.885*day),b*(.19+.81*day),b*(.30+.7*day));
     groundFrame(gl,u.groundFrame,u.groundDetail,fields,f);
-    gl.depthFunc(gl.LESS);
-    gl.drawArraysInstanced(gl.TRIANGLES,0,18,n*n*25/16);
-    gl.disable(gl.DEPTH_TEST);gl.useProgram(main);
+    geometry.instanceCount=n*n*25/16;
+    renderMapMesh(gl,geometry,mapEngines.get(gl).materials.get(program));
+    gl.useProgram(main);
   }
   return {draw,visible};
 }

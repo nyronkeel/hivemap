@@ -56,13 +56,13 @@ function streetFrame(v){
 // Direct #view links share the city renderer and weather field. World
 // textures, distant terrain and caverns wait until the user pulls back.
 function startStreetLayer(canvas){
-  const gl=canvas.getContext('webgl2',{alpha:true,antialias:false,depth:true,premultipliedAlpha:false});
+  const gl=mapContext(canvas);
   if(!gl)return;
   const districts=createDistricts(gl,null);
   const antialias=createAntialias(gl,null,()=>{dirty=true});
   let fence;
   function paint(v,opts,sky){
-    gl.viewport(0,0,canvas.width,canvas.height);
+    beginMapFrame(gl,null);
     gl.clearColor(.17,.24,.31,1);gl.clear(gl.COLOR_BUFFER_BIT);
     districts.draw(v,opts,sky,v.flight.scale);
     antialias();

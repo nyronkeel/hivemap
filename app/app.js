@@ -50,6 +50,10 @@ const ctx=front.getContext('2d');
 const panel=$('#panel'), fields=$('#fields');
 const scrub=$('#scrub'),dayFormat=new Intl.DateTimeFormat(HiveI18n.language,{day:'numeric', month:'long',year:'numeric',timeZone:'UTC'});
 const fmt=n=>String(n).padStart(2,'0');
+// Presentation is independent of scene quality, camera and resource selection.
+// With ?canvas=1 copy the finished frame immediately, before the next swap.
+let presentation=new URLSearchParams(location.search).get('canvas')==='1'?earth.getContext('2d'):null;
+let sceneCanvas=presentation?document.createElement('canvas'):earth;
 let dpr=1,gpu=false, bodies={}, prevDate, cloudShift=0, lastCloudTime=time;
 const atlas=createAtlas(()=>dirty=true);
 const tiled=()=>o.atlas;
@@ -130,12 +134,15 @@ function settleResolution(afterFlight=false){
   },afterFlight?165:900);
 }
 function resolution(capture=false){
-  const refine=settling&&!capture&&o.quality<=1;
+  // Canvas warps the hive in strips. Limit that work to one sample per
+  // CSS pixel during gestures, independent of GPU timing feedback.
+  const refine=!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
+  const adaptive=gpu&&activeDraw&&!capture;
   // Avoid reducing a wide display to a tiny stretched preview. Keep
   // adaptive pacing on small windows and cap the extra GPU work on 4K.
   const floor=Math.min(410000,innerWidth*innerHeight*.245);
-  if(activeDraw&&!capture)pacing.fit(floor,innerWidth*innerHeight*(dpr*o.quality)**2);
-  const cap=activeDraw&&!capture?Math.max(floor,pacing.pixels):refine?1100000:4000000;
+  if(adaptive)pacing.fit(floor,innerWidth*innerHeight*(dpr*o.quality)**2);
+  const cap=adaptive?Math.max(floor,pacing.pixels):refine?1100000:4000000;
   const density=Math.min(refine?Math.min(1,dpr*o.quality):dpr*o.quality,Math.sqrt(cap/(innerWidth*innerHeight)));
   const w=Math.max(1,Math.round(innerWidth*density)),h=Math.max(1,Math.round(innerHeight*density));
   if(earth.width!==w||earth.height!==h){earth.width=w;earth.height=h}
@@ -172,6 +179,16 @@ function getView(camera=cam){
   const y=(top+h-bottom)/2+(upper-lower)*base/2+entry*(base*camera.zoom*3.60*c-(mobile?27:0));
   return viewFrame(camera,base,ratio,w/2,y,s,c);
 }
+function paintScene(view,options,sky,mosaic){
+  if(presentation&&(sceneCanvas.width!==earth.width||sceneCanvas.height!==earth.height)){
+    sceneCanvas.width=earth.width;sceneCanvas.height=earth.height;
+  }
+  renderer(view,options,sky,mosaic);
+  if(presentation){
+    presentation.globalCompositeOperation='copy';
+    presentation.drawImage(sceneCanvas,0,0);
+  }
+}
 function render(){
   meteo.follow(time,playing?speed:0);
   if(Lookout.active()&&!Lookout.flat()){
@@ -194,7 +211,7 @@ function render(){
   // The target may be a street ahead of the eye at an offline tile edge.
   if(renderer.quick&&v.flight.street&&(o.cityOnline||CityGeo.bundled(...CityGeo.fromDisk(v.flight.ex,v.flight.ey)))){
     displayDetail();displayHive();bodies={};
-    renderer(v,o,sky);cityHud(v);
+    paintScene(v,o,sky);cityHud(v);
     $('#dial').style.transform='rotate('+cam.yaw+'deg)';
     if(active==='settings')syncCamera();
     dirty=false;return;
@@ -236,7 +253,7 @@ function render(){
   if(gpu&&!destination)atlas.prefetch(null);
   displayDetail();
   displayHive();
-  renderer({...wide,x:wide.x*d,y:wide.y*d,r:wide.r*d,zoom:cam.zoom},scene,sky,mosaic);
+  paintScene({...wide,x:wide.x*d,y:wide.y*d,r:wide.r*d,zoom:cam.zoom},scene,sky,mosaic);
   if(clearOnly){
     bodies={};
     cityHud(v);
@@ -333,20 +350,22 @@ function tick(t){
     o.ocean&&o.outer&&o.hive&&o.waves>0&&cam.zoom<.415||
     o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
   const fps=(moving||pointers.size||dirty||o.spin)?60:Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
-  if(dt>=1/fps-.001||dirty||moving){
-
-    const interactive=gpu&&(moving||pointers.size>0||!!o.spin);
+  const interactive=(gpu||o.outer&&o.hive&&cam.zoom<.84)&&
+    (moving||pointers.size>0&&(gpu||moved)||!!o.spin);
+  if(dt>=1/fps-.001||dirty||moving||!gpu&&activeDraw&&!interactive){
     if(activeDraw!==interactive){
-      activeDraw=interactive;pacing.begin();
-      refining=false;fadeDetail.cancel();
-      if(!interactive)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
+      activeDraw=interactive;
+      if(gpu){
+        pacing.begin();
+        refining=false;fadeDetail.cancel();
+        if(!interactive)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
+      }
       document.body.classList.toggle('travelling',activeDraw);
-      if(interactive)resolution();
-      // The final camera pose was already submitted on the last moving
-      // frame. Keep that image until refinement unless the clock advances.
-      if(interactive)dirty=true;
+      // Only WebGL has a delayed refinement pass. Repaint Canvas at full
+      // resolution on release, even when the clock is paused.
+      if(interactive||!gpu){resolution();dirty=true}
     }
-    else if(interactive&&pacing.update(dt*1000,fenceBlocked))resolution();
+    else if(gpu&&interactive&&pacing.update(dt*1000,fenceBlocked))resolution();
     fenceBlocked=false;
     last=t;
     if(playing&&!seeking){
@@ -769,7 +788,7 @@ function panelContent(page){
       range('stars',tr("Starry sky"),0,100)+range('atmosphere',tr("Atmosphere"),0,150)+
       range('brightness',tr("Map brightness"),50,150)+range('terrain',tr("Terrain"),0,200)+range('glint',tr("Reflections on water"),0,150)+range('wind',tr("Cloud drift"),-100,100)+
       ("<h3>"+tr("Scene presets")+"</h3>")+options([control('cinema',tr("Single dome")),control('north',tr("Four lands")),control('light',tr("Full daylight"))])+
-      '<hr>'+control('reset',tr("Reset all settings"))+("<p>"+tr("Graphics mode ·")+" ")+(gpu?'WebGL 2':'Canvas 2D')+'</p>';
+      '<hr>'+control('reset',tr("Reset all settings"))+("<p>"+tr("Graphics mode ·")+" ")+(gpu?(presentation?'Three.js · Canvas 2D':'Three.js · WebGL 2'):'Canvas 2D')+'</p>';
     case 'help':return projectInfo()+("<p>"+tr("Hive shows the cave entrance. Select Fly inside, then drag to rotate the camera. Choose To Earth or zoom in on the center to hide neighboring cells.")+"</p>"+"<p>"+tr("Open the Island guide in Map layers to visit individual islands. Pole zooms in on the polar archipelago. Lands beyond the ice opens two rings of outer lands. Select NASA to see satellite imagery of the Arctic.")+"</p>"+"<p>"+tr("The pole is at the center of the overview map. Lines of latitude form rings. Outlines are adjusted toward the south. The grid preserves the relative areas of present-day countries. Lengths and angles depend on location. Antarctica forms an ice ring around the central map.")+"</p>")+
       ("<p>"+tr("The Sun and Moon are projected onto the dome using approximate astronomical coordinates.")+"</p>")+
       ("<h3>"+tr("Hive")+"</h3>"+"<p>"+tr("Zoom out or choose Hive to see neighboring worlds. Select a cell to zoom in. Choose 3D view to return to the center. Adjust the glass height and transparency under Sky dome.")+"</p>")+
@@ -1013,13 +1032,16 @@ document.addEventListener('visibilitychange',()=>last=null);
 let startupId=0;
 async function start(recover=false,expand=false){
   const id=++startupId;
-  const fallback=recover||location.search.includes('canvas=1');
+  const fallback=recover;
   const small=fallback||innerWidth<700||navigator.deviceMemory<=4;
   const pose=!fallback&&!expand&&location.hash.startsWith('#view=')&&parseStreetPose(location.hash.slice(6));
   // Outside the bundled city centres the terrain is the only offline ground.
-  const quick=pose&&CityGeo.bundled(pose.lat,pose.lon)&&startStreetLayer(earth);
+  let quick;
+  if(pose&&CityGeo.bundled(pose.lat,pose.lon)){
+    try{quick=startStreetLayer(sceneCanvas)}catch(error){console.warn(error)}
+  }
   const loading=quick?{}:loadSurfaceImages(small,!fallback);
-  const drawing=quick||(fallback?null:createSurface(earth,loading).catch(error=>{console.warn(error);return null}));
+  const drawing=quick||(fallback?null:createSurface(sceneCanvas,loading).catch(error=>{console.warn(error);return null}));
   let [images,initial]=await Promise.all([loading,drawing]);
   // A context loss during the transition from a direct street link may
   // have started a replacement renderer on another canvas.
@@ -1042,17 +1064,21 @@ async function start(recover=false,expand=false){
       if(id!==startupId){for(const image of Object.values(images))image.close?.();return}
     }
     const c=earth.cloneNode(false);earth.replaceWith(c);earth=c;
-    images.hive=await hiveImage("hive",1024);
+    presentation=null;sceneCanvas=earth;
+    const compact=innerWidth<700||navigator.deviceMemory<=4;
+    [images.hive,images.ledge]=await Promise.all([
+      hiveImage('hive',1024),hiveImage('ledge',compact?512:1024).catch(()=>null)
+    ]);
     renderer=createFallback(earth,images);
     earth.addEventListener('contextrestored',()=>{dirty=true});
   }
   for(const key of Object.keys(images)){
     const img=images[key];
     if(img instanceof HTMLCanvasElement)img.width=1;
-    img.close?.();delete images[key];
+    img?.close?.();delete images[key];
   }
   if(id!==startupId)return;
-  if(gpu&&!expand)earth.addEventListener('webglcontextlost',e=>{
+  if(gpu&&!expand)sceneCanvas.addEventListener('webglcontextlost',e=>{
     refining=settling=fenceBlocked=false;clearTimeout(settle);fadeDetail.cancel();
     e.preventDefault();ready=false;gpu=false;renderer?.districts?.stop();renderer=null;
     dem?.dispose();atlas.clear();dem=null;heightAt=()=>0;

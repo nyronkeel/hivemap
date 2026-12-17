@@ -15,7 +15,8 @@ Open [the local map](http://127.0.0.1:8080/). Relative URLs are resolved from `a
 ## Make changes
 
 - Start with `app/index.html` for markup and script order, `app/style.css` for layout and `app/app.js` for startup and input handling. The deferred scripts share a scope, so load dependencies before their callers.
-- Keep the WebGL renderer and the 2D fallback usable. Preserve offline behavior when changing network requests.
+- Use one Three.js scene pipeline for normal, sync and Canvas presentation. Keep the CPU fallback for missing or lost WebGL 2 contexts. Preserve offline behavior.
+- `shader.js` owns the renderer, shared geometry and material lifecycle. Keep direct access to r187 program handles and multi-draw ranges isolated here. The shaders use fixed sampler slots and reconstruct the camera from the flight pose. Rebuild `vendor/three.js` only when changing the pinned dependencies or `source/three-entry.mjs`. Install `three@0.187.0` and `esbuild@0.25.12` in a temporary directory, set `NODE_PATH` to its `node_modules`, then run `node app/source/bundle-three.cjs`.
 - Update localized labels, tooltips and accessible names together. Check that long translations fit on narrow screens.
 - `app/source/` contains checks and data generators. Inspect a generator before running it, since it may overwrite files in `app/terrain/`. Preserve data attribution and third-party notices when changing assets or vendored code.
 
@@ -34,7 +35,7 @@ node app/source/weather-check.cjs
 
 For visual changes, test the affected views on desktop and mobile with keyboard and touch. Watch the actual flight live or review a short recording directly. Use individual frames for diagnosis. Check for loading and shader errors. Keep recordings, screenshots and logs outside the repository.
 
-With Playwright and WebGL2 available, run `node app/source/flight-profile.cjs` to measure a fixed offline descent from the hive to a Prague street at 1280 × 720. Set `CHROME` to a local Chromium executable if needed. Compare startup, frame intervals, internal resolution and tracked texture and mesh memory on the same GPU. The rate measures renderer submissions during motion.
+With Playwright and WebGL 2, run `node app/source/renderer-check.cjs` for mobile presentation parity and context loss. Run `node app/source/flight-profile.cjs` for the fixed offline descent to a Prague street at 1280 × 720. Set `CHROME` to a local Chromium executable if needed. Compare startup, frame intervals, internal resolution and tracked texture and mesh memory on the same GPU. The rate measures renderer submissions during motion.
 
 ## Find the right module
 

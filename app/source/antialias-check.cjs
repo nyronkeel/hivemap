@@ -31,7 +31,8 @@ function fixture(main){
     deleteProgram(p){assert.equal(p,pass);state.deleted++}
   };
   const batch={begin:()=>({shader(){},program:pass}),ready:()=>Promise.resolve()};
-  const create=Function('createShaderBatch',src+';return createAntialias')(()=>batch);
+  const create=Function('createShaderBatch','renderMapPass','releaseMapProgram',src+';return createAntialias')(
+    ()=>batch,g=>g.drawArrays(g.TRIANGLES,0,3),(g,p)=>g.deleteProgram(p));
   const apply=create(gl,main,()=>state.redraws++);
   function draw(){
     apply(day);

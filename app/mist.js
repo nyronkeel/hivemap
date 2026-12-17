@@ -8,7 +8,9 @@ function createMist(gl,main,shaders){
       vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
       gl_Position=vec4(2.0*p-1.0,0.,1.);
     }`;
-  const volume=shaders.begin('mountain fog'),composite=shaders.begin('fog composite');
+  const volume=shaders.begin('mountain fog'),composite=shaders.begin('fog composite',{
+    transparent:true,blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneMinusSrcAlphaFactor
+  });
   volume.shader(gl.VERTEX_SHADER,vertex);
   volume.shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
@@ -144,15 +146,14 @@ function createMist(gl,main,shaders){
       gl.uniform2f(u.offset,-o.fogTime*.067,o.fogTime*.026);
       phase=stable?(phase+.618034)%1:0;
       gl.uniform3f(u.temporal,phase,stable ? .68*(1-dt/.34) : 0,hasDepth?1:0);
-      gl.drawArrays(gl.TRIANGLES,0,3);
+      renderMapPass(gl,volume.program);
       gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);
       current=next;lastView=key;lastTime=o.fogTime;
     }
     gl.bindTexture(gl.TEXTURE_2D,frames[current].texture);
     gl.useProgram(composite.program);gl.uniform2f(u.scale,1/w,1/h);
-    gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.ONE,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-    gl.drawArrays(gl.TRIANGLES,0,3);
-    gl.disable(gl.BLEND);gl.bindTexture(gl.TEXTURE_2D,day);gl.useProgram(main);
+    renderMapMesh(gl,mapEngines.get(gl).triangle,composite.material);
+    gl.bindTexture(gl.TEXTURE_2D,day);gl.useProgram(main);
   }
   draw.release=()=>{
     for(const {texture,buffer} of frames){gl.deleteTexture(texture);gl.deleteFramebuffer(buffer)}

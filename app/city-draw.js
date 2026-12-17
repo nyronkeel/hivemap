@@ -1,8 +1,11 @@
 'use strict';
-// Own VAOs and array texture targets, so the existing terrain samplers and
-// full-screen passes stay bound. Texture storage is only allocated on approach.
+// The district meshes share the map renderer. Array texture targets keep the
+// terrain samplers bound and allocate storage only on approach.
 function cityProgram(gl,batch){
-  const job=batch.begin('districts');
+  // Separate alpha factors keep opaque ground opaque beneath a fading tile.
+  const coverage={blending:THREE.CustomBlending,blendSrc:THREE.SrcAlphaFactor,
+    blendDst:THREE.OneMinusSrcAlphaFactor,blendSrcAlpha:THREE.OneFactor};
+  const job=batch.begin('districts',{...coverage,depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth});
   job.shader(gl.VERTEX_SHADER,`#version 300 es
   precision highp float;
   layout(location=0) in vec4 pos;
@@ -311,7 +314,7 @@ function cityProgram(gl,batch){
   }`);
   // Compile the optional sky separately. The street mesh path has only
   // attribute-based vertices, the sky has no samplers or geometry inputs.
-  const air=batch.begin('district-sky');
+  const air=batch.begin('district-sky',coverage);
   air.shader(gl.VERTEX_SHADER,`#version 300 es
   precision highp float;
   uniform vec4 lens,basis;
@@ -368,8 +371,8 @@ function cityProgram(gl,batch){
   }
   void main(){color=vec4(skyColour(),weather.w);}`);
   // Orthographic silhouettes in local ground coordinates. Project the
-  // existing VAOs, so courtyards, overhangs and adjoining tiles agree.
-  const cast=batch.begin('district-shadow');
+  // same meshes, so courtyards, overhangs and adjoining tiles agree.
+  const cast=batch.begin('district-shadow',{...coverage,blendEquation:THREE.MaxEquation});
   cast.shader(gl.VERTEX_SHADER,`#version 300 es
   precision highp float;
   layout(location=0) in vec4 pos;
@@ -400,8 +403,9 @@ function cityProgram(gl,batch){
 }
 function createDistricts(gl,main){
   const target=gl.TEXTURE_2D_ARRAY;
+  const {materials,triangle}=mapEngines.get(gl);
   let paint,height,grid,program,pending=false,u,size,demBorn=0,visible=null,failed=false,relief,activeKey='',since;
-  let street,patch,request,quad,samples,lowest=0;
+  let street,patch,request,samples,lowest=0;
   let caster,castU,mask,buffer,shadow;
   function arrayTexture(unit,w,n,format=gl.RGBA8){
     gl.activeTexture(gl.TEXTURE0+unit);
@@ -413,29 +417,39 @@ function createDistricts(gl,main){
     for(const edge of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(target,edge,gl.CLAMP_TO_EDGE);
     return tex;
   }
-  function geometry(data,dim,instances=false){
+  // The worker transfers immutable arrays. The context-loss path starts
+  // a fresh renderer, so discard the CPU copy after the first GPU upload.
+  function uploaded(){this.array=null}
+  function blocks(data){
     if(!data.length)return;
-    const vao=gl.createVertexArray(),buffer=gl.createBuffer();
-    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
-    for(let i=0;i<dim/4;i++){
-      gl.enableVertexAttribArray(i);
-      gl.vertexAttribPointer(i,Math.min(dim,4),gl.FLOAT,false,dim*4,i*16);
-      if(instances)gl.vertexAttribDivisor(i,1);
-    }
-    if(instances){
-      gl.bindBuffer(gl.ARRAY_BUFFER,quad.buffer);
-      gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,2,gl.FLOAT,false,8,0);
-    }
-    gl.bindVertexArray(null);gl.bindBuffer(gl.ARRAY_BUFFER,null);
-    return {vao,buffer,n:data.length/dim,bytes:data.byteLength};
+    const g=new THREE.BufferGeometry(),vertices=new THREE.InterleavedBuffer(data,8).onUpload(uploaded);
+    g.setAttribute('pos',new THREE.InterleavedBufferAttribute(vertices,4,0));
+    g.setAttribute('extra',new THREE.InterleavedBufferAttribute(vertices,4,4));
+    g.setDrawRange(0,vertices.count);
+    g.bytes=data.byteLength;
+    return g;
   }
-  function dispose(g){if(g){gl.deleteVertexArray(g.vao);gl.deleteBuffer(g.buffer)}}
+  function trees(data){
+    if(!data.length)return;
+    const g=new THREE.InstancedBufferGeometry();
+    const centers=new THREE.InstancedBufferAttribute(data,4).onUpload(uploaded);
+    // Both shaders use the same corners under different attribute names.
+    // Each tile owns its little quad so eviction cannot invalidate a peer.
+    const corners=new THREE.Float32BufferAttribute([0,0,1,0,0,1,1,1],2);
+    g.setAttribute('pos',centers);
+    g.setAttribute('extra',corners);
+    g.setAttribute('corner',corners);
+    g.setIndex([0,1,2,2,1,3]);
+    g.instanceCount=centers.count;
+    g.bytes=data.byteLength+corners.array.byteLength+g.index.array.byteLength;
+    return g;
+  }
   const stream=cityStream((t,data)=>{
     shadow=null;
     gl.activeTexture(gl.TEXTURE2);gl.bindTexture(target,paint);
     gl.texSubImage3D(target,0,0,0,t.slot,size,size,1,gl.RGBA,gl.UNSIGNED_BYTE,data.pixels);
-    t.blocks=geometry(data.mesh,8);t.trees=geometry(data.trees,4,true);
-  },t=>{shadow=null;dispose(t.blocks);dispose(t.trees)},pixels=>{
+    t.blocks=blocks(data.mesh);t.trees=trees(data.trees);
+  },t=>{shadow=null;t.blocks?.dispose();t.trees?.dispose()},pixels=>{
     samples??=new Float32Array(192*192);
     lowest=Infinity;
     for(let i=0;i<samples.length;i++){
@@ -454,7 +468,7 @@ function createDistricts(gl,main){
     relief=nodes;
   },(position,pixels,mesh)=>{
     if(!request||request.x!==position.x||request.y!==position.y)return;
-    if(mesh){shadow=null;dispose(position.t.blocks);position.t.blocks=geometry(mesh,8)}
+    if(mesh){shadow=null;position.t.blocks?.dispose();position.t.blocks=blocks(mesh)}
     street??=arrayTexture(4,1024,1);
     gl.activeTexture(gl.TEXTURE4);gl.bindTexture(target,street);
     gl.texSubImage3D(target,0,0,0,0,1024,1024,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
@@ -471,7 +485,7 @@ function createDistricts(gl,main){
       const batch=createShaderBatch(gl),pair=cityProgram(gl,batch);await batch.ready();
       const p=pair.mesh||pair;
       if(gl.isContextLost())return;
-      if(disposed){gl.deleteProgram(p);gl.deleteProgram(pair.sky);gl.deleteProgram(pair.cast);return}
+      if(disposed){releaseMapProgram(gl,p);releaseMapProgram(gl,pair.sky);releaseMapProgram(gl,pair.cast);return}
       skyProgram=pair.sky;
       caster=pair.cast;
       if(caster)castU={tile:gl.getUniformLocation(caster,'tile'),drift:gl.getUniformLocation(caster,'drift')};
@@ -484,18 +498,16 @@ function createDistricts(gl,main){
   function allocate(){
     size=innerWidth<700||navigator.deviceMemory<=4?640:1024;
     paint=arrayTexture(2,size,9);height=arrayTexture(3,193,1,gl.R32F);
-    quad=geometry(new Float32Array([0,0,1,0,0,1,1,1]),2);
     const points=[],indices=[];
     for(let y=0;y<=64;y++)for(let x=0;x<=64;x++){
       points.push(x/64,y/64);
       const i=y*65+x;
       if(x<64&&y<64)indices.push(i,i+1,i+66,i,i+66,i+65);
     }
-    grid=geometry(new Float32Array(points),2);
-    grid.index=gl.createBuffer();grid.bytes+=indices.length*2;
-    gl.bindVertexArray(grid.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,grid.index);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(indices),gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
+    grid=new THREE.BufferGeometry();
+    grid.setAttribute('pos',new THREE.Float32BufferAttribute(points,2));
+    grid.setIndex(indices);
+    grid.bytes=grid.attributes.pos.array.byteLength+grid.index.array.byteLength;
   }
   let skyline,profile,rim;
   function releaseHorizon(){
@@ -506,10 +518,10 @@ function createDistricts(gl,main){
     releaseHorizon();
     activeKey='';visible=null;
     if(!paint)return;
-    stream.reset();gl.deleteBuffer(grid.index);dispose(grid);dispose(quad);gl.deleteTexture(paint);gl.deleteTexture(height);
+    stream.reset();grid.dispose();gl.deleteTexture(paint);gl.deleteTexture(height);
     if(street)gl.deleteTexture(street);
     if(mask){gl.deleteFramebuffer(buffer);gl.deleteTexture(mask);mask=buffer=shadow=null}
-    street=request=patch=grid=paint=height=relief=samples=quad=null;
+    street=request=patch=grid=paint=height=relief=samples=null;
   }
   const tileKey=(x,y)=>'14/'+((x+16384)%16384)+'/'+y;
   const windowKey=(a,o)=>a.left+'/'+a.top+'/'+o.cityOnline;
@@ -558,8 +570,8 @@ function createDistricts(gl,main){
     }else gl.bindFramebuffer(gl.FRAMEBUFFER,buffer);
     gl.viewport(0,0,w,w);
     gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.disable(gl.DEPTH_TEST);gl.blendEquation(gl.MAX);
     gl.useProgram(caster);
+    const material=materials.get(caster);
     let steady=true;
     for(const t of stream.tiles.values()){
       if(!t.born)continue;
@@ -570,17 +582,15 @@ function createDistricts(gl,main){
       if(o.buildings&&t.blocks&&gap<=Math.max(Math.abs(dx),Math.abs(dy))*t.counts.tallest/span){
         gl.uniform4f(castU.tile,tx,ty,1/half,fade);
         gl.uniform4f(castU.drift,dx/span,dy/span,1/span,0);
-        gl.bindVertexArray(t.blocks.vao);
-        gl.drawArrays(gl.TRIANGLES,0,t.blocks.n);
+        renderMapMesh(gl,t.blocks,material);
       }
       if((treeSlots & (1<<t.slot))&&gap<100/span){
         gl.uniform4f(castU.tile,tx,ty,1/half,fade*.74);
         gl.uniform4f(castU.drift,dx/span,dy/span,1/span,1);
-        gl.bindVertexArray(t.trees.vao);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,t.trees.n);
+        renderMapMesh(gl,t.trees,material);
       }
     }
-    gl.blendEquation(gl.FUNC_ADD);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);gl.useProgram(program);
     const view={cx,cy,half,dx,dy,treeSlots,buildings:o.buildings};
     shadow=steady?view:null;
@@ -675,13 +685,8 @@ function createDistricts(gl,main){
     }
     const eyeHeight=(lensPose?.height??f.alt*2e7)+rise(ox,oy);
     gl.uniform4f(u.eye,ox,oy,eyeHeight,level);gl.uniformMatrix2fv(u.frame,false,m);
-    // Coverage blends RGB only. A translucent patch over opaque ground
-    // must keep the canvas opaque or the star layer leaks through it.
-    gl.enable(gl.BLEND);
-    gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
     if(fadeSky>0){
-      gl.disable(gl.DEPTH_TEST);
-      gl.bindVertexArray(null);gl.useProgram(skyProgram);expose(skyU);
+      gl.useProgram(skyProgram);expose(skyU);
       if(lensPose&&o.cityOnline)skyline??=createSkyline(()=>{dirty=true});
       const line=level>.99?skyline?.sample(...CityGeo.geo(left+ox,top+oy),eyeHeight,o.cityOnline):null;
       gl.activeTexture(gl.TEXTURE5);
@@ -699,7 +704,7 @@ function createDistricts(gl,main){
       visible.horizon=!!line;
       gl.bindTexture(target,rim||height);gl.uniform1i(skyU.horizon,5);
       gl.uniform2f(skyU.terrain,Math.atan2(f.tx,f.ty),line?1:0);
-      gl.drawArrays(gl.TRIANGLES,0,3);gl.useProgram(program);
+      renderMapMesh(gl,triangle,materials.get(skyProgram));gl.useProgram(program);
     }
     // The mask may be reused across frames, but never across the tree cut-off.
     // Keep off-screen casters within range so their shadows can enter the view.
@@ -715,7 +720,8 @@ function createDistricts(gl,main){
     gl.activeTexture(gl.TEXTURE6);gl.bindTexture(target,cast?mask:height);gl.uniform1i(u.occlusion,6);
     if(cast)gl.uniform4f(u.shadowMap,cast.cx,cast.cy,.5/cast.half,volume*ease01(alt/.18)*(1-.56*cover));
     else gl.uniform4f(u.shadowMap,0,0,0,0);
-    gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    const material=materials.get(program);
     let changing=stream.demReady()&&now-demBorn<450||patch&&now-patch.born<250;
     const list=[];
     const sin=Math.sin(v.a),cos=Math.cos(v.a);
@@ -761,21 +767,18 @@ function createDistricts(gl,main){
           opacity*neighbor(t.x+1,t.y,fade),opacity*neighbor(t.x,t.y+1,fade));
         gl.uniform4f(u.diagonals,opacity*neighbor(t.x-1,t.y-1,fade),opacity*neighbor(t.x+1,t.y-1,fade),
           opacity*neighbor(t.x-1,t.y+1,fade),opacity*neighbor(t.x+1,t.y+1,fade));
-        gl.bindVertexArray(g.vao);
-        if(kind===2)gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,g.n);
-        else if(kind===0)gl.drawElements(gl.TRIANGLES,64*64*6,gl.UNSIGNED_SHORT,0);
-        else gl.drawArrays(gl.TRIANGLES,0,g.n);
+        renderMapMesh(gl,g,material);
       }
     }
-    gl.bindVertexArray(null);gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);gl.useProgram(main);
+    gl.useProgram(main);
     if(changing)requestAnimationFrame(()=>{dirty=true});
   }
   function stats(){
-    let ready=0,errors=0,buildings=0,roads=0,trees=0,bytes=paint?size*size*36+193*193*4+grid.bytes+quad.bytes:0;
+    let ready=0,errors=0,buildings=0,roads=0,trees=0,bytes=paint?size*size*36+193*193*4+grid.bytes:0;
     for(const t of stream.tiles.values()){
       if(t.error)errors++;
       if(!t.born)continue;
-      ready++;buildings+=t.counts.buildings;roads+=t.counts.roads;trees+=t.trees?.n||0;
+      ready++;buildings+=t.counts.buildings;roads+=t.counts.roads;trees+=t.trees?.instanceCount||0;
       bytes+=(t.blocks?.bytes||0)+(t.trees?.bytes||0);
     }
     if(street)bytes+=4194304;
@@ -800,9 +803,9 @@ function createDistricts(gl,main){
   }
   function release(){
     disposed=true;stop();
-    if(program)gl.deleteProgram(program);
-    if(skyProgram)gl.deleteProgram(skyProgram);
-    if(caster)gl.deleteProgram(caster);
+    if(program)releaseMapProgram(gl,program);
+    if(skyProgram)releaseMapProgram(gl,skyProgram);
+    if(caster)releaseMapProgram(gl,caster);
   }
   return {draw,stats,stop,rise,covers,dispose:release,current:()=>visible,tiles:stream.tiles,
     warm(){if(!pending&&!failed&&!disposed)prepare()}};

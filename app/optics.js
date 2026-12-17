@@ -34,10 +34,10 @@ vec3 plasmaLight(vec2 p,vec3 hue,float t,float seed){
 
 // A small procedural optical pass, created only for the active eyepiece.
 const opticsVertex=`#version 300 es
+in vec3 position;
 out vec2 uv;
 void main(){
-  vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
-  uv=p*2.-1.;gl_Position=vec4(uv,0.,1.);
+  uv=position.xy;gl_Position=vec4(position,1.);
 }`;
 const opticsFragment=`#version 300 es
 precision highp float;
@@ -195,30 +195,63 @@ void main(){
 // Keep the native-size optical surface small even on a high-DPI monitor.
 // The fallback still projects a refracted light if the GPU is unavailable.
 function makeOptics(canvas){
+  if(typeof THREE==='undefined')return null;
   const gl=canvas.getContext('webgl2',{alpha:false,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:true});
   if(!gl)return null;
-  const batch=createShaderBatch(gl),pass=batch.begin('stellar refraction');
-  pass.shader(gl.VERTEX_SHADER,opticsVertex);pass.shader(gl.FRAGMENT_SHADER,opticsFragment);
-  let params,shade,profile,viewAngle,failed=false,disposed=false;
-  batch.afterLink(()=>{
-    gl.useProgram(pass.program);
-    params=gl.getUniformLocation(pass.program,'clock');shade=gl.getUniformLocation(pass.program,'tint');
-    profile=gl.getUniformLocation(pass.program,'profile');
-    viewAngle=gl.getUniformLocation(pass.program,'viewAngle');
+  const scene=new THREE.Scene(),camera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  const clock=new Float32Array(4),tint=new Float32Array(3);
+  const profile=new Float32Array(2),viewAngle=new Float32Array(2);
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute('position',new THREE.Float32BufferAttribute([-1,-1,0,3,-1,0,-1,3,0],3));
+  // Keep the version directive on the standalone shaders for offline GLSL
+  // validation. Three inserts it before its own defines at runtime.
+  const source=shader=>shader.replace(/^#version 300 es\n/,'');
+  const material=new THREE.RawShaderMaterial({
+    name:'StellarRefraction',glslVersion:THREE.GLSL3,
+    vertexShader:source(opticsVertex),fragmentShader:source(opticsFragment),
+    uniforms:{clock:{value:clock},tint:{value:tint},profile:{value:profile},viewAngle:{value:viewAngle}},
+    blending:THREE.NoBlending,depthTest:false,depthWrite:false,toneMapped:false
   });
-  batch.ready().catch(error=>{failed=true;if(!disposed)console.warn(error)});
+  const lens=new THREE.Mesh(geometry,material);
+  lens.frustumCulled=false;
+  scene.add(lens);
+  let renderer,compiling=true,failed=false,disposed=false;
+  function fail(error){
+    failed=true;
+    if(!disposed)console.warn('Stellar refraction unavailable',error);
+  }
+  async function prepare(){
+    try{
+      renderer=new THREE.WebGLRenderer({canvas,context:gl,depth:false});
+      renderer.autoClear=false;
+      renderer.debug.onShaderError=(context,program)=>fail(context.getProgramInfoLog(program));
+      await renderer.compileAsync(scene,camera);
+    }catch(error){fail(error)}
+    finally{compiling=false}
+  }
+  prepare();
   return {
     get failed(){return failed||gl.isContextLost()},
     draw(p,t,wave,f,yaw=0,pitch=0){
-      if(!params||disposed||this.failed)return false;
-      gl.viewport(0,0,canvas.width,canvas.height);
-      gl.uniform4f(params,t*(p.speed??1),p.hip%139/22,wave,f);
-      gl.uniform2f(profile,p.profile??(p.warmth>.73?3:0),p.strength??1);
-      gl.uniform2f(viewAngle,yaw,pitch);
-      gl.uniform3f(shade,p.rgb[0]/255,p.rgb[1]/255,p.rgb[2]/255);
-      gl.drawArrays(gl.TRIANGLES,0,3);return true;
+      if(compiling||disposed||this.failed)return false;
+      clock[0]=t*(p.speed??1);clock[1]=p.hip%139/22;clock[2]=wave;clock[3]=f;
+      profile[0]=p.profile??(p.warmth>.73?3:0);profile[1]=p.strength??1;
+      viewAngle[0]=yaw;viewAngle[1]=pitch;
+      for(let i=0;i<3;i++)tint[i]=p.rgb[i]/255;
+      try{
+        // Telescope owns the lens backing size and its independent CSS zoom.
+        renderer.setViewport(0,0,canvas.width,canvas.height);
+        renderer.render(scene,camera);
+      }catch(error){fail(error)}
+      return !this.failed;
     },
-    release(){disposed=true;gl.deleteProgram(pass.program);canvas.width=canvas.height=1}
+    release(){
+      if(disposed)return;
+      disposed=true;
+      canvas.width=canvas.height=1;
+      // r187 stops polling a disposed material even after context loss.
+      geometry.dispose();material.dispose();renderer?.dispose();
+    }
   };
 }
 // Project the same kind of emitter into a 2D context if WebGL is absent.

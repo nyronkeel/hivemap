@@ -81,7 +81,10 @@ function skyRegions(state,span,n){
   })),span,n,true);
 }
 function createBasins(gl,main,shaders){
-  const {program,shader}=shaders.begin('basins');
+  const job=shaders.begin('basins',{
+    transparent:true,blending:THREE.NormalBlending,side:THREE.BackSide,
+    depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth
+  }),{shader}=job;
   const common=`
     precision highp float;
     uniform highp sampler2D bed;
@@ -228,6 +231,7 @@ function createBasins(gl,main,shaders){
       float alpha=smoothstep(1.006,1.048,r)*(1.-smoothstep(8.9,9.18,r));
       color=vec4(rgb*optics.x,alpha*frame.w);
     }`);
+  const {program}=job;
   const at=n=>gl.getUniformLocation(program,n),loc={};
   let light;
   shaders.afterLink(()=>{
@@ -239,22 +243,13 @@ function createBasins(gl,main,shaders){
     gl.useProgram(main);
   });
   const grids=new Map(),offsets=new Float32Array(512);
-  let texture,instances,levels;
+  let texture,levels;
   function geometry(vertices,indices){
-    const vao=gl.createVertexArray(),vbo=gl.createBuffer();
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
-    gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
-    gl.bindBuffer(gl.ARRAY_BUFFER,instances);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1,2,gl.FLOAT,false,0,0);
-    gl.vertexAttribDivisor(1,1);
-    const ibo=gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
-    return {vao,ibo,vbo,count:indices.length};
+    const grid=new THREE.InstancedBufferGeometry();
+    grid.setAttribute('position',new THREE.BufferAttribute(vertices,2));
+    grid.setAttribute('origin',new THREE.InstancedBufferAttribute(offsets,2).setUsage(THREE.DynamicDrawUsage));
+    grid.setIndex(new THREE.BufferAttribute(indices,1));
+    return grid;
   }
   function draw(v,o,day,patch,neighbours){
     if(!texture)return;
@@ -279,14 +274,6 @@ function createBasins(gl,main,shaders){
     gl.uniform4f(loc.frame,v.x,v.y,v.r,o.hiveFade);
     gl.uniform4f(loc.optics,o.brightness*.01,o.clouds*.01,o.glint*.01,o.terrain*.01);
     gl.uniform4fv(loc.detail,patch);gl.uniform1f(loc.drift,o.cloudShift);
-    gl.enable(gl.BLEND);gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-    gl.enable(gl.DEPTH_TEST);
-    if(!instances){
-      instances=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,instances);
-      gl.bufferData(gl.ARRAY_BUFFER,offsets.byteLength,gl.DYNAMIC_DRAW);
-    }
-    gl.bindBuffer(gl.ARRAY_BUFFER,instances);
-    gl.bufferSubData(gl.ARRAY_BUFFER,0,offsets,0,k);
     // At most one fragment pass per cell. The grid only needs to resolve
     // broad ice divides. Fine coasts and shelf edges remain texture-limited.
     const n=v.r<46?16:v.r<94||o.moving?20:32;
@@ -295,12 +282,13 @@ function createBasins(gl,main,shaders){
       grids.set(n,geometry(vertices,indices));
     }
     const grid=grids.get(n);
-    gl.bindVertexArray(grid.vao);
-    gl.enable(gl.CULL_FACE);gl.frontFace(gl.CW);
-    gl.drawElementsInstanced(gl.TRIANGLES,grid.count,gl.UNSIGNED_SHORT,0,k/2);
-    gl.disable(gl.CULL_FACE);gl.frontFace(gl.CCW);
-    gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
-    gl.bindVertexArray(null);gl.bindTexture(gl.TEXTURE_2D,day);gl.useProgram(main);
+    grid.instanceCount=k/2;
+    const origin=grid.getAttribute('origin');
+    origin.clearUpdateRanges();
+    origin.addUpdateRange(0,k);
+    origin.needsUpdate=true;
+    renderMapMesh(gl,grid,job.material);
+    gl.bindTexture(gl.TEXTURE_2D,day);gl.useProgram(main);
   }
   draw.upload=(img,day,state)=>{
     // TEXTURE2 carries a 2D light map and city arrays in other passes.
@@ -324,13 +312,9 @@ function createBasins(gl,main,shaders){
     light.release();
     if(levels)gl.deleteTexture(levels);
     if(texture)gl.deleteTexture(texture);
-    if(instances){
-      for(const b of grids.values()){
-        gl.deleteBuffer(b.vbo);gl.deleteBuffer(b.ibo);gl.deleteVertexArray(b.vao);
-      }
-      gl.deleteBuffer(instances);grids.clear();
-    }
-    instances=texture=levels=null;
+    for(const grid of grids.values())grid.dispose();
+    grids.clear();
+    texture=levels=null;
   };
   return draw;
 }
