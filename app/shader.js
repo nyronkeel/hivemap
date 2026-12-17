@@ -22,6 +22,11 @@ function mapContext(canvas){
   mapEngines.set(gl,{renderer,scene,camera,triangle,mesh,points,materials:new Map()});
   return gl;
 }
+// Detach Three's restoration listener when abandoning a lost canvas. Its
+// native programs cannot be shared with the replacement context.
+function retireMapContext(canvas){
+  mapEngines.get(canvas.getContext('webgl2'))?.renderer.dispose();
+}
 
 // Packed terrain samplers, streamed city batches and the water depth target
 // share this context. Reset before selecting any pass-specific framebuffer.

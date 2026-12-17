@@ -71,7 +71,7 @@ for(const n of [1,6,7,8,24,64,128]){
 // after either a touch gesture or a keyboard camera step ends.
 const app=read('app');
 const canvasLoop=Function('framePacer','detailFade',[
-  app.slice(app.indexOf('let activeDraw=false'),app.indexOf('let layout;')),
+  app.slice(app.indexOf('let tickFrame='),app.indexOf('let layout;')),
   app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
   `
   const gpu=false,ready=true,playing=false,innerWidth=390,innerHeight=844,dpr=2,speed=1;
@@ -82,12 +82,21 @@ const canvasLoop=Function('framePacer','detailFade',[
   const cameraMoving=()=>motion,advanceCamera=()=>{motion=false};
   function render(){frames.push([earth.width,earth.height]);dirty=false}
   resolution();
-  return {frames,tick,pointers,drag(){moved=dirty=true},step(){motion=true}};
+  return {frames,tick,pointers,cam,drag(){moved=dirty=true},step(){motion=true}};
   `
 ].join('\n'))(framePacer,detailFade);
 canvasLoop.pointers.add(1);
 canvasLoop.drag();canvasLoop.tick(100);
 canvasLoop.pointers.clear();canvasLoop.tick(117);
+canvasLoop.cam.zoom=74;
 canvasLoop.step();canvasLoop.tick(134);canvasLoop.tick(151);canvasLoop.tick(168);
-assert.deepEqual(canvasLoop.frames,[[390,844],[780,1688],[390,844],[780,1688]]);
+assert.equal(canvasLoop.frames.length,4);
+for(let i=0;i<4;i+=2){
+  const [w,h]=canvasLoop.frames[i];
+  assert(w>300&&w<=390&&h>700&&h<=844);
+  assert.deepEqual(canvasLoop.frames[i+1],[780,1688]);
+}
+const stalled=framePacer();
+for(let i=0;i<10;i++)stalled.update(600,true);
+assert(stalled.pixels<950000);
 console.log('OK — cancellable resolution fade, paused Canvas refinement, reduced motion, pressure and basin coverage');

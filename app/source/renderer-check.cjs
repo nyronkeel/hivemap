@@ -68,9 +68,23 @@ async function check(browser,mode){
     const home=await sample(page,mode,true);
     assert(difference(hive,home)>5,mode+' Earth view did not change');
     if(mode==='canvas'){
-      await page.evaluate(()=>sceneCanvas.getContext('webgl2').getExtension('WEBGL_lose_context').loseContext());
+      const lose=()=>page.evaluate(()=>{
+        const id=startupId;
+        sceneCanvas.getContext('webgl2').getExtension('WEBGL_lose_context').loseContext();
+        return id;
+      });
+      const id=await lose();
+      await page.waitForFunction(old=>startupId>old&&ready, id);
+      await sample(page,'canvas',true);
+      assert(await page.evaluate(()=>renderer.compact));
+      // Repeated loss must not loop. The fallback can explicitly retry.
+      await lose();
       await page.waitForFunction(()=>ready&&!gpu);
       await sample(page,'cpu',true);
+      await page.tap('[data-panel="settings"]');
+      await page.tap('[data-do="retry3d"]');
+      await page.waitForFunction(()=>ready&&gpu);
+      await sample(page,'canvas',true);
     }
     assert.deepEqual(errors,[]);
     return {hive,home};

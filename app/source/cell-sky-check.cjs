@@ -54,6 +54,18 @@ assert(state.lamps.every(x=>x===0));
 run(.59,{shading:false},()=>false);assert(!state.count&&!state.strength);checkClimate();
 run(1,{hive:false,hiveFade:0,homeSky:true});assert.equal(state.count,5);
 assert(state.central.some(x=>x!==0)&&state.lamps.subarray(32).every(x=>x===0));
+// A labelled mobile overview. The first outer Sun passes in front
+// of the central dome without dimming as it crosses the label margin.
+{
+  const a=-12*Math.PI/180,s=Math.sin(39*Math.PI/180),c=Math.cos(39*Math.PI/180);
+  const R=183.84*ratio,D=780*1.48/R;
+  const v={a,s,c,zoom:1,flight:{ratio,R,D,z:0,ex:D*c*Math.sin(a),ey:D*c*Math.cos(a)}};
+  for(let lon=-100;lon<=-65;lon++){
+    updateCellSkies(state,v,{...o,hive:false,homeSky:true},{...sky,sun:{lat:-23,lon}});
+    assert.equal(state.points[3],1);
+    assert.equal(state.points[5],1,'foreground Sun faded at '+lon);
+  }
+}
 run(.59,{outer:false});assert(!state.count&&!state.strength);
 run(.59);assert.deepEqual(state.points,fixed);
 function within(x,y,edge){

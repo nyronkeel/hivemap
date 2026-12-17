@@ -122,11 +122,18 @@ async function hiveImage(key,size){
   return loadImage(globalThis.hiveImages[key],size,1);
 }
 
+// Retain the compressed base responses within this document only. A
+// renderer rebuild must work even when connectivity has since dropped.
+const surfaceBlobs=new Map();
 async function loadSurfaceImages(small,webgl=true){
   atlasBoot.decodeStartMs=performance.now();
-  if(typeof textures==='undefined'&&location.protocol==='file:'){
-    await Promise.all((webgl?['textures.js','relief.js']:['textures.js']).map(atlasScript));
+  if(location.protocol==='file:'){
+    const scripts=[];
+    if(typeof textures==='undefined')scripts.push('textures.js');
+    if(webgl&&typeof reliefData==='undefined')scripts.push('relief.js');
+    await Promise.all(scripts.map(atlasScript));
   }
+  const cache=location.protocol==='file:'?null:surfaceBlobs;
   const width=small?2048:4096;
   const images={},queue=['ice','moon','lights','land','elevation','day','overview'];
   // Canvas never reads the height mask or the fine detail sampler.
@@ -144,13 +151,13 @@ async function loadSurfaceImages(small,webgl=true){
         try{
           if(typeof materialData==='undefined'&&location.protocol==='file:')await atlasScript('materials-data.js');
           const url=typeof materialData==='undefined'?surfaceFiles.materials:materialData;
-          images.materials=await loadImage(url,2048,.5);
+          images.materials=await loadImage(url,2048,.5,cache);
         }catch(e){console.warn('Optional texture unavailable',e)}
         continue;
       }
       const size=k==='day'||k==='land'?width:k==='lights'?Math.min(width,3072):
         k==='moon'?800:k==='overview'&&small?1536:k==='realms'&&small?1024:k==='ice'&&small?1280:2048;
-      const image=await loadImage(source(k),size,k==='ice'?.75:k==='overview'||k==='realms'?1:.5);
+      const image=await loadImage(source(k),size,k==='ice'?.75:k==='overview'||k==='realms'?1:.5,cache);
       if(k==='moon'){moon=makeMoon(image);image.close?.()}
       else images[k]=image;
     }
