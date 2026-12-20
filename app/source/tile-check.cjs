@@ -3,6 +3,24 @@
 const assert=require('node:assert/strict'), fs=require('node:fs');
 const read=name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8');
 const Carto=require('../projection.js');
+// The same logical target must resolve to the right HTTP file or embedded
+// key. Reuse identical central tiles and all neighbouring cell imagery.
+for(const portable of [false,true]){
+  const paths=[];
+  class Picture{set src(url){paths.push(url)}removeAttribute(){}}
+  const make=Function('window','location','Image','createImageBitmap','portable',
+    [read('resources'),read('arctic'),read('pyramid')].join('\n')+
+    '\nif(portable)ATLAS_TILES.embedded=new Proxy({},{get:(_,id)=>id});return createPyramid;')(
+    {},{protocol:'https:',search:'?surface=generated'},Picture,null,portable);
+  const context={canvas:{width:128,height:128},getTransform:()=>({a:1})};
+  for(const [x,prefix,want] of [[3,'','4/3/4'],[4,'','generated/4/4/4'],[4,'ring/','ring/4/4/4']]){
+    paths.length=0;
+    const map=make(()=>{},{prefix,residentLevel:0});
+    map.draw(context,{x:64+4096-(x+.5)*512,y:64+4096-4.5*512,r:4096,s:1,a:0});
+    assert.deepEqual(paths,[portable?want:'terrain/'+want+'.webp']);
+    map.clear();
+  }
+}
 const started=[];
 class FakeImage {
   set src(path){this.path=path;started.push(this)}
@@ -74,7 +92,35 @@ for(let n=1;n<=4;n++){
   advance();assert.equal(reads,n);dem.update(italy);
   assert.equal(uploads,Number(n===4));
 }
-assert.deepEqual([result[0],result[600],result[720000],result[720600]],[1,2,3,4]);
+const cell=(x,y)=>Array.from(result.subarray((1200*y+x)*4,(1200*y+x)*4+4));
+assert(result instanceof Uint8Array);
+assert.equal(result.length,1200*1200*4);
+assert.deepEqual(cell(599,599),[1,2,3,4]);
+assert.deepEqual(cell(598,599),[1,1,3,3]);
+assert.deepEqual(cell(599,598),[1,2,1,2]);
+assert.deepEqual(cell(1198,1198),[4,4,4,4]);
+assert(Math.abs(dem.sample(10,40,0)-2.5/255)<1e-10);
 assert.equal(started.length,requests,'landing must reuse the pending DEM');
 dem.prefetch(nepal);finish();dem.dispose();assert.equal(jobs.size,0);
+// Reversing the read order must never overwrite the neighbouring channels.
+const reversed=elevation({setHeight(data){result=data}},()=>{});
+reversed.prefetch(italy);
+for(const image of started.slice(-4).reverse()){
+  image.naturalWidth=image.naturalHeight=600;
+  image.onload();advance();reversed.update(italy);
+}
+assert.deepEqual(cell(599,599),[8,7,6,5]);
+assert(Math.abs(reversed.sample(10,40,0)-6.5/255)<1e-10);
+reversed.dispose();
+// The GPU may filter one R32F channel or decode byte pairs. Check every
+// longitude and latitude, including the first and last column of each row.
+const bytes=Carto.textureFields().encoded,linear=Carto.textureFields(true).encoded;
+assert.equal(linear.length,(Carto.W+1)*Carto.H);
+for(let y=0;y<Carto.H;y++){
+  for(let x=0;x<Carto.W;x++){
+    const i=y*Carto.W+x;
+    assert.equal(linear[i+y],bytes[4*i]*256+bytes[4*i+1]);
+    assert.equal(linear[y*(Carto.W+1)+Carto.W],bytes[4*i+2]*256+bytes[4*i+3]);
+  }
+}
 console.log('OK — deferred reads, cancellation and correct height assembly');

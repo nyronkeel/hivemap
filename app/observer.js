@@ -10,17 +10,161 @@ const Lookout=(()=>{
   const wrap=d=>(d%360+360)%360,short=d=>wrap(d+180)-180;
   const cut=x=>Math.min(1,Math.max(0,x));
   const flat=()=>modeName==='flat',activeView=()=>!!modeName;
+  const shared=()=>gpu&&(modeName==='ground'||modeName==='dome');
+  const detached=()=>modeName==='clock'||(!gpu&&!flat());
+  let scope,aimKey='',revision=0,displayYaw,displayPitch,adjusting=false,returning;
+  // The lens is part of the street camera. The chart supplies only the
+  // transparent sky radiance sampled behind the terrain, clouds and roofs.
+  function follow(point,scale){
+    if(!scope){
+      scope={mode:modeName,lat:o.lat,lon:o.lon,yaw,pitch,viewAngle,scale:0};
+      open('ground',true);
+    }
+    if(scope.point!==point){
+      scope.point=point;scope.tracking=false;aimKey='';
+      // Fly to a useful observing latitude if the selected star is below
+      // the local horizon. Restore the user's site when the lens closes.
+      if(ObserverMath.frame(o.lat,o.lon,time,bend).at(point).alt<6){
+        const p=ObserverMath.frame(0,0,time,false).at(point);
+        o.lat=clamp(Math.asin(clamp(p.north,-1,1))/RAD,-80,80);
+        o.lon=wrap(Math.atan2(p.east,p.up)/RAD+150)-180;
+      }
+    }
+    scope.scale=scale;
+    refresh();
+  }
+  function releaseScope(){
+    if(!scope)return;
+    const previous=scope;scope=null;
+    o.lat=previous.lat;o.lon=previous.lon;
+    yaw=previous.yaw;pitch=previous.pitch;viewAngle=previous.viewAngle;
+    if(previous.mode)setView(previous.mode);else exit();
+  }
+  function acquired(){
+    return !!scope&&!!aimKey&&!!streetLens&&v?.flight.street?.weight>.999&&
+      Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty)<.1/2e7&&
+      Math.abs(goal.yaw-cam.yaw)<.04&&Math.abs(streetLens.pitch-pitch/RAD)<.04;
+  }
+  function restoreLens(to){
+    if(gpu&&!reduced&&streetLens?.observer&&cam.zoom>maxZoom()*.12){
+      returning={lens:streetLens,from:{...streetLens},to,elapsed:0};
+    }else{
+      streetLens=to;returning=null;
+    }
+    adjusting=!!returning;
+  }
+  function step(dt){
+    adjusting=false;
+    if(!shared()){
+      if(returning){
+        if(streetLens!==returning.lens){returning=null;return}
+        const {from,to}=returning;
+        const t=ease01((returning.elapsed+=dt)/.58);
+        const field=to?.field??2*Math.atan(innerWidth/(1.9*innerHeight))/RAD;
+        streetLens.pitch=from.pitch+((to?.pitch??-4)-from.pitch)*t;
+        streetLens.height=from.height+((to?.height??1.8)-from.height)*t;
+        streetLens.field=from.field*Math.pow(field/from.field,t);
+        streetLens.aperture=to?1:1-t;
+        if(t===1){streetLens=to;returning=null}else adjusting=true;
+        dirty=true;
+      }
+      return;
+    }
+    let track=false;
+    if(scope?.point){
+      const p=ObserverMath.frame(o.lat,o.lon,time,bend).at(scope.point);
+      track=scope.tracking&&Math.abs(short(p.az-yaw/RAD))<.4&&Math.abs(p.alt-pitch/RAD)<.4;
+      yaw=p.az*RAD;pitch=p.alt*RAD;
+    }
+    const key=[o.lat,o.lon,yaw,innerWidth,innerHeight].join('/');
+    if(aimKey!==key){
+      streetTarget(o.lat,o.lon,yaw/RAD);aimKey=key;
+    }
+    // Interpolate angles, but interpolate focal length logarithmically so
+    // pulling out of a magnified view does not jump to a wide field.
+    const dome=modeName==='dome',elevation=dome?90:pitch/RAD;
+    const field=scope?2*Math.atan(Math.tan(39*RAD)/2**(scope.scale/8.5))/RAD:dome?135:viewAngle;
+    if(!streetLens?.observer){
+      const source=streetLens??{pitch:-cam.tilt,field:2*Math.atan(innerWidth/(1.9*innerHeight))/RAD,height:1.8};
+      streetLens={...source,observer:true};
+    }
+    // Let small sky corrections settle as quickly as the street camera,
+    // retaining a longer easing interval for a large telescope slew.
+    const change=Math.max(Math.abs(streetLens.pitch-elevation)/45,Math.abs(Math.log(streetLens.field/field)));
+    const t=reduced?1:1-Math.exp(-Math.min(dt,.13)*(19-7*ease01(change)));
+    const ease=(a,b)=>{
+      if(reduced||Math.abs(a-b)<.0001)return b;
+      adjusting=true;
+      return a+(b-a)*t;
+    };
+    const lens=streetLens;
+    // At high magnification even the sidereal drift during an easing
+    // interval is visible. Track it exactly once the slew has finished.
+    if(track){
+      cam.yaw=goal.yaw;cam.tx=goal.tx;cam.ty=goal.ty;
+    }
+    lens.pitch=track?elevation:ease(lens.pitch,elevation);
+    if(scope)scope.tracking=acquired()&&cam.zoom===maxZoom();
+    lens.height=ease(lens.height,1.8);
+    lens.field=Math.exp(ease(Math.log(lens.field),Math.log(field)));
+    lens.exposure=ease(lens.exposure||0,scope?.point ? .96 : dome ? .68 : 0);
+    if(adjusting)dirty=true;
+  }
+  function prepare(scene,sky){
+    const f=v.flight,lens=f.street;
+    const observing=shared();
+    if(observing&&!clouds)scene.clouds=0;
+    if(observing&&!lens){visible.length=0;return}
+    if(!observing&&(activeView()||f.scale<1024||!v.adjusted))return;
+    if(Math.hypot(f.ex,f.ey)>(observing?1.01:.95))return;
+    const w=lens?.weight||0;
+    cx=f.x0;cy=f.y0*(1-w)+innerHeight*.5*w;
+    focal=f.D*f.R*(1-w)+(lens?.focal||0)*w;
+    displayPitch=-(lens?.tilt??cam.tilt*RAD);
+    if(!observing&&displayPitch+Math.atan2(cy,focal)<0)return;
+    const [lat,lon]=observing?[o.lat,o.lon]:CityGeo.fromDisk(f.ex,f.ey);
+    displayYaw=(Carto.forward(lat,lon)-cam.yaw)*RAD;
+    if(observing)draw(sky);
+    else if(!streetSky(sky,lat,lon))return;
+    scene.catalog={canvas,revision,amount:observing?w:ease01(Math.log2(f.scale/1024)/2),
+      exposure:observing?w*streetLens.exposure:0};
+  }
+  // The same ephemeris and catalogue are visible during an ordinary flight.
+  // Skip the upload entirely when no celestial body intersects the frustum.
+  function streetSky(sky,lat,lon){
+    const frame=ObserverMath.frame(lat,lon,time,bend);
+    const sun=frame.body(sky.sun),luna=frame.body(sky.moon);
+    const stars=o.stars>0&&sun.alt<-2;
+    width=innerWidth;height=innerHeight;
+    if(!stars&&!(o.sun&&geometry(sun))&&!(o.moon&&geometry(luna)))return false;
+    const key=[Math.floor(time/1000),lat.toFixed(3),lon.toFixed(3),displayYaw,displayPitch,
+      focal,cy,width,height,o.stars,o.sun,o.moon].join('/');
+    if(key===lastKey)return true;
+    lastKey=key;lines=false;
+    sizeCanvas(1048576);
+    c.clearRect(0,0,width,height);revision++;
+    if(stars){
+      for(const b of positions)frame.at(b.p,b);
+      drawStars(ease01((-sun.alt-2)/10)*o.stars*.01);
+    }
+    bodies(sky,sun,luna);
+    return true;
+  }
+  const seaVisible=()=>modeName==='ground'&&Horizon.seaVisible()&&o.waves>0;
   const refresh=()=>{dirtyView=dirty=true};
   const text=(id,value)=>{const a=$(id);if(a.textContent!==value)a.textContent=value};
   const pressed=(id,b)=>$(id).setAttribute('aria-pressed',String(b));
   const label=b=>b.p.name||'HIP '+b.p.hip;
   const degree=v=>Math.abs(v)<.05?'0.0°':(v>0?'+':'')+v.toFixed(1)+'°';
-  function measure(){
-    if(innerWidth<2||innerHeight<2)return;
-    width=innerWidth;height=innerHeight;ratio=Math.min(devicePixelRatio,1.8,Math.sqrt(2350000/(width*height)));
+  function sizeCanvas(limit){
+    width=innerWidth;height=innerHeight;ratio=Math.min(devicePixelRatio,1.8,Math.sqrt(limit/(width*height)));
     const w=Math.round(width*ratio),h=Math.round(height*ratio);
     if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
     c.setTransform(ratio,0,0,ratio,0,0);
+  }
+  function measure(){
+    if(innerWidth<2||innerHeight<2)return;
+    sizeCanvas(2350000);
     const bar=$('.clock').getBoundingClientRect();
     $('#lookout').style.setProperty('--floor',(height-bar.top+10)+'px');
     top=$('.lookTop').getBoundingClientRect().bottom+7;
@@ -31,12 +175,13 @@ const Lookout=(()=>{
     refresh();
   }
   function geometry(p){
-    if(modeName==='dome'){
+    if(modeName==='dome'&&!shared()){
       const a=p.az*RAD-yaw,r=radius*.89*(90-p.alt)/90;
       p.x=cx+r*Math.sin(a);p.y=cy+r*Math.cos(a);
       return p.alt>=-.32;
     }
-    const cos=Math.cos(yaw),sin=Math.sin(yaw),co=Math.cos(pitch),si=Math.sin(pitch);
+    const az=gpu?displayYaw:yaw,alt=gpu?displayPitch:pitch;
+    const cos=Math.cos(az),sin=Math.sin(az),co=Math.cos(alt),si=Math.sin(alt);
     const along=p.east*sin+p.north*cos,depth=along*co+p.up*si;
     if(depth<=.001){p.x=p.y=-1e6;return false}
     p.x=cx+focal*(p.east*cos-p.north*sin)/depth;
@@ -117,18 +262,19 @@ const Lookout=(()=>{
       glow(c,sun.x,sun.y,focal*1.12,[[0,'#fff6b8bf'],[.22,'#fff2bb5e'],[1,'#ffecb500']]);
   }
   function compass(){
-    const dome=modeName==='dome';
+    const dome=modeName==='dome'&&!shared();
+    const az=shared()?displayYaw:yaw,alt=shared()?displayPitch:pitch;
     c.font='600 12px Inter, sans-serif';c.textAlign='center';c.textBaseline='middle';
     c.shadowBlur=4;c.shadowColor='#001424';
     for(let i=0;i<24;i++){
-      const a=i*Math.PI/12-yaw;
+      const a=i*Math.PI/12-az;
       let x,y;
       if(dome){
         if(i%3)continue;
         x=cx+Math.sin(a)*radius*.95;y=cy+Math.cos(a)*radius*.95;
       }else{
-        if(Math.cos(a)<=0||pitch>1.3)continue;
-        x=cx+focal*Math.tan(a)/Math.cos(pitch);y=cy+focal*Math.tan(pitch)+16;
+        if(Math.cos(a)<=0||alt>1.3)continue;
+        x=cx+focal*Math.tan(a)/Math.cos(alt);y=cy+focal*Math.tan(alt)+16;
         if(y>bottom||x<15||x>width-15)continue;
       }
       c.fillStyle=i%6?'#e1f3ffd9':'#8defff';
@@ -156,10 +302,10 @@ const Lookout=(()=>{
       if(visibility>.06||lines){
         Starlight.dot(c,p,b.x,b.y,(modeName==='dome'?1:1.26)*Math.max(lines?.63:.07,visibility));
       }
-      if(chosen===p){
+      if(chosen===p&&!scope&&activeView()){
         c.beginPath();c.arc(b.x,b.y,8,0,TAU);c.strokeStyle='#8fe8ff';c.stroke();
       }
-      if(!lines||!p.name||(modeName==='ground'&&b.y<top+68&&(b.x<260||b.x>width-350))||b.y<top+8||b.y>bottom-6||b.x>width-104||b.x<4)continue;
+      if(!lines||!p.name||p===scope?.point||(modeName==='ground'&&b.y<top+68&&(b.x<260||b.x>width-350))||b.y<top+8||b.y>bottom-6||b.x>width-104||b.x<4)continue;
       if(names.some(q=>Math.abs(q.x-b.x)<109&&Math.abs(q.y-b.y)<19))continue;
       names.push(b);
       c.fillStyle='#dbf1ff';c.shadowColor='#002349';c.shadowBlur=5;c.fillText(p.name,b.x+7,b.y-5);c.shadowBlur=0;
@@ -167,6 +313,7 @@ const Lookout=(()=>{
   }
   function bodies(sky,sun,luna){
     for(const b of [sun,luna]){
+      if(!activeView()&&!(b===sun?o.sun:o.moon))continue;
       if(!geometry(b))continue;
       const solar=b===sun;
       const r=modeName==='dome'?6:Math.max(6,focal*(solar?.00465:.0045));
@@ -204,6 +351,7 @@ const Lookout=(()=>{
     Orloj.paint(c,{x:cx,y:cy,r:radius,time,lat:o.lat,lon:o.lon,sky,frame,mechanical:!!type});
   }
   function report(sun,luna,field){
+    lastSky={sun,luna};
     const ab=sun.alt>=-.266?tr("Day"):sun.alt>=-6?tr("Twilight"):sun.alt>=-12?tr("Nautical twilight"):sun.alt>=-18?tr("Astronomical twilight"):tr("Night");
     text('#lookSeason',Sky.season(time,o.lat)+' · '+ab);
     text('#lookCoords',Math.abs(o.lat).toFixed(3)+'° '+(o.lat<0?tr("S"):tr("N"))+'  '+Math.abs(o.lon).toFixed(3)+'° '+(o.lon<0?tr("W"):tr("E")));
@@ -215,17 +363,22 @@ const Lookout=(()=>{
       tr("GFS clouds ·")+' '+new Date(field.time).toISOString().slice(0,16).replace('T',' ')+' UTC');
     if(modeName!=='clock')text('#lookBearing',flat()?(chosen?(tr("At the zenith ·")+" ")+(chosen.name||'HIP '+chosen.hip):tr("Tap the map to select a point")):modeName==='dome'?tr("Zenith at center · visible stars"):(tr("Azimuth")+" ")+Math.round(wrap(yaw/RAD))%360+(tr("° · altitude")+" ")+degree(pitch/RAD));
   }
-  function draw(){
-    const key=[Math.floor(time/1000),o.lat,o.lon,modeName,playing,speed,seeking,o.live].join('/');
-    if(!dirtyView&&key===lastKey&&!flat())return;
+  function draw(sky=Sky.at(time)){
+    const key=[Math.floor(time/1000),o.lat,o.lon,modeName,playing,speed,seeking,o.waves,o.glint,o.foam,
+      displayYaw,displayPitch,focal,cy].join('/');
+    if(!dirtyView&&key===lastKey&&!flat()){
+      // Between sky updates only the water and its compass labels move.
+      if(playing&&!seeking&&seaVisible()){Horizon.water(c,elapsed);compass()}
+      return;
+    }
     dirtyView=false;lastKey=key;
     const field=meteo.cloudAt(o.lat,o.lon,time);
-    const sky=Sky.at(time),dome=modeName==='dome';
+    const dome=modeName==='dome';
     const physical=modeName==='ground'||dome;
     const frame=ObserverMath.frame(o.lat,o.lon,time,physical&&bend);
     const sun=frame.body(sky.sun),luna=frame.body(sky.moon);
-    lastSky={sun,luna};report(sun,luna,field);
-    lines=modeName==='ground'?(showLines??sun.alt<-2):chartLines;
+    report(sun,luna,field);
+    lines=scope?scope.scale<54:modeName==='ground'?(showLines??sun.alt<-2):chartLines;
     pressed('#lookLines',lines);
     if(flat()){
       visible.length=0;
@@ -251,15 +404,37 @@ const Lookout=(()=>{
     }
     if(modeName==='clock'){visible.length=0;dial(sky,frame);return}
     const day=ease01((sun.alt+6)/20),dusk=ease01((sun.alt+14)/12)*(1-ease01((sun.alt+1)/15));
-    geometry(sun);background(day,dusk,sun);
-    for(const b of positions)frame.at(b.p,b);
-    if(dome||sun.alt<-2||lines)drawStars(dome?1:ease01((-sun.alt-2)/10));else visible.length=0;
-    bodies(sky,sun,luna);
-    if(!dome){
+    geometry(sun);
+    if(shared()){
+      c.clearRect(0,0,width,height);revision++;
+    }else background(day,dusk,sun);
+    if(dome||scope||sun.alt<-2||lines){
+      for(const b of positions)frame.at(b.p,b);
+      drawStars(dome||scope?1:ease01((-sun.alt-2)/10));
+    }else visible.length=0;
+    if(!scope||scope.scale<24)bodies(sky,sun,luna);
+    if(!dome&&!shared()){
       weatherLayer(day,dusk,field);
-      Horizon.paint(c,{width,height,cx,cy,focal,yaw,pitch,lat:o.lat,lon:o.lon,sun,day,dusk,time,wx:{cover:clouds?field.cloud/100:0}});
+      Horizon.paint(c,{width,height,cx,cy,focal,yaw,pitch,lat:o.lat,lon:o.lon,sun,day,dusk,
+        waves:o.waves,glint:o.glint,foam:o.foam,waveTime:elapsed,wx:{cover:clouds?field.cloud/100:0}});
     }
-    compass();
+    if(!scope)compass();
+  }
+  // The replacement renderer may have a different zoom limit and canvas
+  // role. Reattach the current pose without closing panels or moving focus.
+  function recover(){
+    lastKey=aimKey='';
+    if(!gpu){returning=null;adjusting=false;streetLens=null}
+    if(!activeView())return;
+    canvas.style.opacity=shared()?'0':'';
+    if(shared()){
+      if(scope)scope.tracking=false;
+      returning=null;
+      if(streetLens?.observer)streetLens.aperture=1;
+      Object.assign(o,{atlas:true,shading:true,districts:true,spin:0});
+      selectedCode=null;step(0);
+    }
+    pan=null;touch.clear();measure();
   }
   function setView(name){
     if(!saved)return;
@@ -271,30 +446,33 @@ const Lookout=(()=>{
     $('#lookLines').textContent=flat()?tr("Stars"):tr("Constellations");
     for(const id of ['flat','clock','dome','ground'])pressed('#'+id+'View',name===id);
     if(flat()){
-      Object.assign(o,{outer:false,atlas:true,shading:true,spin:0,marker:true,rays:true,orbits:false,sun:true,moon:true,labels:true,autoPhase:true});
-      selectMode('top');goal.yaw=0;cam={...goal};stage.focus({preventScroll:true});
-    }else{
-      canvas.focus({preventScroll:true});
-    }
-    pan=null;touch.clear();measure();
+      restoreLens(null);
+      Object.assign(o,{atlas:true,shading:true,spin:0,marker:true,rays:true,orbits:false,sun:true,moon:true,labels:true,autoPhase:true});
+      selectMode('top');goal.yaw=nearestYaw(0,cam.yaw);stage.focus({preventScroll:true});
+    }else canvas.focus({preventScroll:true});
+    recover();
   }
   function open(name,center=false){
     if(!ready)return;
     if(!activeView()){
       chosen=null;clockZero=null;
       const settings={};
-      for(const k of ['outer','atlas','map','shading','spin','marker','rays','orbits','sun','moon','labels','autoPhase','overlay','beltSky'])settings[k]=o[k];
-      saved={settings,cam:{...cam},goal:{...goal},selectedCode,mode,focus:document.activeElement};
+      for(const k of ['outer','atlas','map','shading','spin','marker','rays','orbits','sun','moon','labels','autoPhase','overlay','beltSky','districts'])settings[k]=o[k];
+      saved={settings,streetLens,goal:{...goal},selectedCode,mode,focus:document.activeElement};
       if(center&&tiled()&&cam.zoom>2){
-        const hit=pickPoint(v,v.flight.x0,v.flight.y0);
+        const {ex,ey}=v.flight;
+        const [lat,lon]=CityGeo.fromDisk(ex,ey);
+        const hit=cam.zoom>descentZoom&&Math.hypot(ex,ey)<1?{lat,lon}:pickPoint(v,v.flight.x0,v.flight.y0);
         if(hit)Object.assign(o,hit);
       }
       $('#lookout').hidden=false;document.body.classList.add('observing');
-      if(!chosen){
-        const s=ObserverMath.frame(o.lat,o.lon,time).body(Sky.at(time).sun);
-        yaw=s.alt>-8?s.az*RAD:(o.lat<0?0:Math.PI);
-        pitch=clamp(s.alt,17,46)*RAD;
-      }
+      const frame=ObserverMath.frame(o.lat,o.lon,time,bend),sky=Sky.at(time),s=frame.body(sky.sun);
+      yaw=s.alt>-8?s.az*RAD:(o.lat<0?0:Math.PI);
+      pitch=clamp(s.alt,17,46)*RAD;
+      // The street camera may take several seconds to reach this site.
+      // Populate the destination controls before the first sky pass.
+      modeName=name;
+      report(s,frame.body(sky.moon),meteo.cloudAt(o.lat,o.lon,time));
     }
     setView(name);
   }
@@ -302,9 +480,12 @@ const Lookout=(()=>{
     if(!saved)return;
     closePanel(false);modeName='';$('#lookout').hidden=true;
     document.body.classList.remove('observing');delete document.body.dataset.look;
-    cloudSheet=null;
+    cloudSheet=null;Horizon.release();
     canvas.width=canvas.height=1;
-    Object.assign(o,saved.settings);cam=saved.cam;goal=saved.goal;
+    Object.assign(o,saved.settings);goal=saved.goal;
+    goal.zoom=Math.min(goal.zoom,maxZoom());
+    goal.yaw=nearestYaw(goal.yaw,cam.yaw);
+    restoreLens(saved.streetLens);
     selectedCode=saved.selectedCode;mode=saved.mode;
     all('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===mode)));
     const focus=saved.focus;saved=null;
@@ -342,7 +523,8 @@ const Lookout=(()=>{
   }
   function photo(){
     if(flat()){$('#photo').click();return}
-    const copy=layer(canvas.width,canvas.height);copy.drawImage(canvas,0,0);
+    const copy=layer(canvas.width,canvas.height);
+    if(shared())capture(copy);else copy.drawImage(canvas,0,0);
     copy.scale(ratio,ratio);copy.fillStyle='white';copy.font='12px Inter,sans-serif';
     copy.shadowColor='#030916';copy.shadowBlur=5;
     const stamp=$('#lookCoords').textContent+' · '+new Date(time).toISOString().slice(0,19).replace('T',' ')+' UTC';
@@ -356,8 +538,12 @@ const Lookout=(()=>{
       link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);
     });
   }
+  function capture(copy){
+    render();
+    for(const layer of [stars,earth,front])copy.drawImage(layer,0,0,copy.canvas.width,copy.canvas.height);
+  }
   function bind(){
-    canvas=$('#localSky');c=canvas.getContext('2d',{alpha:false});
+    canvas=$('#localSky');c=canvas.getContext('2d');
     for(const id of ['ground','dome','flat','clock'])$('#'+id+'View').onclick=()=>setView(id);
     $('#lookPlace').onclick=()=>showPanel('observer');$('#lookExit').onclick=exit;
     $('#lookScope').onclick=()=>telescope(chosen);$('#lookSave').onclick=photo;
@@ -409,7 +595,8 @@ const Lookout=(()=>{
       }
       if(target)telescope(target.p);
       else if(modeName==='dome'){
-        const r=Math.hypot(e.clientX-cx,e.clientY-cy)/(radius*.89);
+        const d=Math.hypot(e.clientX-cx,e.clientY-cy);
+        const r=shared()?Math.atan2(d,focal)/1.569:d/(radius*.89);
         if(r<=1){yaw+=Math.atan2(e.clientX-cx,e.clientY-cy);pitch=(1-r)*1.569;setView('ground')}
       }
     };
@@ -429,5 +616,6 @@ const Lookout=(()=>{
     chosen=Starlight.byHip.get(p.hip);
     refresh();
   }
-  return {active:activeView,flat,bind,draw,exit,open,key,help,selectStar,refresh};
+  return {active:activeView,flat,detached,seaVisible,bind,draw,exit,open,key,help,selectStar,refresh,
+    prepare,step,recover,adjusting:()=>adjusting,follow,releaseScope,acquired,visible,capture};
 })();

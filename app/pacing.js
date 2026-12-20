@@ -46,11 +46,16 @@ function framePacer(){
       count++;
       if(backlog)pressure++;
       const busy=pressure*3>=count;
+      // When opaque city geometry has replaced the terrain, a low budget
+      // inherited from the descent can leave street details blurred for
+      // seconds. Recover only on a run of fast, unblocked submissions.
+      const streetRecovery=terrainLevel!==undefined&&level>=lowest&&
+        count>=8&&msSince>=125&&cost<21&&!pressure;
       // At 30 Hz one missed refresh (50 ms on a 60 Hz display) moves
       // the average to 36.7 ms. Keep detail through that single hiccup.
       const change=cost>60&&count>=3&&busy?2:
         cost>39&&count>=5&&msSince>=260&&(busy||level<lowest)?1:
-        cost<24&&count>=16&&msSince>=260&&pressure*6<count?-1:0;
+        streetRecovery||cost<24&&count>=16&&msSince>=260&&pressure*6<count?-1:0;
       if(!change){
         if(count>30){pressure>>=1;count>>=1}
         return false;

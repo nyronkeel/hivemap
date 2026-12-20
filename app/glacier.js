@@ -124,6 +124,12 @@ const glacierGLSL=`
     return vec3(mat2(.8,.6,-.6,.8)*a*d,d);
   }
 
+  // Use one undistorted sheet across the shelf and the adjacent plain.
+  // At overview scale the narrow repeating offshore strips average out.
+  float icePlate(vec2 xy,float px){
+    float width=float(textureSize(iceMap,0).x)/3.24;
+    return textureLod(iceMap,.5+xy/3.24,max(0.,log2(width/max(1.,px))-.35)).r;
+  }
   // Low-angle sunlight reveals the spurs in plan view as well as in flight.
   // At grazing angles enlarge the sample footprint to avoid shimmering.
   vec3 shelfColor(vec2 xy,float d,vec3 ray,bool second){
@@ -134,8 +140,7 @@ const glacierGLSL=`
     vec3 solar=second?normalize(vec3(-.25,-.78,.61)):flightSun(xy);
     float light=mix(1.,.34+.66*smoothstep(-.32,.19,solar.z),sun.w);
     float g=textureLod(ridgeMap,xy*32.,0.).r;
-    // Real pack-ice filaments sampled from the offshore band of the MODIS
-    // mosaic. Avoid continental snow in these two water-only lookups.
+    // Sample the offshore bands for the fine floating ice.
     vec2 u=foldUV(mat2(1.23,1.88,-.63,3.94)*xy+vec2(.31,.75));
     vec2 v=foldUV(mat2(-1.93,6.4,-1.8,-6.57)*xy+.24);
     float p1=textureLod(iceMap,u*vec2(1.,.32)+vec2(0.,.155),max(0.,log2(2900./px))).r;
@@ -144,6 +149,12 @@ const glacierGLSL=`
     float land=smoothstep(.041,.050+min(.055,19./px),shore);
     float margin=1.-smoothstep(.025,.107,abs(d-1.));
     float floes=smoothstep(.19,.62,.62*p1+.38*p2+.25*(margin-.53)+.18*(g-.47));
+    float plate=1.;
+    if(detail<1.){
+      plate=smoothstep(.24,.74,icePlate(xy,px));
+      float cover=.57*plate+.43*(.62*p1+.38*p2)+.36*(margin-.65);
+      floes=mix(smoothstep(.35,.52,cover),floes,detail);
+    }
     float shoal=smoothstep(.005,.065,shore);
     vec3 sea=mix(vec3(.016,.087,.187),vec3(.041,.375,.475),sat(.32*margin+.57*p1+.38*shoal));
     sea=mix(sea,vec3(.78,.89,.94)*(.83+.19*p2),floes);
@@ -185,6 +196,7 @@ const glacierGLSL=`
     ice=mix(ice,rock,solid*outcrop*.71);
     ice+=powder;
     ice=mix(ice,vec3(.055,.32,.49),clamp(.65*cleft,0.,.77));
+    ice=mix(ice,vec3(.16,.42,.58),.68*(1.-plate)*(1.-detail));
 
     ice=mix(sea,ice,land);
     return ice*light;

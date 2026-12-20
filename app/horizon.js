@@ -75,45 +75,80 @@ const Horizon=(()=>{
     g.addColorStop(0,css(a));g.addColorStop(.4,css(b));g.addColorStop(1,css(c));
     ctx.fillStyle=g;
   }
-  function water(ctx,o,y,haze){
-    const {width:w,height:h,sun,day,dusk,time,yaw,focal,cx}=o;
+  let surface,frame,sea,spectrum;
+  // Bilinear sampling of the same two periodic bands as the ground shader.
+  // Accumulate the eye-facing slope and crest without allocating per pixel.
+  let slope,fold;
+  function sample(data,x,y,base,weight,sin,cos){
+    const u=Math.floor(x),v=Math.floor(y),fx=x-u,fy=y-v;
+    const a=base+(v&63)*256,b=base+((v+1)&63)*256;
+    const l=4*(u&63),r=4*((u+1)&63);
+    for(let i=1;i<=3;i++){
+      const lo=lerp(data[a+l+i],data[a+r+i],fx);
+      const hi=lerp(data[b+l+i],data[b+r+i],fx);
+      const q=weight*(lerp(lo,hi,fy)-128);
+      if(i===3)fold+=q/128;
+      else slope+=q*(i===1?sin:cos)/320;
+    }
+  }
+  function water(ctx,t){
+    const {o,y,haze,cloud}=sea;
+    const {width:w,height:h,sun,day,dusk,yaw,focal,cx,cy,pitch}=o;
     const bottom=rgb([3,8,17],[12,51,70],day),mid=rgb([6,14,25],[31,93,123],day);
     const edge=rgb(mid,haze,.63);
     gradient(ctx,y,focal*.4,edge,mid,bottom);
     ctx.fillRect(0,y,w,h-y);
     const delta=sun.az*deg-yaw;
-    const sx=cx+Math.tan(delta)*focal/Math.cos(o.pitch);
-    const light=sun.alt>=-.7&&Math.cos(delta)>0&&sx>-.24*w&&sx<1.24*w;
-    const clock=time/1000%6283;
-    if(light){
-      const r=focal*.38;
-      const g=ctx.createRadialGradient(sx,y,0,sx,y,r);
-      g.addColorStop(0,'rgba(255,221,157,.49)');g.addColorStop(1,'rgba(255,192,109,0)');
-      ctx.fillStyle=g;ctx.fillRect(sx-r,y,2*r,r);
+    const co=Math.cos(pitch),si=Math.sin(pitch),sin=Math.sin(yaw),cos=Math.cos(yaw);
+    const sx=cx+Math.tan(delta)*focal/co;
+    const glint=Math.cos(delta)>0?unit((sun.alt+.7)/3)*o.glint*.01*(1-.88*cloud):0;
+    const amp=o.waves*.01;
+    if(!glint&&!amp)return;
+    // Intersect view rays with a flat sea at eye height. Project only
+    // visible rows, with a fixed memory ceiling even while tilting.
+    const nx=Math.min(640,w),ny=Math.min(264,h);
+    const data=amp?(spectrum??=seaSpectrum())(t):null;
+    if(!surface||frame.width!==nx||frame.height!==ny){
+      const sheet=document.createElement('canvas');
+      sheet.width=nx;sheet.height=ny;
+      surface=sheet.getContext('2d');
+      frame=surface.createImageData(nx,ny);
     }
-    // Short foreshortened wavelets. The distribution is stationary in
-    // azimuth, the individual crests oscillate in time.
-    const span=w+focal*.1,angle=yaw/turn*Math.max(1,Math.round(turn*focal/span))*span;
-    for(let pass=0;pass<(light?3:2);pass++){
-      ctx.beginPath();
-      const glint=pass===2,count=glint?180:450;
-      for(let j=0;j<count;j++){
-        const i=j*3+pass;
-        const u=(i*.61803398875)%1,d=u*u;
-        const offset=(i*.326781)%1-.5,shift=Math.sin(i*47+clock*(1.3+u));
-        const py=y+d*focal*.53+(1+shift)*focal*.002*u;
-        if(py>=h||py<0)continue;
-        const px=glint?sx+(offset+.07*shift)*focal*(.04+d*.24):
-          ((offset*span-angle)%span+span)%span-focal*.05;
-        ctx.moveTo(px,py);
-        ctx.lineTo(px+focal*(.002+.021*u)*(.75+.47*shift),py);
+    const top=Math.max(0,y),rows=Math.ceil(ny*(h-top)/h),step=(h-top)/rows;
+    const d=frame.data,light=.045+.83*day+.39*dusk;
+    for(let j=0,k=0;j<rows;j++){
+      const py=top+(j+.5)*step,down=(py-y)*co/focal,along=co+(py-cy)*si/focal;
+      const depth=1.75/down,footprint=step*depth/(focal*down);
+      const swell=amp*unit(1.22-footprint*.23);
+      const chop=amp*unit(1.3-footprint*1.95),fine=amp*unit(1.32-footprint*7.);
+      const incidence=unit(1.24-down*2.7);
+      const distance=down-Math.sin(sun.alt*deg);
+      const trace=glint/(1+distance*distance*13),width=focal*(.027+.15*down);
+      for(let i=0;i<nx;i++,k+=4){
+        const px=(i+.5)*w/nx,right=(px-cx)/focal;
+        slope=fold=0;
+        if(swell){
+          const x=depth*(sin*along+cos*right),z=depth*(cos*along-sin*right);
+          sample(data,.5*x,.5*z,0,swell,sin,cos);
+          if(chop)sample(data,4*x,4*z,16384,chop,sin,cos);
+          if(fine)sample(data,16*x+12*z-3*t,16*z-12*x-.83*t,16384,fine,.8*sin+.6*cos,.8*cos-.6*sin);
+        }
+        const foam=unit((fold-.54)*o.foam*.016);
+        const sunPath=trace/(1+((px-sx)/width)**2);
+        const specular=distance+2*slope;
+        const bright=sunPath*(.12+1.76/(1+specular*specular*235));
+        const crest=unit(slope*(1.9+incidence)+foam+.054*fold)*light;
+        const shade=unit(-slope*2.46);
+        const alpha=bright+crest+shade;
+        if(!alpha){d[k+3]=0;continue}
+        d[k]=(255*bright+137*crest+2*shade)/alpha;
+        d[k+1]=((237-46*dusk)*bright+225*crest+14*shade)/alpha;
+        d[k+2]=((183-68*dusk)*bright+248*crest+31*shade)/alpha;
+        d[k+3]=255*alpha;
       }
-      ctx.lineWidth=glint?1.32:1;
-      ctx.strokeStyle=glint?'#ffeac9':pass?'#d8f6ff':'#061632';
-      ctx.globalAlpha=glint?.24+.34*dusk:.055+.17*day;
-      ctx.stroke();
     }
-    ctx.globalAlpha=1;
+    surface.putImageData(frame,0,0,0,0,nx,rows);
+    ctx.drawImage(surface.canvas,0,0,nx,rows,0,top,w,h-top);
   }
   // Broken sun-facing ribs. The texture follows the same bearings as the
   // silhouette; its screen length changes with focal distance.
@@ -136,6 +171,7 @@ const Horizon=(()=>{
   function paint(ctx,o){
     const {width:w,height:h,cx,cy,focal:f,yaw,pitch,day,dusk,lat,lon,sun,wx}=o;
     const c=Math.cos(pitch),line=cy+f*Math.tan(pitch);
+    sea=null;
     if(!(f>0)||pitch>=PI/2||line>=h)return;
     const p=panorama(lat,lon);
     const stretch=f/Math.max(.15,c*c);
@@ -172,8 +208,12 @@ const Horizon=(()=>{
       ctx.fill();
       if(high<line)facets(ctx,profile,bearing,scale,line,stride,f,light,contrast*(p.ice?.29:.12)*(1-.7*fog));
     }
-    if(p.sea&&line<h)water(ctx,o,line,haze);
+    if(p.sea){
+      sea={o,y:line,haze,cloud};
+      water(ctx,o.waveTime);
+    }
     ctx.restore();
   }
-  return {paint};
+  function release(){surface=frame=sea=spectrum=null}
+  return {paint,water,release,seaVisible:()=>!!sea};
 })();

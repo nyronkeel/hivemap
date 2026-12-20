@@ -234,33 +234,67 @@ function skyExposure(v,o){
   const extent=Math.hypot(1.09*v.c*o.radius*.01,v.s*o.domeKm/MODEL_RADIUS_KM);
   return ease01((depth-extent-.01)/.19);
 }
-function atmosphere(ctx,v,o){
+// The glow spans tens of pixels. Give it its own bounded buffer while
+// moving under load, keeping the silhouette, grid and lights at full DPI.
+let glowLayer;
+function skyGlow(ctx,reduce){
+  if(!reduce)return ctx;
+  const {width,height}=ctx.canvas;
+  const ratio=Math.min(.46,Math.sqrt(235000/(width*height)));
+  const w=Math.max(1,Math.floor(width*ratio)),h=Math.max(1,Math.floor(height*ratio));
+  if(!glowLayer)glowLayer=layer(w,h);
+  if(!glowLayer||glowLayer.isContextLost?.())return ctx;
+  const c=glowLayer.canvas;
+  if(c.width!==w)c.width=w;
+  if(c.height!==h)c.height=h;
+  beginOverlay(glowLayer,innerWidth,innerHeight);
+  return glowLayer;
+}
+function atmosphere(ctx,v,o,reduce=false){
   const fade=skyExposure(v,o);
   if(!fade)return;
   const shore=skyRing(v,o,1,0,1),outside=new Path2D(shore);
   outside.rect(-1,-1,innerWidth+2,innerHeight+2);
-  ctx.save();ctx.clip(outside,'evenodd');ctx.lineJoin='round';
+  const g=skyGlow(ctx,reduce&&v.r>Math.min(innerWidth,innerHeight)*.5);
+  g.save();g.clip(outside,'evenodd');g.lineJoin='round';
   // A perspective-projected shoreline need not be an ellipse centred on
   // the chart. Both the atmospheric halo and the glass follow its path.
   if(o.atmosphere>0){
-    ctx.globalAlpha=Math.min(1,o.atmosphere/100)*fade;
+    g.globalAlpha=Math.min(1,o.atmosphere/100)*fade;
     const spread=clamp(v.r*.19,5,72);
     for(const [width,colour] of [[1,'#167edf0b'],[.60,'#279ce814'],[.27,'#46bcff1b'],[.10,'#55ccff24']]){
-      ctx.lineWidth=spread*width;ctx.strokeStyle=colour;ctx.stroke(shore);
+      g.lineWidth=spread*width;g.strokeStyle=colour;g.stroke(shore);
     }
   }
   const shape=o.dome&&domePath(v,o);
-  if(!shape){ctx.restore();return}
-  const {face,arc}=shape;
-  ctx.globalAlpha=o.opacity*.01*fade;
-  ctx.fillStyle='#2671b529';ctx.fill(face);
-  ctx.shadowColor='#469bff';ctx.shadowBlur=12;
-  ctx.strokeStyle='#9fdcff';ctx.lineWidth=1.6;ctx.stroke(arc);
-  ctx.shadowBlur=0;ctx.clip(face);
-  const band=clamp(v.r*.15,6,56);
-  for(const [width,colour] of [[1,'#4c9cef10'],[.55,'#56aaff1b'],[.23,'#75caff32'],[.08,'#9dddff5c']]){
-    ctx.lineWidth=band*width;ctx.strokeStyle=colour;ctx.stroke(arc);
+  const opacity=o.opacity*.01*fade;
+  function edge(){
+    ctx.shadowColor='#469bff';ctx.shadowBlur=12;
+    ctx.strokeStyle='#9fdcff';ctx.lineWidth=1.6;ctx.stroke(shape.arc);
+    ctx.shadowBlur=0;
   }
+  if(shape){
+    const {arc,face}=shape;
+    g.globalAlpha=opacity;
+    g.fillStyle='#2671b529';g.fill(face);
+    if(g===ctx)edge();
+    g.clip(face);
+    const band=clamp(v.r*.15,6,56);
+    for(const [width,colour] of [[1,'#4c9cef10'],[.55,'#56aaff1b'],[.23,'#75caff32'],[.08,'#9dddff5c']]){
+      g.lineWidth=band*width;g.strokeStyle=colour;g.stroke(arc);
+    }
+  }
+  if(g!==ctx){
+    g.restore();
+    // Bilinear reconstruction crosses the low-resolution shoreline.
+    // Clip the enlarged glow to the same full-resolution mask as the arc.
+    ctx.save();ctx.clip(outside,'evenodd');ctx.lineJoin='round';
+    ctx.drawImage(g.canvas,0,0,innerWidth,innerHeight);
+    if(!shape){ctx.restore();return}
+    ctx.globalAlpha=opacity;
+    edge();
+    ctx.clip(shape.face);
+  }else if(!shape){ctx.restore();return}
   if(o.meridians){
     for(let j=1;j<=6;j++){
       const b=j*Math.PI/14;
@@ -388,7 +422,7 @@ function callout(ctx,v,p,name,r,dir,color){
 }
 function foreground(ctx,v,o,sky,moon,t,time){
   grid(ctx,v,o);
-  if(o.cities)cityNames(ctx,v);
+  if(o.cities&&v.flight.scale<42)cityNames(ctx,v);
   if(o.polarNames&&o.atlas&&v.r>1800&&v.flight.scale<90){
     const labels=[[sceneText("Greenland"),79.8,-41],[sceneText("Ellesmere Island"),80.3,-78],[sceneText("Spitsbergen"),78.9,17],[sceneText("Franz Josef Land"),80.5,55],
       [sceneText("Novaya Zemlya"),74,57],[sceneText("Alaska"),67,-151],[sceneText("Canada"),67,-113],[sceneText("Iceland"),65,-19],[sceneText("Siberia"),68,115],[sceneText("Taymyr"),74,99],[sceneText("Chukotka"),67,173],[sceneText("Scandinavia"),68,19]];

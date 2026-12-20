@@ -45,11 +45,11 @@ async function cacheTest(){
   const get=Function('window','location','fetch','createImageBitmap','Image',
     read('resources')+'\nreturn hiveImage')({}, {protocol:'http:'},async src=>{
       requested.push(src);if(offline)throw Error('offline')
-      return {ok:true,blob:async()=>({src,bad})}
+      return {ok:true,blob:async()=>Object.assign(new Blob([src]),{bad})}
     },async (blob,options)=>{
       if(blob.bad)throw Error('bad bitmap')
       decoded.push(options.resizeWidth);return options
-    },class {decode(){return Promise.reject(Error('no fallback'))}})
+    },class {decode(){assert.match(this.src,/^blob:/);return Promise.reject(Error('no fallback'))}})
   await assert.rejects(get('hive',1024),/no fallback/)
   bad=false
   const keys=['hive','basin','ledge']
@@ -58,18 +58,38 @@ async function cacheTest(){
   for(const key of keys)await get(key,2048)
   assert.deepEqual(requested,['terrain/hive.webp','terrain/hive.webp','terrain/basin.webp','terrain/ledge.jpg'])
   assert.deepEqual(decoded,[1024,1024,1024,2048,2048,2048])
+  const missing=Function('window','location','fetch','createImageBitmap','Image',
+    read('resources')+'\nreturn hiveImage')({},{protocol:'https:'},async()=>({ok:false,status:404}),
+    ()=>assert.fail('missing data'),class {constructor(){assert.fail('duplicate image request')}})
+  await assert.rejects(missing('ledge',512),/HTTP 404/)
   console.log('Map annotation horizon, failed image retry and offline hive re-entry OK')
 }
 async function surfaceTest(){
-  const load=Function('window','location','fetch','createImageBitmap',
-    'let moon;const makeMoon=x=>x;\n'+read('resources')+'\nreturn loadSurfaceImages')(
-    {},{protocol:'https:'},async src=>({ok:true,blob:async()=>src}),
-    async (src,options)=>({src,...options}));
-  for(const small of [true,false]){
-    const canvas=await load(small,false),gl=await load(small,true);
-    assert.equal(canvas.overview.src,'terrain/base/bays.webp');
-    assert.deepEqual(Object.keys(gl).filter(k=>!(k in canvas)).sort(),['materials','realms']);
-    for(const key of Object.keys(canvas))assert.deepEqual(canvas[key],gl[key]);
+  const init=Function('window','location','fetch','createImageBitmap',
+    'let moon;const makeMoon=x=>x;\n'+read('resources')+'\nreturn loadSurfaceImages');
+  for(const [search,saved,expected] of [
+    ['',null,'original'],['','generated','generated'],
+    ['?surface=original','generated','original'],['?surface=generated','original','generated'],
+    ['?surface=invalid','blocked','original']
+  ]){
+    const window={get localStorage(){
+      if(saved==='blocked')throw Error('Storage disabled');
+      return {getItem:key=>key==='hivemap.surface'?saved:null};
+    }};
+    const load=init(window,{protocol:'https:',search},async src=>({ok:true,blob:async()=>src}),
+      async (src,options)=>({src,...options}));
+    assert.equal(window.surfaceSource,expected);
+    for(const small of [true,false]){
+      const canvas=await load(small,false),gl=await load(small,true);
+      assert.equal(canvas.overview.src,'terrain/base/bays.webp');
+      assert.equal(canvas.land.src,'terrain/base/land.png');
+      const base=expected==='generated'?'terrain/generated/base/':'terrain/base/';
+      for(const [k,name] of Object.entries({day:'day.jpg',ice:'ice-gpu.png',lights:'lights.jpg',materials:'materials.jpg'})){
+        assert.equal(gl[k].src,base+name);
+      }
+      assert.deepEqual(Object.keys(gl).filter(k=>!(k in canvas)).sort(),['materials','realms']);
+      for(const key of Object.keys(canvas))assert.deepEqual(canvas[key],gl[key]);
+    }
   }
   const code=read('fallback'),draws=[];
   // Canvas must use the same red-only relief and world scale regardless

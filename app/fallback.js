@@ -50,8 +50,18 @@ function rockStrip(path,lower,upper){
   return count;
 }
 
-// CPU path for browsers with hardware acceleration disabled. Only the small
-// twilight mask changes with time. Panning and orbiting reuse the polar maps.
+// CPU path for browsers with hardware acceleration disabled. Panning and
+// orbiting reuse the polar maps. Waves use a bounded, lower-resolution layer.
+// A CPU counterpart of waveField for the overview and the hive.
+// The same three directions and phase velocities travel in world space.
+// Suppress the shorter train when a sample spans too much of its period.
+function cpuWave(x,y,t,detail){
+  const bend=.66*Math.sin(.63*x+1.54*y-.14*t)+.47*Math.sin(1.22*x+.36*y-.07*t);
+  const swell=Math.sin(5.33*x+1.93*y-1.62*t+bend);
+  const cross=Math.sin(-5.66*x+7.54*y-2.09*t-bend+.74*swell);
+  return .49*swell+.32*cross+.19*detail*Math.sin(6.42*x+17.1*y-2.91*t+swell+1.3*cross);
+}
+
 function createFallback(canvas, images) {
   'use strict';
   // Both perspective steps read back the completed map. Keep both sides
@@ -73,21 +83,21 @@ function createFallback(canvas, images) {
   }
 
   // The atlas comes from the same resident chart as its outer lands.
-  // Keep the NASA inputs only until that alternative is first requested.
+  // The shared chart supplies the complete day layer in every view.
   const W=2*N,lookup=new Uint32Array(N*N),fade=new Uint8Array(N*N);
   const clouds=layer(N),lights=layer(N);
   const source={};
-  for(const key of ['day','elevation','land','lights']){
+  for(const key of ['day','elevation']){images[key]?.close?.();delete images[key]}
+  for(const key of ['land','lights']){
     source[key]=images[key];
     delete images[key]; // ownership passes to this renderer
   }
-  function sample(key,color=false){
+  function sample(key){
     const src=layer(W,N,true);
     src.imageSmoothingQuality='high';
     src.drawImage(source[key],0,0,W,N);
     const pixels=src.getImageData(0,0,W,N).data;
     src.canvas.width=1;
-    if(color)return pixels;
     const channel=new Uint8Array(N*N);
     for(let i=0;i<channel.length;i++)channel[i]=pixels[4*lookup[i]];
     return channel;
@@ -129,48 +139,6 @@ function createFallback(canvas, images) {
     lastSun=null;
     if(weather){run='';draw.setWeather(weather)}
   }
-  function nasa(){
-    const height=sample('elevation'),rgb=sample('day',true);
-    for(const key of ['day','elevation']){
-      source[key].close?.();
-      delete source[key];
-    }
-    // Store the relief adjustment in the unused alpha channel of the base map.
-    const base = new Uint8ClampedArray(N*N*4);
-    for (let i = 0; i < lookup.length; i++) {
-      const p = i*4, j = lookup[i]*4;
-      const r = rgb[j], g = rgb[j+1], b = rgb[j+2];
-      const soil = land[i]/255, water = 1 - soil;
-      const shelf = smooth((b-r-13)/89);
-      const shade = ((height[i-N-1] || 0) - (height[i+N+1] || 0)) * 1.8;
-      const ice = smooth((lookup[i]/(W*N) - .72)/.21) * smooth((r-64)/120);
-      const grain = Math.imul(i ^ (i >>> 9), 0x9e3779b1) >>> 24;
-      const frost = ice * (.84 + .16 * grain/255);
-      base[p]   = (1-ice)*((5+.9*r+4*shelf)*water + (5+1.17*r)*soil) + frost*181;
-      base[p+1] = (1-ice)*((26+1.27*g+21*shelf)*water + (10+1.27*g)*soil) + frost*220;
-      base[p+2] = (1-ice)*((60+1.14*b+29*shelf)*water + (5+1.19*b)*soil) + frost*247;
-      base[p+3] = 128 + Math.max(-65, Math.min(85, shade)) * soil;
-    }
-    return base;
-  }
-  let day,base,terrain,brightness;
-  function colorize(o) {
-    base??=nasa();
-    day??=layer(N);
-    if (o.terrain === terrain && brightness === o.brightness) return;
-    terrain = o.terrain;
-    brightness = o.brightness;
-    const pixels=day.createImageData(N,N),d=pixels.data,b=base;
-    for (let p = 0; p < d.length; p += 4) {
-      const factor = (1 + (b[p+3]-128)*terrain/17000) * brightness/100;
-      d[p] = b[p]*factor;
-      d[p+1] = b[p+1]*factor;
-      d[p+2] = b[p+2]*factor;
-      d[p+3] = fade[p/4];
-    }
-    day.putImageData(pixels, 0, 0);
-  }
-
   // Solar altitude = asin(A sin(declination) + B cos(declination)).
   const M = 256;
   const shade = layer(M);
@@ -305,14 +273,27 @@ function createFallback(canvas, images) {
     const ice=layer(N,N,true);
     ice.drawImage(images.ice,0,0,N,N);
     const sheet=ice.getImageData(0,0,N,N), d=sheet.data;
-    // Keep just the offshore strip, before tinting the ice for the cave.
-    const strip=new Uint8Array(N*Math.floor(.32*N));
-    for(let i=0,start=N*Math.floor(.155*N);i<strip.length;i++)strip[i]=d[(start+i)*4];
+    // Keep a single channel for the shared sheet and offshore bands.
+    const iceData=new Uint8Array(N*N);
+    for(let i=0;i<iceData.length;i++)iceData[i]=d[i*4];
     for (let y=0,i=0;y<N;y++) for (let x=0;x<N;x++,i++) {
       const u=(x+.5)*2/N-1, v=(y+.5)*2/N-1;
       const r=Math.sqrt(u*u+v*v);
       const p=i*4;
       const vapor=(hazeImage.data[4*((x&511)+(y&511)*512)+2]-33)/17;
+      if(1.62*r>.92){
+        if(1.62*r>1.45){d[p+3]=0;continue}
+        const radius=Hive.chartRadius(u,v,1.62*r*OUTER_RATIO,true)/OUTER_RATIO;
+        const a=u*radius/r,b=v*radius/r;
+        const t=iceData[Math.floor((.5+a/3.24)*N)+N*Math.floor((.5+b/3.24)*N)]/255;
+        const plate=smooth((t-.24)/.5),lit=.82+.17*a-.09*b;
+        d[p]=(41+163*plate)*lit;
+        d[p+1]=(99+133*plate)*lit;
+        d[p+2]=(140+110*plate)*lit;
+        d[p+3]=255*(1-smooth((radius-1.11+.035*(vapor-.5)+.055*(.5-t))/.075));
+        continue;
+      }
+      // The stone cavern reuses the opaque core as a detail overlay.
       const detail=d[p]/255;
       const f=clamp(.65+1.72*(detail-.58)+.3*vapor);
       const lit=.8+.24*detail-.076*v;
@@ -347,7 +328,7 @@ function createFallback(canvas, images) {
       swirl.data[k+3]=255*eye*body*(1-smooth(r-.28));
     }
     storm.putImageData(swirl,0,0);
-    const world={ice:ice.canvas,strip,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas};
+    const world={ice:ice.canvas,iceData,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas};
     // A disconnected tab may have the Earth but no cached outer worlds.
     if(!images.hive)return world;
     const side=images.hive.width,hive=layer(side,side,true);
@@ -355,6 +336,7 @@ function createFallback(canvas, images) {
     // The overview encodes positive relief above 128 in alpha. Bake the
     // snow only once, before converting the overview to an opaque map.
     const owner=basinLevels(Hive.cells,Hive.span,side,true);
+    const basinWater=new Uint8Array(Math.ceil(side*side/8));
     for(let y=0;y<side;y+=32){
       const block=hive.getImageData(0,y,side,32);
       const pixels=block.data;
@@ -368,6 +350,8 @@ function createFallback(canvas, images) {
           pixels[k-2]+=(224-pixels[k-2])*ice;
           pixels[k-1]+=(241-pixels[k-1])*ice;
         }
+        // Keep one bit of the relief before discarding the alpha channel.
+        if(owner[i]&&pixels[k]===128)basinWater[i>>3]|=1<<(i&7);
         pixels[k]=255;
       }
       hive.putImageData(block,0,y);
@@ -375,9 +359,10 @@ function createFallback(canvas, images) {
     const rim=hive.createRadialGradient(side/2,side/2,side*.486,side/2,side/2,side*.5);
     rim.addColorStop(0,'black');rim.addColorStop(1,'transparent');
     hive.globalCompositeOperation='destination-in';hive.fillStyle=rim;hive.fillRect(0,0,side,side);
-    return {...world,hive:hive.canvas};
+    return {...world,hive:hive.canvas,basinWater};
   }
   const world=surroundings();
+  let sheet,wet,filmImage;
   // WebGL uploads just the red channel of ledge.jpg. Snapshot that same
   // relief before startup closes the bitmap. Overlay uses 128 as neutral.
   function rockPattern(photo){
@@ -612,7 +597,7 @@ function createFallback(canvas, images) {
       return;
     }
     ctx.drawImage(world.ice,-1.62,-1.62,3.24,3.24);
-    const fog=ctx.createRadialGradient(0,0,.93,0,0,1.65);
+    const fog=ctx.createRadialGradient(0,0,1.12,0,0,1.65);
     fog.addColorStop(0,'rgba(49,92,139,0)');
     fog.addColorStop(.44,'rgba(47,86,123,.84)');
     fog.addColorStop(1,'rgba(16,39,69,.19)');
@@ -631,29 +616,22 @@ function createFallback(canvas, images) {
     shapeChart(canvas.getContext('2d'),v.x*u,v.y*w,v.r*u/OUTER_RATIO,
       v.r*v.s*w/OUTER_RATIO,v.a,v.shiftX,v.shiftY);
   };
-  let frame=0,run='';
+  let run='';
   draw.setWeather=feed=>{
     weather=feed;
     if(adjusted===undefined)return;
-    const {sat,satTime,forecast}=feed.state();
+    const {forecast}=feed.state();
     const next=forecast?forecast.time+'/'+forecast.run:'simulation';
-    if(frame===satTime&&run===next)return;
-    run=next;frame=satTime;
+    if(run===next)return;
+    run=next;
     const {bands}=feed.pack();
-    const w=2048,h=1024,raw=sat&&layer(w,h,true);
-    if(sat)raw.drawImage(sat,0,0,w,h);
-    const src=raw&&raw.getImageData(0,0,w,h).data;
     const observed=(u,v)=>{
       const x0=u*720+360,y0=v*360,l=Math.floor(x0)%720,r=(l+1)%720;
       const t=720*Math.floor(y0),b1=Math.min(t+720,720*360);
       const fx=x0-Math.floor(x0),fy=y0-Math.floor(y0);
       const b=(1-fy)*((1-fx)*bands[4*(t+l)+3]+fx*bands[4*(t+r)+3])+
         fy*((1-fx)*bands[4*(b1+l)+3]+fx*bands[4*(b1+r)+3]);
-      if(!src)return b;
-      const x=Math.floor(w*u+w)%w,y=Math.max(0,Math.min(h-1,Math.floor(h*v)));
-      const a=src[4*(x+y*w)];
-      const f=smooth((Math.abs(v-.5)-.342)/.033);
-      return a+(b-a)*f;
+      return b;
     };
     const polar=clouds;
     {
@@ -677,7 +655,6 @@ function createFallback(canvas, images) {
       }
       dst.putImageData(image,0,0);
     }
-    if(raw)raw.canvas.width=1;
   };
   return draw;
   // Cache a translucent annulus instead of clipping the two maps together
@@ -686,7 +663,7 @@ function createFallback(canvas, images) {
     const n=N, tile=layer(n,n,true),img=tile.createImageData(n,n),d=img.data;
     const step=2.25/n,half=outer?.64:1.18*OUTER_RATIO,pitch=2*half/n;
     const index=(v,width)=>Math.floor(Math.abs(v-2*Math.floor(v*.5)-1)*(width-1));
-    const offshore=(u,v)=>world.strip[index(u,n)+n*index(v,world.strip.length/n)]/255;
+    const offshore=(u,v,start)=>world.iceData[index(u,n)+n*(Math.floor(start*n)+index(v,Math.floor(.32*n)))]/255;
     for(let j=0;j<n;j++)for(let i=0;i<n;i++){
       let x=(i+.5-n/2)*pitch,y=(j+.5-n/2)*pitch,r2=x*x+y*y,r;
       if(r2<(outer?.39:.835*OUTER_RATIO)**2||r2>half*half)continue;
@@ -694,20 +671,116 @@ function createFallback(canvas, images) {
       if(r<=.845||r>=1.112)continue;
       const h=glacierHeight(x,y),g=ridgesAt(x,y);
       const slope=(h-glacierHeight(x-step,y-step))*.0038/step;
-      const swash=offshore(1.23*x-.63*y+.31,1.88*x+3.94*y+.75);
-      const chips=offshore(-1.93*x-1.8*y+.24,6.4*x-6.57*y+.24);
+      const swash=offshore(1.23*x-.63*y+.31,1.88*x+3.94*y+.75,.155);
+      const chips=offshore(-1.93*x-1.8*y+.24,6.4*x-6.57*y+.24,.115);
       const light=clamp(.65+.55*(h-.26)+slope+.21*(g-.46)+.1*(chips-.5));
       const land=smooth((shelfSample(x,y)+.056*(g-.45)+.066*(chips-.48)-.032)/.054);
       const margin=1-smooth((Math.abs(r-1)-.025)/.082);
-      const ice=land+(1-land)*smooth((.62*swash+.38*chips+.25*(margin-.53)+.18*(g-.47)-.19)/.43);
+      const t=world.iceData[Math.floor((.5+x/3.24)*n)+n*Math.floor((.5+y/3.24)*n)]/255;
+      const plate=smooth((t-.24)/.5),crack=.68*land*(1-plate);
+      const ice=land+(1-land)*smooth((.57*plate+.43*(.62*swash+.38*chips)+.36*(margin-.65)-.35)/.17);
       const k=(j*n+i)*4;
-      d[k]=9+ice*(83+157*light);
-      d[k+1]=52+ice*(85+115*light);
-      d[k+2]=82+ice*(95+78*light);
+      d[k]=(9+ice*(83+157*light))*(1-crack)+41*crack;
+      d[k+1]=(52+ice*(85+115*light))*(1-crack)+107*crack;
+      d[k+2]=(82+ice*(95+78*light))*(1-crack)+148*crack;
       d[k+3]=255*smooth((r-.845)/.068)*(1-smooth((r-1.05)/.062));
     }
     tile.putImageData(img,0,0);
     return tile.canvas;
+  }
+  // Sample the projected colours before atmosphere and clouds. This also
+  // catches islands and streamed shorelines absent from the base land mask.
+  // Keep the readback and all wave work independent of display pixel ratio.
+  function wetRow(k,i,n){
+    return wet[k]&&(!i||wet[k-1])&&(i===n-1||wet[k+1]);
+  }
+  function ripples(v,o,level,ellipse){
+    const film=level!==null,amp=o.waves*.01,glint=o.glint*.01;
+    if(!amp&&(film||!glint))return;
+    const {width:w,height:h}=canvas;
+    const step=Math.max(2,w/256,h/192),nx=Math.ceil(w/step),ny=Math.ceil(h/step);
+    if(!sheet||sheet.canvas.width!==nx||sheet.canvas.height!==ny){
+      sheet=layer(nx,ny,true);
+      wet=new Uint8Array(nx*ny);
+      filmImage=null;
+    }
+    const ratio=o.outer?OUTER_RATIO:1,r=v.r*ratio,pitch=Math.max(.001,v.s);
+    const ca=Math.cos(v.a),sa=Math.sin(v.a),t=o.waveTime;
+    const dx=w/nx/r,dy=h/ny/r/pitch;
+    const x0=.5*dx-v.x/r,y0=.5*dy-(v.y-(level??0)*v.r*v.c)/(r*pitch);
+    let image;
+    if(film)image=filmImage??=sheet.createImageData(nx,ny);
+    else{
+      sheet.globalCompositeOperation='copy';
+      sheet.drawImage(canvas,0,0,nx,ny);
+      image=sheet.getImageData(0,0,nx,ny);
+      const d=image.data,side=world.hive?.width;
+      for(let j=0,k=0;j<ny;j++){
+        const y=y0+j*dy;
+        for(let i=0;i<nx;i++,k++){
+          const p=k*4,x=x0+i*dx,u=ca*x+sa*y,z=ca*y-sa*x;
+          wet[k]=0;
+          if(d[p+2]<1.08*d[p+1]||d[p+1]<1.36*d[p]||d[p+2]<24)continue;
+          const d2=u*u+z*z;
+          if(d2<1){
+            const index=Math.floor((z+1)*N/2)*N+Math.floor((u+1)*N/2);
+            wet[k]=land[index]<24&&fade[index]>224;
+          }else if(o.outer){
+            if(d2*ratio*ratio<1)wet[k]=1;
+            else if(o.hive&&side&&d2*ratio*ratio<Hive.span*Hive.span){
+              const s=ratio*side/(2*Hive.span);
+              const index=Math.floor(z*s+side/2)*side+Math.floor(u*s+side/2);
+              wet[k]=(world.basinWater[index>>3]>>(index&7))&1;
+            }
+          }
+        }
+      }
+    }
+    const d=image.data;
+    const sx=film?0:ca*ellipse.u-sa*ellipse.w,sy=film?0:ca*ellipse.w+sa*ellipse.u;
+    // Crossfade world-anchored octaves instead of sliding a screen-space
+    // pattern under the camera on zoom.
+    const footprint=Math.max(dx,dy),lod=Math.log2(.086/footprint);
+    const freq=2**Math.floor(lod),mix=smooth(lod-Math.floor(lod));
+    const detail=clamp(2-11*freq*footprint),fine=clamp(2-22*freq*footprint);
+    const tap=o.waterTap,age=t-tap?.at;
+    const active=amp&&age>=0&&age<2.8&&tap.radius>0&&(film?tap.layer==='ocean':
+      tap.layer==='earth'||o.outer&&tap.layer==='hive');
+    const tapScale=active&&tap.layer!=='earth'?ratio:1;
+    const reach=active?tap.radius/(footprint*tapScale):0;
+    const gain=active?Math.min(1,amp)*(1-smooth(age/2.8))*smooth(reach/5):0;
+    const energy=film?1:smooth((v.r-18)/240);
+    for(let j=0,k=0;j<ny;j++){
+      const y=y0+j*dy;
+      for(let i=0;i<nx;i++,k++){
+        const p=4*k;
+        // Erode by one sample to keep bilinear glints off dry neighbours.
+        if(!film&&(!wetRow(k,i,nx)||j&&!wetRow(k-nx,i,nx)||j+1<ny&&!wetRow(k+nx,i,nx))){
+          d[p+3]=0;continue;
+        }
+        const x=x0+i*dx,u=ca*x+sa*y,z=ca*y-sa*x;
+        const a=u*freq,b=z*freq;
+        let wave=amp?amp*((1-mix)*cpuWave(a,b,t,detail)+mix*cpuWave(2*a,2*b,t,fine)):0;
+        let ring=0;
+        if(gain){
+          const dist=Math.hypot(u*tapScale-tap.x,z*tapScale-tap.y)/tap.radius;
+          const edge=dist-(.05+.95*age/2.8);
+          if(Math.abs(edge)<.31)ring=Math.sin(edge*Math.min(42,1.5*reach))*2**(-62*edge*edge)*gain;
+        }
+        wave+=ring;
+        const reflection=film?0:glint*clamp(1-296*(x-sx)**2-9.2*(y-sy)**2)*clamp(.24+.54*wave);
+        const foam=(clamp(wave-.63)*energy+.64*Math.max(0,ring))*o.foam*.0055;
+        const face=Math.abs(wave)*energy*(film?.25:.14)+.18*Math.abs(ring),alpha=face+foam+reflection;
+        if(!alpha){d[p+3]=0;continue}
+        const neighbour=!film&&o.outer&&(x*x+y*y)*ratio*ratio>1;
+        d[p]=((wave>0?82:4)*face+207*foam+255*reflection)/alpha;
+        d[p+1]=((wave>0?173:21)*face+241*foam+233*reflection)/alpha;
+        d[p+2]=((wave>0?214:44)*face+255*foam+181*reflection)/alpha;
+        d[p+3]=255*alpha*(neighbour?(o.hiveFade??1):1);
+      }
+    }
+    sheet.putImageData(image,0,0);
+    ctx.save();ctx.resetTransform();ctx.drawImage(sheet.canvas,0,0,w,h);ctx.restore();
   }
   function draw(v, o, sky, atlas) {
     const camera=v;
@@ -720,15 +793,13 @@ function createFallback(canvas, images) {
     const r = v.r*(o.outer ? OUTER_RATIO : 1);
     ctx.resetTransform();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    project(o.atlas);
-    if(!o.atlas)colorize(o);
+    project(true);
     backdrop(v,o);
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(r, r*Math.max(s,.001));
     ctx.rotate(a);
-    if(!o.atlas)ctx.drawImage(day.canvas,-1,-1,2,2);
-    else if(!o.outer){
+    if(!o.outer){
       // A missing central tile must still show the polar lands.
       ctx.save();ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
       drawChart(world.guide,2/OUTER_RATIO,o.brightness);ctx.restore();
@@ -764,6 +835,7 @@ function createFallback(canvas, images) {
     const local=o.atlas?smooth((Math.log2(v.flight.scale)+.28)/2.75):0;
     const overview=o.shading?1-local:0;
     const ellipse=daylightEllipse(sky.sun,o.atlas),{u,w}=ellipse;
+    ripples(v,o,null,ellipse);
     if(overview>0){
       ctx.save();
       ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
@@ -774,20 +846,6 @@ function createFallback(canvas, images) {
       ctx.globalAlpha=clamp(.078*overview*o.brightness/100);
       ctx.fillStyle=pool;
       ctx.fillRect(u-.59,w-.59,1.18,1.18);
-      ctx.restore();
-    }
-    if (o.glint) {
-      const i = Math.floor((1+w)*N/2)*N + Math.floor((1+u)*N/2);
-      ctx.save();
-      ctx.translate(u,w);
-      ctx.rotate(-a);
-      ctx.scale(.058,.33);
-      const shine = ctx.createRadialGradient(0,0,0,0,0,1);
-      shine.addColorStop(0,'#ffecb5');
-      shine.addColorStop(1,'rgba(255,209,127,0)');
-      ctx.globalAlpha = (1-land[i]/255)*o.glint/195;
-      ctx.fillStyle = shine;
-      ctx.fillRect(-1,-1,2,2);
       ctx.restore();
     }
     if (o.clouds) {
@@ -886,7 +944,7 @@ function createFallback(canvas, images) {
       }
       flatCellLights(ctx,v,o);
       drawFlatShells(ctx,v,o);
-      flatOcean(ctx,v,o);
+      flatOcean(ctx,v,o,ripples);
     }else if (s<.93) {
 
       ctx.save();

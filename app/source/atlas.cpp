@@ -55,10 +55,61 @@ float noise(float x,float y){
 }
 float fold(float x){return abs(x-2*floor(.5f*x)-1);}
 u8 quant(float f){return (u8)clamp(f+.5f,0.f,255.f);}
+
+// Two nearest seeds give both a stable ID for the floe and an estimate of
+// distance to a fracture. Vary the width along the edge, so some leads
+// close entirely and others open into channels bordered by pressure ridges.
+struct Floe{float id,gap;};
+Floe floe(float x,float y){
+ float first=10,second=10,id=0;
+ int col=floor(x),row=floor(y);
+ for(int j=row-1;j<=row+1;j++)for(int i=col-1;i<=col+1;i++){
+  float a=x-i-.5f-.92f*lattice(i,j),b=y-j-.5f-.92f*lattice(j+132,i-515);
+  float d=a*a+b*b;
+  if(d<first){second=first;first=d;id=lattice(i-871,j+73);}
+  else second=min(second,d);
+ }
+ return {id,sqrtf(second)-sqrtf(first)};
+}
+void generateIce(){
+ auto out=fopen("work/ice.rgb","wbx");
+ if(!out)exit(3);
+ u8 row[2048*3];
+ for(int j=0;j<1536;j++){
+  for(int i=0;i<2048;i++){
+   float grain=lattice(i,j),chips=noise(i*.31f,j*.31f);
+   float x=i+17*noise(i*.013f,j*.013f)+3.6f*noise(i*.081f,j*.081f)+1.6f*chips+1.1f*grain;
+   float y=j+14*noise(j*.018f,i*.018f)+3.1f*noise(j*.083f,i*.083f)+1.4f*noise(i*.24f,j*.24f)+.9f*grain;
+   float u=.87f*x+.49f*y,v=.87f*y-.49f*x;
+   auto slab=floe(u/104,v/63),sheet=floe((x-y*.42f)/42,(y+x*.42f)/18);
+   auto rubble=floe(u/7,v/5);
+   float stress=noise(u/95,v/72)+.37f*noise(x/24,y/24);
+   float lead=slab.gap-.019f-.22f*stress;
+   float cut=sheet.gap-.014f-.07f*noise(u/66,v/57);
+   float broken=smooth((.094f-lead)*4.3f+.2f*chips);
+   float edge=smooth((lead+.03f)/.059f);
+   float cracks=smooth((.032f-cut)/.06f)*smooth(.75f+stress);
+   float ridge=smooth((.043f-abs(lead-.041f))/.042f);
+   float brash=broken*smooth((rubble.gap-.21f)/.24f+.67f*rubble.id);
+   float snow=198+23*slab.id+21*sheet.id+19*chips+12*grain+34*ridge-97*cracks+31*stress;
+   float dark=27+25*chips+21*grain+140*brash;
+   // The two shelf shaders read only rows 11.5–47.5% for offshore ice.
+   // Leave the surrounding snow dense for the polar cap and cave relief.
+   float offshore=smooth((j-76)/95.f)*smooth((834-j)/102.f);
+   float brokenPack=smooth((.097f-.42f*sheet.id-.34f*slab.id-.54f*stress+.12f*rubble.id)*3);
+   float density=edge*(1-.83f*offshore*brokenPack);
+   float value=dark+(snow-dark)*density;
+   row[3*i]=row[3*i+1]=row[3*i+2]=quant(value);
+  }
+  if(fwrite(row,1,sizeof(row),out)!=sizeof(row))exit(3);
+ }
+ if(fclose(out))exit(3);
+}
 #include "islets.hpp"
 #include "gaps.hpp"
 struct World{
  int pixels=getenv("ATLAS_PREVIEW")?15:60;
+ bool packIce=getenv("ATLAS_FLOES")!=nullptr;
  Image day{360*pixels,180*pixels,pixels==15?"work/preview.rgb":"work/nasa.rgb"},green{1254,1254,"work/gr.rgb"},ice{2048,1536,"work/ice.rgb"};
  vector<float> lut, latMap;
  World():lut(2049*1025),latMap(16385){
@@ -148,6 +199,16 @@ struct World{
   if(r>.79f){
    float depth=noise(12*x,12*y)+.72f*f+.13f*detail-.46f*abs(noise(x*92+2*f,y*92+2*f)+fine*.2f);
    p=mix(p,Color{6,34,65}+Color{5,17,24}*depth,smooth((r-.827f)/.008f));
+   if(packIce){
+    // Sample complete slabs before clipping them at the shelf. Restrict
+    // the transition to the actual edge instead of fading the whole pack.
+    float plate=ice.sample(1023.5f+988*x,767.5f+740*y).r;
+    float iceAmount=smooth((r-.895f+.052f*f+.00016f*(plate-155)+.005f*detail)/.009f);
+    auto shelf=Color{14,55,83}+Color{206,185,170}*sat(.00445f*plate+.05f*detail);
+    p=mix(p,shelf,max(iceAmount,smooth((r-.928f)/.024f)));
+    p=mix(p,{166,197,215},smooth((r-.976f+.09f*f)/.34f)*.9f);
+    return p;
+   }
    float a=ice.sample(fold(x*2.7f+.07f*f)*2047,fold(y*3.6f+.03f*f)*1535).r;
    float b=ice.sample(fold((x-y)*7.18f)*2047,fold((x+y)*9.57f)*1535).r;
    float h=clamp(.19f+.0032f*a+.00095f*b+.08f*f+.08f*detail,.02f,1.05f);
@@ -159,6 +220,31 @@ struct World{
   return r<.08f?archipelago(p,x,y):p;
  }
 };
+// Finish land in projected space before any mip reduction. The original
+// climate grids vary over many pixels. Recover local slope contrast and
+// vary canopy and exposed soil within those cells, without adding RGB
+// imagery or any extra browser samples. Keep the existing coasts and ice.
+void landDetail(u8* out,const u8* line,const u8* above,const u8* below,int n,int y){
+ memcpy(out,line,3*n);
+ float v=(2.f*y+1)/n-1.f;
+ for(int x=2;x<n-2;x++){
+  float u=(2.f*x+1)/n-1.f,r2=u*u+v*v;
+  const u8* p=line+3*x;
+  if(r2<.0064f||r2>.684f||p[2]>=p[0]||p[1]>211)continue;
+  float land=smooth((p[0]-p[2])/18.f)*smooth((211-p[1])/50.f)
+             *smooth((r2-.0064f)/.009f)*smooth((.684f-r2)/.024f);
+  int i=3*x+1;
+  float mean=.25f*(line[i-6]+line[i+6]+above[i]+below[i]);
+  float edge=clamp(p[1]-mean,-13.f,13.f);
+  float canopy=smooth((p[1]-p[0]+22)/36.f);
+  float fleck=lattice(x,y);
+  float patch=noise(.447f*x+.312f*y,.447f*y-.312f*x);
+  float change=(.44f*edge+(12.f+4.f*canopy)*fleck+12.f*patch)*land;
+  out[i-1]=quant(p[0]+change*(1.f+.17f*canopy));
+  out[i]=quant(p[1]+change);
+  out[i+1]=quant(p[2]+change*.78f);
+ }
+}
 void project(int size,float extent){
  World world;
  vector<u8> row(size*3);
@@ -167,12 +253,26 @@ void project(int size,float extent){
  if(getenv("ATLAS_RESUME")&&filesystem::exists(path)) first=min((long)size,(long)filesystem::file_size(path)/(3*size));
  FILE *file=fopen(path.c_str(),first?"r+b":"wb");
  if(!file || fseek(file,long(first)*size*3,SEEK_SET))exit(3);
- for(int y=first;y<size;y++){
-  for(int x=0;x<size;x++){
-   auto c=world.render(((2*x+1.f)/size-1)*extent,((2*y+1.f)/size-1)*extent);
-   row[x*3]=quant(c.r);row[x*3+1]=quant(c.g);row[x*3+2]=quant(c.b);
+ bool finish=size==16384&&extent==1.f&&getenv("ATLAS_FLOES");
+ vector<vector<u8>> lines(finish?5:1,vector<u8>(size*3));
+ // Regenerate the four context rows if a projection was interrupted.
+ int lag=finish?2:0;
+ for(int k=max(0,first-2*lag);k<size+lag;k++){
+  auto& raw=lines[k%lines.size()];
+  if(k<size){
+   for(int x=0;x<size;x++){
+    auto c=world.render(((2*x+1.f)/size-1)*extent,((2*k+1.f)/size-1)*extent);
+    raw[x*3]=quant(c.r);raw[x*3+1]=quant(c.g);raw[x*3+2]=quant(c.b);
+   }
   }
-  if(fwrite(row.data(),3,size,file)!=unsigned(size))exit(3);
+  int y=k-lag;
+  if(y<first)continue;
+  const u8* pixels=lines[y%lines.size()].data();
+  if(finish&&y>=2&&y<size-2){
+   landDetail(row.data(),pixels,lines[(y-2)%5].data(),lines[(y+2)%5].data(),size,y);
+   pixels=row.data();
+  }
+  if(fwrite(pixels,3,size,file)!=unsigned(size))exit(3);
   if(size>2048&&y%256==255){
     if(world.day.a)madvise((void*)world.day.a,world.day.w*world.day.h*3,MADV_DONTNEED);
     fflush(file);
@@ -218,6 +318,7 @@ void pyramid(int z,bool ring=false,bool hive=false){
  fclose(out);
 }
 int main(int argc,char**argv){
+ if(argc>1&&!strcmp(argv[1],"ice")){generateIce();return 0;}
  if(argc>1&&!strcmp(argv[1],"pack")){Blocks::compress();return 0;}
  if(argc>1){if(!strcmp(argv[1],"detail")){pyramid(7);pyramid(6);}else project(atoi(argv[1]),argc>2?atof(argv[2]):1.f);return 0;}
  for(int z=getenv("ATLAS_LEVEL")?atoi(getenv("ATLAS_LEVEL")):5;z>=0;--z)pyramid(z);

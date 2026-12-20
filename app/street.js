@@ -18,14 +18,19 @@ function streetPose(text){
   const {lat,lon,heading,stamp}=config;
   if(stamp!==null){play(false);setTime(stamp);clock()}
   cityVisit(lat,lon,30,4);
-  const yaw=Carto.forward(lat,lon)-heading;
-  goal.yaw=cam.yaw+wrapX((yaw-cam.yaw)/180)*180;
-  goal.zoom=maxZoom();
-  const next=centralView(goal).flight;
-  goal.tx+=goal.tx-next.ex;goal.ty+=goal.ty-next.ey;
+  streetTarget(lat,lon,heading);
   streetLens=config;
   o.shading=true;dirty=true;
   return true;
+}
+// A direction change rotates around the eye, including at the zenith.
+// The target on the disk is one focal length ahead of the observer.
+function streetTarget(lat,lon,heading){
+  const [tx,ty]=Carto.xy(lat,lon);
+  const yaw=nearestYaw(Carto.forward(lat,lon)-heading,cam.yaw);
+  const pose={tx,ty,tilt:4,zoom:maxZoom(),yaw};
+  const {ex,ey}=centralView(pose).flight;
+  Object.assign(goal,pose,{tx:tx+(tx-ex),ty:ty+(ty-ey)});
 }
 function streetFields(){
   return ("<div class=\"streetForm\">"+"<h3>"+tr("Camera at this point")+"</h3>")+
@@ -44,35 +49,12 @@ function applyStreetFields(){
 function streetFrame(v){
   if(!streetLens)return;
   if(!gpu||!o.districts||!tiled()){streetLens=null;return}
-  if(goal.zoom<maxZoom()&&cam.zoom<maxZoom()*.55){streetLens=null;return}
-  const weight=ease01((cam.zoom/maxZoom()-.55)/.45);
+  const start=streetLens.observer ? .12 : .55;
+  if(goal.zoom<maxZoom()&&cam.zoom<maxZoom()*start){streetLens=null;return}
+  const weight=ease01((cam.zoom/maxZoom()-start)/(1-start))*(streetLens.aperture??1);
   if(weight<=0)return;
   const f=v.flight;
   const tilt=(cam.tilt-(streetLens.pitch+4)*weight)*RAD;
   const focal=innerWidth*.5/Math.tan(streetLens.field*RAD*.5);
   f.street={weight,tilt,focal,height:f.alt*2e7+(streetLens.height-1.8)*weight};
-}
-
-// Direct #view links share the city renderer and weather field. World
-// textures, distant terrain and caverns wait until the user pulls back.
-function startStreetLayer(canvas){
-  const gl=mapContext(canvas);
-  if(!gl)return;
-  const districts=createDistricts(gl,null);
-  const antialias=createAntialias(gl,null,()=>{dirty=true});
-  const queue=mapFrameQueue(gl,paint);
-  function paint(v,opts,sky){
-    beginMapFrame(gl,null);
-    gl.clearColor(.17,.24,.31,1);gl.clear(gl.COLOR_BUFFER_BIT);
-    districts.draw(v,opts,sky,v.flight.scale);
-    antialias();
-    queue.finish();
-  }
-  paint.release=()=>{
-    queue.release();
-    antialias.release();
-    districts.dispose();
-    gl.clearColor(0,0,0,0);
-  };
-  return Object.assign(paint,{districts,cityStats:districts.stats,quick:true});
 }

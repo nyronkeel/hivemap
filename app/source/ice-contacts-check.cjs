@@ -8,9 +8,10 @@ const {execFileSync}=require('node:child_process');
 const Hive=require('../hive.js'),Carto=require('../projection.js');
 const read=name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8');
 const basins=read('basins');
-const {state,skyRegions,basinRelief}=Function('Hive',[read('scene'),basins,read('cell-sky'),
-  'return {state:makeCellSkies(),skyRegions,basinRelief}'].join('\n'))(Hive);
-const ceiling=Number(basins.match(/const n=Math\.min\((\d+),gl\.getParameter\(gl\.MAX_3D_TEXTURE_SIZE/)[1]);
+const {state,skyRegions,basinRelief,basinRegionSize}=Function('Hive',[read('scene'),basins,read('cell-sky'),
+  'return {state:makeCellSkies(),skyRegions,basinRelief,basinRegionSize}'].join('\n'))(Hive);
+const ceiling=basinRegionSize({getParameter:()=>Infinity});
+assert.equal(basinRegionSize({getParameter:()=>256}),256);
 const side=Math.min(ceiling,Number(process.argv[2]||ceiling));
 const levels=skyRegions(state,Hive.span,side);
 const datum=(x,y)=>{

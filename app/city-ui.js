@@ -1,19 +1,18 @@
 'use strict';
-let cityResults=[],cityRequest,lastCityQuery=0;
+let cityResults=[];
 function cityInputs(){
   return "<input id=\"countryQuery\" type=\"search\" aria-label=\""+tr("Country, city, street or coordinates")+"\" placeholder=\""+tr("Country, city, street or coordinates")+"\" maxlength=\"160\" autocomplete=\"off\" spellcheck=\"false\">"+
-    (gpu?checkbox('cityOnline',tr("Load online"))+
-    '<div id="nearby"></div><div id="addressBox" hidden>'+control('address',icon('search')+(" "+tr("Find an address online")),'chosen')+
-    ("<p class=\"source\" id=\"addressState\" role=\"status\">"+tr("Address search via Photon · OpenStreetMap")+"</p>"+"</div>"):'');
+    '<div id="nearby"></div>';
 }
 function cityLayers(){
   return !gpu?'':("<h3>"+tr("Streets and terrain")+"</h3>")+checkbox('districts',tr("Details when zoomed in"))+
+    (webSources?checkbox('onlineCities',tr("Online city data")):'')+
     checkbox('buildings',tr("3D buildings"))+checkbox('woods',tr("Trees"))+checkbox('streetNames',tr("Street names"))+
-    checkbox('cityOnline',tr("Load online"))+
-    ("<p class=\"source\">"+tr("The city centers of Kyiv, Prague, Paris and New York are available offline. Other areas load from OpenFreeMap and Mapzen. Building facades and trees are simulated. Missing heights are estimated.")+"</p>");
+    ('<p class="source">'+tr("Solid lines show mapped urban areas. Dashed lines show estimates. The browser generates streets and buildings where local data is missing")+'</p>');
 }
 function cityVisit(lat,lon,range=1100,tilt=54){
-  if(!gpu||!Number.isFinite(lat+lon)||Math.abs(lat)>84||Math.abs(lon)>180)return notice(tr("3D city data available up to 84° latitude"));
+  if(!Number.isFinite(lat+lon)||Math.abs(lat)>84||Math.abs(lon)>180)return notice(tr("3D city data available up to 84° latitude"));
+  if(!gpu){flyTo(lat,lon,.003,90,null);return}
   if(Lookout.active())Lookout.exit();
   streetLens=null;o.districts=true;o.lat=lat;o.lon=lon;
   flyTo(lat,lon,.0001,tilt,null);goal.yaw+=15;
@@ -25,14 +24,12 @@ function cityVisit(lat,lon,range=1100,tilt=54){
   goal.zoom=hi;matchMode();dirty=true;
 }
 function cityFind(q){
-  if(!gpu)return;
-  cityRequest?.abort();cityResults=[];
-  const box=$('#nearby'),online=$('#addressBox');
-  box.replaceChildren();online.hidden=!o.cityOnline||q.length<2;
-  $('#addressState').textContent=tr("Address search via Photon · OpenStreetMap");
+  cityResults=[];CityCatalog.search('',null);
+  const box=$('#nearby');
+  box.replaceChildren();
   const compact=s=>s.toLocaleLowerCase().normalize('NFD').replace(/[\u0300-\u036f\s.\-]/g,'').replaceAll('ё','е');
   const term=compact(q);
-  const hits=CityGeo.samples.filter(a=>compact(a[1]+' '+a[4]).includes(term));
+  const hits=gpu?CityGeo.samples.filter(a=>compact(a[1]+' '+a[4]).includes(term)):[];
   if(hits.length){
     const h=document.createElement('h3');h.textContent=tr("Offline cities");box.append(h);
     const grid=document.createElement('div');grid.className='options';
@@ -42,11 +39,21 @@ function cityFind(q){
   const pair=q.match(/^(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)$/);
   if(pair){
     addCityResult(+pair[1],+pair[2],pair[1]+'°, '+pair[2]+'°',tr("Point"),320);
-    if(cityResults.length)box.insertAdjacentHTML('beforeend',streetFields());
-    else box.textContent=tr("Enter a latitude from −84 to 84° and a longitude from −180 to 180°");
-    online.hidden=true;return;
+    if(cityResults.length&&gpu)box.insertAdjacentHTML('beforeend',streetFields());
+    else if(!cityResults.length)box.textContent=tr("Enter a latitude from −84 to 84° and a longitude from −180 to 180°");
+    return;
   }
   if(!term)return;
+  CityCatalog.search(q,places=>{
+    if(!box.isConnected)return;
+    for(const place of places){
+      if(hits.some(a=>Math.abs(a[2]-place.lat)+Math.abs(a[3]-place.lon)<.15))continue;
+      addCityResult(place.lat,place.lon,place.name,place.cc,1400);
+    }
+    if(!box.querySelector('button')&&!$('#results').children.length)
+      $('#results').textContent=tr("No matches. Enter a country name or coordinates.");
+  });
+  if(!gpu)return;
   const seen=new Set();
   for(const t of renderer.districts.tiles.values())for(const s of [...(t.streets||[]),...(t.labels||[])]){
     if(seen.size===7)return;
@@ -63,33 +70,8 @@ function addCityResult(lat,lon,name,place,range){
   b.dataset.do='place-'+cityResults.push([lat,lon,range]);
   $('#nearby').append(b);
 }
-async function addressLookup(){
-  const q=$('#countryQuery').value.trim(),status=$('#addressState');
-  if(!o.cityOnline||q.length<2||Date.now()-lastCityQuery<1100)return;
-  lastCityQuery=Date.now();cityFind(q);status.textContent=tr("Searching OpenStreetMap…");
-  const request=cityRequest=new AbortController();
-  const url=new URL('https://photon.komoot.io/api/');
-  url.search=new URLSearchParams({q,limit:6,...(['en','fr','de'].includes(HiveI18n.language)?{lang:HiveI18n.language}:{})});
-  try{
-    const response=await fetch(url,{signal:AbortSignal.any([request.signal,AbortSignal.timeout(10000)]),credentials:'omit'});
-    if(!response.ok)throw Error('Search unavailable');
-    const data=await response.json();
-    if(request.signal.aborted||!status.isConnected)return;
-    const count=cityResults.length,seen=new Set();
-    for(const {properties:p,geometry:g} of data.features){
-      const [lon,lat]=g.coordinates;
-      const name=[p.name||p.street||p.city,p.housenumber].filter(Boolean).join(' ');
-      const place=[p.city!==name?p.city:'',p.country].filter(Boolean).join(', ');
-      if(!name||seen.has(name+' '+place))continue;
-      seen.add(name+' '+place);
-      addCityResult(lat,lon,name,place,p.housenumber?110:p.street||p.osm_key==='highway'?290:1000);
-    }
-    status.textContent=cityResults.length>count?tr("Results from Photon · OpenStreetMap"):tr("Address not found. Specify the city or enter coordinates.");
-  }catch{if(!request.signal.aborted)status.textContent=tr("Search is temporarily unavailable. Try again or enter latitude and longitude.")}
-}
 function cityGo(cmd){
   if(cmd==='street-pose'){applyStreetFields();return true}
-  if(cmd==='address'){addressLookup();return true}
   if(cmd.startsWith('city-')){
     const [,,lat,lon]=CityGeo.samples.find(a=>a[0]===cmd.slice(5));
     cityVisit(lat,lon);return true;
@@ -97,27 +79,50 @@ function cityGo(cmd){
   if(cmd.startsWith('place-')){cityVisit(...cityResults[+cmd.slice(6)-1]);return true}
   return false;
 }
-// Snap the eye (not the aim point) to the nearest named street segment.
-function cityWalk(){
-  const a=renderer.districts.current();
-  if(!a)return landHere();
+// Roads in the other eight tiles can be kilometres away. Share the actual
+// 350 m snap test across navigation, the shortcut and its click handler.
+const streetDistances=new WeakMap();
+function cityStreet(a,exact=false){
+  if(!a||a.offline||!(a.span>0))return;
+  const radius=350/a.span;
   let best=Infinity,choice;
   for(const t of renderer.districts.tiles.values()){
     const path=t.paths;
-    if(!path)continue;
+    if(!path?.length||t.error||!t.born)continue;
+    const u=a.x-t.x,v=a.y-t.y;
+    const last=streetDistances.get(path);
+    // Distance to the nearest segment cannot change by more than the
+    // camera moved. Newly loaded or replaced buffers get a fresh test.
+    if(!exact&&last){
+      const gap=last.distance-radius;
+      const moved=(last.u-u)**2+(last.v-v)**2;
+      if(!moved||moved<gap*gap){
+        if(gap<=0)return true;
+        continue;
+      }
+    }
+    let nearest=Infinity;
     for(let i=0;i<path.length;i+=4){
       const x=path[i],y=path[i+1],dx=path[i+2]-x,dy=path[i+3]-y;
       if(dx===0&&dy===0)continue;
-      const k=clamp(((a.x-t.x-x)*dx+(a.y-t.y-y)*dy)/(dx*dx+dy*dy),0,1);
-      const px=t.x+x+dx*k,py=t.y+y+dy*k,dist=Math.hypot(a.x-px,a.y-py);
-      if(dist<best){
+      const k=clamp(((u-x)*dx+(v-y)*dy)/(dx*dx+dy*dy),0,1);
+      const px=x+dx*k,py=y+dy*k,dist=(u-px)**2+(v-py)**2;
+      if(dist<nearest)nearest=dist;
+      if(exact&&dist<best&&dist<=radius*radius){
         best=dist;
         const [l,b,c,d]=a.m;
-        choice=[px,py,Math.atan2(-dx*l-dy*c,-dx*b-dy*d)/RAD];
+        choice=[t.x+px,t.y+py,Math.atan2(-dx*l-dy*c,-dx*b-dy*d)/RAD];
       }
     }
+    streetDistances.set(path,{u,v,distance:Math.sqrt(nearest)});
+    if(!exact&&nearest<=radius*radius)return true;
   }
-  if(!choice||best*a.span>350)return landHere();
+  return choice;
+}
+// Snap the eye, not the aim point, to the nearest street segment.
+function cityWalk(){
+  const choice=cityStreet(renderer.districts.current(),true);
+  if(!choice)return landHere();
   const [x,y,yaw]=choice,[tx,ty]=Carto.xy(...CityGeo.geo(x,y));
   Object.assign(goal,{tx,ty,tilt:5,zoom:maxZoom(),yaw:cam.yaw+wrapX((yaw-cam.yaw)/180)*180});
   const f=centralView(goal).flight;
@@ -126,17 +131,15 @@ function cityWalk(){
 }
 function cityHud(v){
   const scene=renderer?.districts,a=scene?.current(),bar=$('#cityCredit');
-  const hide=!a||a.amount<.03;
+  const hide=!a||a.offline||a.amount<.03;
   if(bar.hidden!==hide)bar.hidden=hide;
   if(bar.hidden)return;
   const s=scene.stats();
-  const issue={offline:tr("Outside offline coverage"),network:tr("Can’t connect to map"),timeout:tr("Server didn’t respond"),limited:tr("Request limit reached"),missing:tr("No data for this area"),decode:tr("Data error")};
-  const msg=s.errors&&!s.ready?(issue[s.issue]||(o.cityOnline?tr("No data for this area"):tr("Outside offline coverage"))):s.errors+s.ready<9?(tr("Sections")+" ")+s.ready+' / 9':
-    s.errors&&s.issue==='offline'?tr("Partial offline coverage"):
-    s.errors?tr("Part of this area is unavailable"):s.demError&&o.cityOnline?tr("No local terrain"):
+  const msg=s.errors&&!s.ready?tr("Data error"):s.errors+s.ready<9?(tr("Sections")+" ")+s.ready+' / 9':
+    s.errors?tr("Part of this area is unavailable"):s.demError?tr("No local terrain"):
     a.weather&&o.clouds?(a.weather.time===null?tr("Simulated clouds"):tr("GFS clouds ·"))+' '+Math.round(a.weather.cloud)+'%':'';
   if($('#cityState').textContent!==msg)$('#cityState').textContent=msg;
-  $('#cityRetry').hidden=!o.cityOnline||!(s.errors||s.demError);
+  $('#cityRetry').hidden=!(s.errors||s.demError);
   if(!o.streetNames||a.D>2450||v.s<.26||a.D<55)return;
   const labels=[],[l,b,c,d]=a.m,r=Math.cos(v.a),p=Math.sin(v.a),f=v.flight;
   const focal=f.D*f.scale*Math.min(innerWidth,innerHeight),eye=scene.rise(a.ox,a.oy)+f.alt*2e7;

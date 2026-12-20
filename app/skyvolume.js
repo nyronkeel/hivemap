@@ -1,7 +1,31 @@
 'use strict';
 // Flight through the cloud layer. All distances, including noise coordinates,
 // are measured in the unrotated map frame, with the central disk as unit radius.
-// Include after weatherGLSL and diskUV in the fragment shader.
+// The light direction and projection are shared by both shader stages.
+const solarGLSL=`
+  vec2 flightUV(vec2 xy) {
+    vec2 uv = diskUV(dot(xy,xy) < 1.e-16 ? vec2(0.,1.e-8) : xy);
+    return vec2(uv.x,clamp(uv.y,0.,1.));
+  }
+
+  vec3 flightSun(vec2 xy) {
+    vec3 outside=normalize(vec3(-.65,-.45,.61));
+    float edge=smoothstep(.969*.969,1.08*1.08,dot(xy,xy));
+    if(edge>=1.)return outside;
+    vec2 uv = flightUV(xy);
+    float lat = PI*(.5-uv.y), lon = TAU*(uv.x-.5);
+    float hour = sun.x-lon, equator = sun.z*cos(hour);
+    vec2 radial = dot(xy,xy)>1.e-16?normalize(xy):vec2(0.,1.);
+    vec2 east = vec2(radial.y,-radial.x);
+    vec3 localLight=vec3(east*sun.z*sin(hour)+radial*(sin(lat)*equator-cos(lat)*sun.y),
+                sin(lat)*sun.y+cos(lat)*equator);
+    if(edge<=0.)return localLight;
+    // Keep an unambiguous direction when the two lights face one another.
+    vec3 bend=max(0.,-dot(localLight,outside)-.8)*vec3(.45,-.65,0.);
+    return normalize(mix(localLight,outside,edge)+bend*4.*edge*(1.-edge));
+  }
+
+`;
 const skyVolumeGLSL = `
   struct FlightCloud {
     vec3 profile;
@@ -9,11 +33,7 @@ const skyVolumeGLSL = `
     float mask;
   };
 
-  vec2 flightUV(vec2 xy) {
-    vec2 uv = diskUV(dot(xy,xy) < 1.e-16 ? vec2(0.,1.e-8) : xy);
-    return vec2(uv.x,clamp(uv.y,0.,1.));
-  }
-
+  ${solarGLSL}
   // The outer worlds have no terrestrial coordinates. Their cloud deck
   // and vortex use only the static 3D noise volume, even during GFS uploads.
   float outerNoise(vec2 p) {
@@ -70,9 +90,8 @@ const skyVolumeGLSL = `
     vec3 profile = levels.rgb+.09;
     profile /= dot(profile,vec3(1.));
     vec2 velocity = vec2(wind.x,-wind.y)*vec2(.5/max(.18,sin(PI*uv.y)),1.)/20015115.;
-    float lod=weatherLod(xy);
-    float mask = mix(cover(uv-velocity*age,levels.a,lod),
-                     cover(uv+velocity*(2400.-age),levels.a,lod),blend);
+    float mask = mix(cover(uv-velocity*age),
+                     cover(uv+velocity*(2400.-age)),blend);
     // Differential of the equal-area disk radius sin(colatitude / 2).
     vec2 radial = xy/max(length(xy),1.e-8);
     vec2 east = vec2(radial.y,-radial.x);
@@ -80,23 +99,6 @@ const skyVolumeGLSL = `
     vec2 flow = (east*wind.x/max(c,.18)-radial*wind.y*c)*(.5*PI/20015115.);
     return FlightCloud(mix(profile,outside.profile,edge),mix(flow,outside.flow,edge),
                        mix(mask*oceanCloud(xy),outside.mask,edge));
-  }
-
-  vec3 flightSun(vec2 xy) {
-    vec3 outside=normalize(vec3(-.65,-.45,.61));
-    float edge=smoothstep(.969*.969,1.08*1.08,dot(xy,xy));
-    if(edge>=1.)return outside;
-    vec2 uv = flightUV(xy);
-    float lat = PI*(.5-uv.y), lon = TAU*(uv.x-.5);
-    float hour = sun.x-lon, equator = sun.z*cos(hour);
-    vec2 radial = dot(xy,xy)>1.e-16?normalize(xy):vec2(0.,1.);
-    vec2 east = vec2(radial.y,-radial.x);
-    vec3 localLight=vec3(east*sun.z*sin(hour)+radial*(sin(lat)*equator-cos(lat)*sun.y),
-                sin(lat)*sun.y+cos(lat)*equator);
-    if(edge<=0.)return localLight;
-    // Keep an unambiguous direction when the two lights face one another.
-    vec3 bend=max(0.,-dot(localLight,outside)-.8)*vec3(.45,-.65,0.);
-    return normalize(mix(localLight,outside,edge)+bend*4.*edge*(1.-edge));
   }
 
   // Two phases let advected features wrap at 2400 seconds without jumping.
@@ -168,13 +170,18 @@ const skyVolumeGLSL = `
     #else
     int steps = met.z <= 1. ? 1 : (met.z <= 3. ? 6 : (met.z <= 5. ? 10 : 16));
     #endif
-    FlightCloud mid = flightCloudAt(middle.xy,age,blend);
-    if(world.x<.9&&dot(middle.xy,middle.xy)>1.)mid.mask=max(mid.mask,vortex(middle.xy*world.x));
-    FlightCloud front = mid, back = mid;
-    if(steps > 1 && dot(middle.xy,middle.xy)<1.17 && length(last.xy-first.xy) > .0001) {
-      front = flightCloudAt(first.xy,age,blend);
-      back = flightCloudAt(last.xy,age,blend);
+    // Use one lookup site for the centre and both endpoints. Inlining
+    // three copies can spill the forecast and wind state on integrated GPUs.
+    FlightCloud mid,front,back;
+    int count=steps>1&&dot(middle.xy,middle.xy)<1.17&&length(last.xy-first.xy)>.0001?3:1;
+    for(int j=0;j<count;j++){
+      FlightCloud sampleField=flightCloudAt(j==0?middle.xy:j==1?first.xy:last.xy,age,blend);
+      if(j==0)mid=sampleField;
+      else if(j==1)front=sampleField;
+      else back=sampleField;
     }
+    if(world.x<.9&&dot(middle.xy,middle.xy)>1.)mid.mask=max(mid.mask,vortex(middle.xy*world.x));
+    if(count==1){front=mid;back=mid;}
     if(max(mid.mask,max(front.mask,back.mask)) < .002) return base;
     vec3 light = flightSun(middle.xy);
     float day = mix(1.,smoothstep(-.18,.12,light.z),sun.w);
@@ -185,8 +192,18 @@ const skyVolumeGLSL = `
     float phase = min(4.,.72*scatter(angle,.57)+.28*scatter(angle,-.23));
     vec3 radiance = vec3(0.);
     float transmittance = 1.;
+    float slices=float(steps);
+    #ifdef GROUND_PASS
+    // A ridge can clip the cloud to a fraction of a single noise cell.
+    // Aim for four samples per coarse cell (1 / (92 * 32) map radii),
+    // keeping the full budget across a deck. Integrate the last partial
+    // interval at its own midpoint so the opacity stays continuous.
+    slices=min(slices,max(2.,distanceInCloud*max(11500.,slices/span)));
+    #endif
     for(int i=0;i<steps;i++) {
-      float t = (float(i)+.5)/float(steps);
+      float width=min(1.,slices-float(i));
+      if(width<=0.)break;
+      float t = (float(i)+.5*width)/slices;
       vec3 p = first+direction*(distanceInCloud*t);
       float z = clamp((p.z-bottom)/span,0.,1.);
       float edge = smoothstep(0.,.10,z)*smoothstep(0.,.13,1.-z);
@@ -213,7 +230,7 @@ const skyVolumeGLSL = `
         // A single integral for the low-power setting, including partial rays.
         density *= mix(1.,vertical,1.-smoothstep(.14,.66,abs(last.z-first.z)/span));
       }
-      float mass = 1.85*density*distanceInCloud/(span*float(steps));
+      float mass = 1.85*density*distanceInCloud*width/(span*slices);
       float opacity = 1.-exp(-mass);
       vec3 lit = ambient*(.65+.25*z)+direct*(.20+.22*z+.105*phase*exp(-density));
       lit *= 1.-.32*shade;

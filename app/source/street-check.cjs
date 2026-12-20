@@ -33,10 +33,48 @@ for(const [lat,lon] of [[51.051639,13.739433],[48.137142,11.575653],[43.763209,1
     assert(Math.abs(right)<.00015);
   }
 }
+// Emulate cityBlocks with float uniforms and local arithmetic. Add the
+// integer origin only after projection, as the shader does for lot IDs.
+const blocks=new Float32Array(20),fp=Math.fround;
+function grid(f,dx,dy){
+  geo.blockFrame(blocks,f);
+  const [x,y]=[fp(dx),fp(dy)],u=fp(x+blocks[8]),v=fp(y+blocks[9]);
+  const q=[0,1].map(i=>{
+    const linear=fp(fp(fp(blocks[i]*x)+fp(blocks[i+2]*y))+blocks[i+4]);
+    return fp(linear+fp(blocks[i+12]*u*u+blocks[i+14]*v*v+blocks[i+16]*u*v));
+  });
+  const phase=fp(blocks[10]+fp(q[1]*.01));
+  assert(Math.abs(Math.sin(fp(63*phase))-Math.sin(.63*(blocks[7]+q[1])))<.0001);
+  return [blocks[6]+q[0],blocks[7]+q[1]];
+}
+for(const [lat,lon] of [[46.42,30.758],[35,180],[-33.858,151.215]]){
+  const [tx,ty]=Carto.xy(lat,lon);
+  for(const distance of [3800,1800,120]){
+    const D=distance/2e7,f={tx,ty,D,ex:tx+.61*D,ey:ty-.44*D};
+    const a=frame(f),[e,g,h,k]=a.m;
+    for(const [x,y] of [[.125,.75],[1.375,1.625],[2.25,2.875]]){
+      const u=x-a.ox,v=y-a.oy;
+      const [i,j]=grid(f,e*u+h*v,g*u+k*v);
+      assert(Math.abs(i-16*(a.left+x))<.00003&&Math.abs(j-18*(a.top+y))<.00003);
+      assert(blocks.subarray(12).every(n=>n===0));
+    }
+  }
+}
+// Track a fixed junction over a 4 km diagonal pan across tile boundaries,
+// including the wrapped address of the very same junction at ±180°.
+for(const [x,y] of [[9592,5801],[16384,6400]]){
+  const [cx,cy]=Carto.xy(...geo.geo(x,y));
+  for(let m=-2000;m<=2000;m+=125){
+    const tx=cx+.8*m/2e7,ty=cy+.6*m/2e7,ex=tx+2700/2e7,ey=ty-1300/2e7;
+    const [i,j]=grid({tx,ty,ex,ey,D:12000/2e7},(cx-ex)*2e7,(cy-ey)*2e7);
+    const dx=i-16*x;
+    assert(Math.abs(dx-262144*Math.round(dx/262144))<.003&&Math.abs(j-18*y)<.003);
+  }
+}
 const p=pacer(),initial=p.pixels;
 assert(!p.update(450));assert.equal(p.pixels,initial);
 for(let i=0;i<80;i++)p.update(105);
 assert(p.preview&&p.pixels<initial);
 for(let i=0;i<200;i++)p.update(16.6);
 assert(!p.preview&&p.pixels>=initial);
-console.log('OK — 42 camera poses, metric axes, heading, date line, UTC validation, adaptive frame budget');
+console.log('OK — 42 camera poses, metric axes, block alignment, 4 km pans, date line, UTC validation, adaptive frame budget');

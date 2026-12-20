@@ -9,18 +9,27 @@ const box={rings:[rect(.125,.125,.75)],height:18,id:7};
 const hole=rect(.375,.375,.25);
 function validate(out,roofArea,wallLength,base,top,span){
   assert(out instanceof Float32Array);assert.equal(out.length%24,0);
-  let area=0,under=0,walls=0;
+  let area=0,under=0,walls=0,perimeter=0;
   for(let i=0;i<out.length;i+=24){
     const [x,y,z,nx,ny,u,seed,height]=out.subarray(i,i+8);
     assert.equal(height,top);assert(seed>=0&&seed<1);
     const ax=out[i+8]-x,ay=out[i+9]-y,az=out[i+10]-z;
     const bx=out[i+16]-x,by=out[i+17]-y,bz=out[i+18]-z;
     const cross=ax*by-ay*bx;
-    if(nx===0&&ny===0){
-      assert.equal(u,0);
-      if(z===base)under-=cross*.5;
+    if(u<0||nx===0&&ny===0){
+      if(z===base){assert.equal(u,0);under-=cross*.5}
       else{
         assert.equal(z,top);assert(cross>0);area+=cross*.5;
+        const mask=Math.floor((-u-1)/4096);
+        assert(mask>=0&&mask<=7);
+        for(let v=0;v<3;v++){
+          const d=-out[i+8*v+5]-1-mask*4096;
+          if(!(mask&(1<<v))){assert.equal(d,0);continue}
+          const a=i+8*((v+1)%3),b=i+8*((v+2)%3);
+          const length=Math.hypot(out[b]-out[a],out[b+1]-out[a+1]);
+          assert(Math.abs(d-cross*span/length)<.002,'opposite vertex height in metres');
+          perimeter+=length;
+        }
         if(roofArea===.5){
           const inside=v=>v>.375&&v<.625;
           assert(!(inside(x+(ax+bx)/3)&&inside(y+(ay+by)/3)));
@@ -44,6 +53,7 @@ function validate(out,roofArea,wallLength,base,top,span){
   }
   assert(Math.abs(under-(base>0?roofArea:0))<1e-7);
   assert(Math.abs(area-roofArea)<1e-7);
+  assert(Math.abs(perimeter-wallLength)<1e-6,'trim follows walls and courtyard edges only');
   assert(Math.abs(walls-wallLength*span)<.0001);
 }
 validate(mesh([box],1600),.5625,3,0,18,1600);
@@ -53,7 +63,7 @@ const low={...box,height:5},high={...box,height:19};
 for(const blocks of [[low,high],[high,low]]){
   const both=mesh(blocks,1600);
   let walls=0;
-  for(let i=0;i<both.length;i+=24)if(both[i+3]||both[i+4]){
+  for(let i=0;i<both.length;i+=24)if(both[i+5]>=0&&(both[i+3]||both[i+4])){
     assert.equal(both[i+7],19);walls++;
   }
   assert.equal(walls,8);
@@ -70,6 +80,26 @@ for(const flip of [true,false])for(const innerFlip of [true,false]){
 }
 const elbow=[[0,0],[.5,0],[.5,.25],[.25,.25],[.25,.5],[0,.5]];
 validate(mesh([{...box,rings:[elbow]}],1000),.1875,2,0,18,1000);
+// The cap uses the two vacant normal components for a single physical
+// basis across all its triangles. The opening must not change its axes.
+for(const angle of [0,.45,1.58,2.52]){
+  const c=Math.cos(angle),s=Math.sin(angle);
+  const lot=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]]
+    .map(([u,v])=>[.5+(u*c-v*s)/1000,.5+(v*c+u*s)/1000]);
+  const outer=lot(0,0,42,19);
+  const [ox,oy]=outer.reduce((a,b)=>a[0]<b[0]||a[0]===b[0]&&a[1]<b[1]?a:b);
+  for(const order of [outer,outer.slice(2).concat(outer.slice(0,2)),outer.slice().reverse()]){
+    const cap=mesh([{...box,roofShape:'flat',rings:[order,lot(4,4,9,7)]}],1000);
+    let count=0;
+    for(let i=0;i<cap.length;i+=8)if(cap[i+5]<0){
+      const x=(cap[i]-ox)*1000,y=(cap[i+1]-oy)*1000;
+      assert(Math.abs(cap[i+3]-Math.sign(c)*(x*c+y*s))<.0001);
+      assert(Math.abs(cap[i+4]-Math.sign(c)*(y*c-x*s))<.0001);
+      count++;
+    }
+    assert.equal(count,24);
+  }
+}
 // A round outline is insufficient on its own. Only a smaller, co-axial
 // rooftop lantern justifies an inferred dome. Heights are in metres.
 function polygon(n,r,x=.5){
@@ -137,8 +167,108 @@ for(const bad of [{height:0},{minHeight:22},{rings:[rect(1.13,0,.5)]},
 }
 const small={...box,rings:[rect(.01,.01,.004)]};
 assert.notEqual(mesh([small],1200)[6],mesh([box],1200)[6]);
+// Vary only the identity. Both warm and cool coverings must occur on
+// light and dark facades, with a single material on every roof plane.
+{
+  const combinations=new Set();
+  for(let id=1;id<=64;id++){
+    const house={id,rings:[rect(.31,.31,.02)],height:12};
+    const pitched=mesh([house],1000),flat=mesh([house],4000);
+    const wall=pitched.at(-2),tile=pitched[6];
+    assert.equal(flat.at(-2),wall);
+    assert(tile<=Math.fround(-5.1)&&tile>=Math.fround(-5.95),'ordinary pitch excludes the steeple tag');
+    assert.equal(tile,Math.fround(-5.1-.85*flat[6]));
+    for(let i=6;i<6*24;i+=8)assert.equal(pitched[i],tile);
+    combinations.add([wall<.5,tile< -5.49].join('/'));
+  }
+  assert.equal(combinations.size,4);
+}
+// A measured hip keeps its ridge on the long axis in either winding.
+// The roof shares every eave with a wall, including the two short ends.
+for(const reverse of [false,true]){
+  const ring=[[.3,.3],[.322,.3],[.322,.31],[.3,.31]];
+  if(reverse)ring.reverse();
+  const house={id:81,rings:[ring],height:12};
+  const out=mesh([house],1000);
+  assert.equal(out.length,14*24);
+  const ridge=new Set();
+  let roofArea=0,eave=0;
+  for(let i=0;i<out.length;i+=24){
+    if(out[i+6]>-5){
+      assert.equal(out[i+7],eave);
+      assert.equal(out[i+18],eave);
+      continue;
+    }
+    const [x,y,z,nx,ny]=out.subarray(i,i+5);
+    eave=z;
+    assert(Math.hypot(nx,ny)>0&&Math.hypot(nx,ny)<1);
+    const cross=(out[i+8]-x)*(out[i+17]-y)-(out[i+9]-y)*(out[i+16]-x);
+    assert(cross>0);roofArea+=cross*.5;
+    for(let j=i;j<i+24;j+=8)if(out[j+2]===12){
+      assert(Math.abs(out[j+1]-.305)<1e-6);
+      ridge.add(out[j]);
+    }
+  }
+  assert.equal(ridge.size,2);
+  assert(Math.abs(roofArea-.00022)<1e-8);
+  const antenna={id:82,height:15,minHeight:12,rings:[rect(.303,.304,.002)]};
+  assert.equal(mesh([house,antenna],1000)[2],12,'do not lower a supporting roof');
+  for(const tag of [{roof:'flat'},{roofShape:'flat'},{'roof:shape':'flat'}]){
+    const marked=mesh([{...house,...tag}],1000);
+    assert.equal(marked.length,10*24);
+    assert.equal(marked[2],house.height,'explicit roof records take priority');
+  }
+  for(const [height,minHeight] of [[32,0],[57,9.6]]){
+    const block=mesh([{...house,parcel:true,height,minHeight}],1000);
+    assert.equal(block.length,(minHeight?22:20)*24);
+    const slab=block[2];
+    assert(slab>minHeight&&slab<height);
+    for(let p=48;p<48+10*24;p+=8){
+      assert(block[p]>.3&&block[p]<.322&&block[p+1]>.3&&block[p+1]<.31);
+      assert(block[p+2]===height||block[p+2]===slab);
+      assert(block[p+6]<=-4);
+    }
+  }
+}
+// A compact five-sided lot may use an interior peak. Every facet must
+// reach the peak from its own wall, regardless of polygon orientation.
+for(const reverse of [false,true]){
+  const ring=[[.32,.33],[.34,.33],[.34,.34],[.333,.349],[.32,.343]];
+  if(reverse)ring.reverse();
+  const house={id:83,rings:[ring],height:18};
+  const out=mesh([house],1000);
+  assert.equal(out.length,15*24);
+  const eave=out[2],peak=out.slice(16,19);
+  assert(eave>12&&eave<18);
+  assert.equal(peak[2],18);
+  for(let j=0;j<5;j++){
+    const i=24*j,w=24*(5+2*j);
+    assert.deepEqual(out.slice(i+16,i+19),peak);
+    assert.deepEqual(out.slice(i,i+3),out.slice(w+24+16,w+24+19));
+    assert.deepEqual(out.slice(i+8,i+11),out.slice(w+16,w+19));
+    assert.equal(out[i+5],0);assert.equal(out[i+13],0);
+    assert(out[i+21]>18-eave,'metres up the roof slope');
+    const dx=out[i+8]-out[i],dy=out[i+9]-out[i+1];
+    assert(dx*(peak[1]-out[i+1])-dy*(peak[0]-out[i])>0);
+  }
+  const upper={id:84,minHeight:18,height:20,rings:[rect(.328,.338,.003)]};
+  assert.equal(mesh([house,upper],1000)[2],18,'elevated parts stay supported');
+}
+const uShape=[[0,0],[24,0],[24,20],[19,20],[19,6],[5,6],[5,20],[0,20]];
+const indented=mesh([{...box,rings:[uShape.map(([x,y])=>[.5+x*.001,.5+y*.001])]}],1000);
+assert.equal(indented[2],box.height,'do not bridge a notch with a roof fan');
+assert.equal(indented.length,22*24);
 const busy=Array(6800).fill(box).concat(small);
 const dense=mesh(busy,1500,{x:.01,y:.01});
+const visible=[];
+const distinct=Array.from({length:6800},(_,i)=>({...box,id:i+1,parcel:true,
+  roofShape:'flat',rings:[rect((i%100)*.01,.01+.01*Math.floor(i/100),.008)]}));
+const capped=mesh(distinct,1500,{x:.01,y:.01},1500,visible);
+assert(visible.length>0&&visible.length<distinct.length);
+assert.equal(visible.length*10*24,capped.length);
+const bases=[];
+mesh([box,{...box,minHeight:5},{...box,height:-3}],1500,undefined,1500,bases);
+assert.deepEqual(bases,[box]);
 assert(dense.byteLength<=6*1024*1024);
 assert(Math.abs(dense[0]-.01)<.005);
 const decode=Function(source('city-decode')+';return decodeCity')();
@@ -146,6 +276,27 @@ const decode=Function(source('city-decode')+';return decodeCity')();
 // starting at the same 3 m. The distant street showed through the gap.
 const prague=fs.readFileSync(__dirname+'/../terrain/city/14/8848/5550.pbf.gz');
 const pragueBuildings=decode(zlib.gunzipSync(prague),14,8848,5550).buildings;
+// Old Town Hall and Týn have eight-sided roof parts, square collars
+// and four or eight secondary pinnacles. Keep the whole group even
+// without a street focus and never put apartment windows on a steeple.
+const skyline=mesh(pragueBuildings,1569.392);
+const facets={};
+for(let i=0;i<skyline.length;i+=24){
+  if(skyline[i+6]>-5||skyline[i+7]<50)continue;
+  const [x,y,z,nx,ny,,,h]=skyline.subarray(i,i+8);
+  assert.equal(skyline[i+6],Math.fround(-5.06));
+  assert.equal(skyline[i+21],0);
+  assert(skyline[i+18]===h&&z<h&&skyline[i+10]===z);
+  assert(Math.hypot(nx,ny)<1&&Math.hypot(nx,ny)>.7);
+  assert((x-skyline[i+16])*nx+(y-skyline[i+17])*ny>0);
+  facets[h]=(facets[h]||0)+1;
+}
+assert.deepEqual(facets,{52:16,54:16,60:8,65:8,67:32,72:32,80:16});
+const clock=pragueBuildings.filter(b=>[4819865742,4819865700,4819865692].includes(b.id));
+const clockMesh=mesh(clock,1569.392);
+assert(clockMesh.every((v,i)=>i%8!==6||v<=-3));
+const loneShaft=mesh(clock.filter(b=>b.id===4819865692),1569.392);
+assert(!loneShaft.some((v,i)=>i%8===6&&v<=-5));
 // The clock tower's 41–44 m cornice overhangs its hidden ground outline.
 const tower=pragueBuildings.filter(b=>b.id===3913549252&&b.support);
 assert.equal(tower.length,1);
@@ -177,7 +328,7 @@ assert.equal(buildings.filter(b=>b.id===2607945442&&b.height===33).length,1);
 assert.equal(shaft.minHeight,32);
 assert(shaft.rings[0].every(([x,y])=>{
   for(let i=0;i<data.length;i+=24){
-    if(data[i+3]||data[i+4]||data[i+2]!==33)continue;
+    if(data[i+5]>=0||data[i+2]!==33)continue;
     if([0,8,16].every(j=>{
       const a=i+j,b=i+(j+8)%24;
       return (data[b]-data[a])*(y-data[a+1])>=(data[b+1]-data[a+1])*(x-data[a]);

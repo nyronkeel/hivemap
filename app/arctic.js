@@ -42,11 +42,11 @@ function createAtlas(invalidate){
   }
   const pyramid=createPyramid(refresh);
   const [ring,hive]=outerTiles(OUTER_RATIO,Hive.span).map(options=>createPyramid(refresh,options));
-  // This canvas is a texture upload source. Keep its pixels CPU-readable
-  // so drawing tile boundaries need not wait for the previous GL frame.
-  const buffer=layer(1,1,true);
+  // Let the browser keep the mosaic on the GPU for direct canvas uploads.
+  // The fleet samples the shared shoreline without a canvas readback.
+  const buffer=layer(1,1);
   buffer.canvas.addEventListener('contextrestored',()=>refresh());
-  let destination='';
+  let destination='',anchor=null;
   function prefetch(v){
     const f=v?.flight;
     if(!v||!v.adjusted||Math.hypot(f.tx,f.ty)>.87||f.scale<1){
@@ -69,7 +69,7 @@ function createAtlas(invalidate){
     pyramid.clear();ring.clear();hive.clear();
     buffer.canvas.width=buffer.canvas.height=1;
     destination=key='';visible=ringVisible=hiveVisible=false;
-    changes=null;changed=true;
+    changes=null;changed=true;anchor=null;
   }
   function update(v,enabled,earth,renderer,extraIslands,ringView,borders,gpu,neighbors,moving=false){
     // A tile is located in the map plane, independently of camera rotation.
@@ -83,26 +83,43 @@ function createAtlas(invalidate){
     const target=Math.ceil(Math.min(size*density,span)/64)*64;
     let width=gpu?target:earth.width,height=gpu?target:earth.height;
     const distance=Math.hypot(v.flight.tx,v.flight.ty)*OUTER_RATIO;
-    const contour=gpu&&borders&&v.r>1060&&distance<.65&&v.flight.scale<150;
+    const showBorders=gpu&&borders&&distance<.65&&v.flight.scale<150;
+    const borderRadius=1060;
+    let contour=showBorders&&v.r>borderRadius;
     // Below a quarter of a cell per viewport the resident overview already
     // exceeds screen resolution. Do not fetch or retain distant tiles.
     const useHive=enabled&&neighbors&&v.r*density/OUTER_RATIO>140;
     if(hiveVisible&&!useHive)hive.clear();
     hiveVisible=useHive;
+    if(!moving||!gpu||!enabled)anchor=null;
     if(gpu&&enabled){
       const f=v.flight;
       const limit=neighbors&&distance>1.3?512:Math.hypot(f.tx,f.ty)<.14?32768:8192;
       const divisions=moving?1:3;
-      const full=Math.min(limit,Math.max(neighbors?(useHive?64:48):ringView?160:256,
+      const minimum=neighbors?(useHive?64:48):ringView?160:256;
+      let full=Math.min(limit,Math.max(minimum,
         Math.pow(2,Math.round(Math.log2(v.r)*divisions)/divisions)));
+      // Avoid repeatedly crossing the same zoom or pan boundary on reversal.
+      // Keep the focus inside the central tile window. At rest use the exact
+      // same fine grid as prefetch, independent of how we got here.
+      if(anchor?.limit===limit&&anchor.minimum===minimum&&v.r/anchor.full>.61&&v.r/anchor.full<1.53)full=anchor.full;
       const ratio=Math.min(1,Math.ceil(size*density/64)*64/size);
-      const r=full*ratio;
+      let r=full*ratio;
       // Centre the tile window on the same inverse lookup as the shader.
       // In the outer belts a few percent of a radius can exceed a whole
       // screen at high zoom. Keep quantization in the original tile frame.
       const sample=distance>.835*OUTER_RATIO&&distance<1?
         Hive.chartRadius(f.tx,f.ty,distance,true)/distance:1;
-      const dx=Math.round(f.tx*sample*full/128)*128*ratio,dy=Math.round(f.ty*sample*full/128)*128*ratio;
+      // Reuse the settled texture on a new drag. Keep the same guard band
+      // as a moving window and never reuse a coarser level than requested.
+      const inside=anchor&&Math.max(Math.abs(anchor.dx-f.tx*sample*anchor.r),
+        Math.abs(anchor.dy-f.ty*sample*anchor.r))<target*.14;
+      const keep=inside&&anchor.settled&&anchor.width>=target&&anchor.full>=minimum&&
+        anchor.full<=limit&&anchor.r>=r&&anchor.r<=r*2.35;
+      if(keep){width=height=anchor.width;r=full=anchor.r}
+      const pinned=inside&&anchor.r===r;
+      const dx=pinned?anchor.dx:Math.round(f.tx*sample*full/128)*128*ratio;
+      const dy=pinned?anchor.dy:Math.round(f.ty*sample*full/128)*128*ratio;
       // Tighten the texture around the *entire* visible chart at low zoom.
       // Keep r, tile density, seam padding and the outer 10.5% blend unchanged.
       if(!useHive){
@@ -110,6 +127,12 @@ function createAtlas(invalidate){
         if(extent<.39*512)width=height=512;
         else if(width>1024&&extent<.39*1024)width=height=1024;
       }
+      // Borders are baked into the tile window. A small zoom reversal
+      // should not strip and then upload the same window a second time.
+      // Retain existing ink only on an unchanged window, never on release
+      // or after an explicit toggle, and for at most a 20% zoom-out.
+      if(showBorders&&moving&&pinned&&anchor.contour&&anchor.width===width&&v.r>borderRadius*.8)contour=true;
+      anchor={r,dx,dy,limit,minimum,full,width,contour,settled:!moving||keep};
       const x=width/2-dx,y=height/2-dy;
       v={x,y,r,a:0,s:1,c:0,adjusted:true};
       if(ringView)ringView={...v,r:r/OUTER_RATIO};
@@ -194,7 +217,7 @@ function createAtlas(invalidate){
     }
     pyramid.draw(buffer,v,region);
     if(extraIslands&&distance<1.1)paintRareIslands(buffer,v);
-    if(contour)countryLines(buffer,v,width,height);
+    if(contour)countryLines(buffer,v,width,height,region);
     if(region)buffer.restore();
     renderer.setAtlas?.(canvas,output,region);
     return canvas;
