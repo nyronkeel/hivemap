@@ -106,6 +106,12 @@ async function check(browser,mode){
     });
     await page.goto(origin+'/index.html?lang=en'+flag+'#hive');
     await page.waitForFunction(()=>typeof ready!=='undefined'&&ready);
+    if(mode!=='cpu'){
+      const early=await page.evaluate(()=>Array.from(
+        mapEngines.get(sceneCanvas.getContext('webgl2')).materials.values(),m=>m.name));
+      assert(early.includes('earth')&&!early.some(name=>['flight','ground','detail'].includes(name)),
+        'Deep terrain must not block first map paint');
+    }
     await page.evaluate(()=>{play(false);o.wind=0;elapsed=mistClock=cloudShift=o.airtime=0;dirty=true});
     const hive=await sample(page,mode);
     assert(rock,mode+' missing rock texture');

@@ -230,6 +230,59 @@ for(const reverse of [false,true]){
     }
   }
 }
+// Blender parts are checked in. Exercise both instanced fixtures and the
+// serialized worker with no dependency on Blender or an online model loader.
+{
+  const lot=[[.32,.42],[.346,.418],[.348,.435],[.323,.437]];
+  const tower={rings:[lot],height:65};
+  const block=mesh([tower],1000);
+  assert.equal(block.length,40*24);
+  assert.equal(block[2],62);
+  assert(block.every(Number.isFinite));
+  const levels=new Set();
+  for(let i=48;i<32*24;i+=8){
+    const [x,y,z,nx,ny,u,seed]=block.subarray(i,i+7);
+    for(let j=0;j<4;j++){
+      const a=lot[j],b=lot[(j+1)%4];
+      assert((b[0]-a[0])*(y-a[1])>(b[1]-a[1])*(x-a[0]));
+    }
+    assert(Math.hypot(nx,ny)<=1.00001&&u>=0&&seed<=-3);
+    levels.add(Math.round(z*100));
+  }
+  assert.deepEqual([...levels].sort(),[6200,6392,6464,6500]);
+  const flipped=mesh([{...tower,rings:[[...lot].reverse()]}],1000);
+  assert.deepEqual(block.slice(48,32*24),flipped.slice(48,32*24));
+  assert.equal(mesh([{...tower,roof:'flat'}],1000).length,10*24);
+  // A non-planar DEM places interior samples off the plane of a slab
+  // triangulated only at its corners. For both roof types and throughout
+  // DEM fade-in, only the foundations may follow individual DEM samples.
+  for(const height of [32,65]){
+    const data=mesh([{...tower,height}],1000),eaves=data[2];
+    const elevation=(x,y)=>8*Math.sin(x*193)*Math.cos(y*146);
+    const centre=lot.reduce(([u,v],[x,y])=>[u+x/4,v+y/4],[0,0]);
+    const offsets=new Set(),base=new Set();
+    for(let i=0;i<data.length;i+=8){
+      const [x,y,z,,,bay,seed,tag]=data.subarray(i,i+8);
+      if(z===0){assert.equal(tag,eaves);base.add(elevation(x,y));continue}
+      assert(Number.isInteger(tag)&&tag<0);
+      const code=-tag-1,u=((code&4095)+.5)/4096,v=((code>>12)+.5)/4096;
+      assert(Math.abs(u-centre[0])<=.5/4096&&Math.abs(v-centre[1])<=.5/4096);
+      offsets.add(elevation(u,v));
+      if(seed<=-3)assert(bay>=z&&bay<=height,'equipment face height');
+      else assert.equal(z,eaves,'shared eaves and slab');
+    }
+    assert.equal(base.size,4);
+    assert.equal(offsets.size,1,'slab, eaves and all equipment use one DEM sample');
+  }
+  const parts=Function(source('street-props')+';return [streetCar(),streetLamp()]')();
+  for(const {vertices,indices} of parts){
+    assert(vertices.every(Number.isFinite)&&indices.every(i=>i*7<vertices.length));
+    assert(indices.length<3*512);
+  }
+  assert(parts[0].vertices.some((v,i,a)=>i%7===6&&v===5&&a[i-4]>1.39));
+  const lamp=parts[1].vertices;
+  for(const side of [-1,1])assert(lamp.some((v,i)=>i%7===6&&v===8&&lamp[i-6]*side>0&&lamp[i-1]<-.99));
+}
 // A compact five-sided lot may use an interior peak. Every facet must
 // reach the peak from its own wall, regardless of polygon orientation.
 for(const reverse of [false,true]){

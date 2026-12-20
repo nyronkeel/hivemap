@@ -52,18 +52,45 @@ const waterGLSL=`
     float J=xx*yy-xy*xy;
     vec2 slope=mat2(yy,-xy,-xy,xx)*vec2(dot(dx,c),dot(dy,c));
     vec2 n=normalize(vec3(-slope,max(.16,J))).xy;
-    return vec4(n,(1.-smoothstep(.23,.51,J))*swell.w,clamp(.83-J,0.,.7));
+    return vec4(n,(1.-smoothstep(.34,.59,J))*swell.w,clamp(.83-J,0.,.7));
+  }
+  // The FFT stores signed height, two height derivatives and curvature.
+  // The short band's height range is one tenth of the long band's.
+  vec4 decodeSea(vec4 texel,float band){
+    return (texel*255.-128.)*vec4(mix(.0125,.00125,band),.003125,.003125,.0078125);
+  }
+  // Fresnel return from the same horizon and zenith as the street sky.
+  // A crest looking back into the water sees the next wave face. Sun
+  // reflections broaden as the pixel footprint integrates more facets.
+  vec3 seaReflection(vec3 body,vec3 ray,vec3 n,vec3 bounce,vec3 lightDir,float cover,float rough){
+    float cosine=clamp(-dot(ray,n),0.,1.);
+    float edge=1.-mix(cosine,clamp(-ray.z,0.,1.),rough*.62);
+    float fresnel=.0204+.9796*edge*edge*edge*edge*edge;
+    float elevation=max(0.,bounce.z);
+    vec3 sky=mix(vec3(.82,.89,.95),vec3(.066,.36,.71),min(1.,sqrt(elevation)*1.35));
+    float cloud=clamp(cover,0.,1.);
+    sky=mix(sky,vec3(.64,.71,.76),cloud*cloud*.85);
+    float sunset=1.-smoothstep(.0,.18,abs(lightDir.z));
+    sky+=vec3(.33,.096,.022)*sunset*exp(-7.*elevation);
+    float visible=smoothstep(-.105,.045,bounce.z);
+    vec3 reflected=mix(body*.54,sky,visible);
+    float alignment=clamp(dot(bounce,lightDir),0.,1.);
+    float disk=pow(alignment,mix(860.,74.,rough))*mix(2.6,.24,rough);
+    float sun=swell.z*visible*smoothstep(-.01,.095,lightDir.z)*(1.-.84*cloud*cloud);
+    vec3 sparkle=vec3(1.,.86,.64)*sun*(disk+.13*pow(alignment,24.));
+    return mix(body,reflected,fresnel)+sparkle*(.27+.73*fresnel);
   }
   vec3 waterLight(vec4 w,vec3 viewRay,vec3 sunRay,float shallow){
     // At grazing angles a pixel integrates many facets. Keep the mean
     // sky reflection but reduce the variation from the resolved slopes.
     float incidence=clamp(-viewRay.z,0.,1.);
-    vec3 n=normalize(vec3(mix(.13,.36,smoothstep(.04,.54,incidence))*w.xy,1.));
+    vec3 n=normalize(vec3(mix(.25,.42,smoothstep(.04,.54,incidence))*w.xy,1.));
     float graze=1.-clamp(dot(n,-viewRay),0.,1.);
     float f=.024+.77*pow(graze,5.);
     float h=clamp(dot(n,normalize(sunRay-viewRay)),0.,1.);
     float shine=(pow(h,74.)*.19+pow(h,285.)*.47)*smoothstep(-.01,.1,sunRay.z);
-    vec3 sky=vec3(.16,.36,.53)*f;
+    float elevation=2.*(1.-graze)*n.z-incidence;
+    vec3 sky=mix(vec3(.025,.076,.12),vec3(.34,.525,.65),smoothstep(-.07,.15,elevation))*f;
     return sky+vec3(.98,.88,.69)*shine*swell.z+vec3(.21,.62,.65)*w.w*w.w*shallow+
            vec3(.72,.88,.91)*w.z*(.25+.42*shallow);
   }

@@ -1,4 +1,19 @@
 'use strict';
+// Millimetre-quantized glTF parts from source/city-models.py. Each is
+// expanded once into its parent's existing instanced geometry. Separate
+// facets preserve the hard metal edges between adjacent painted panels.
+function streetDetail(vertices,indices,[points,faces]){
+  for(const [a,b,c,finish] of faces){
+    const p=points[a],q=points[b],r=points[c];
+    const x=(q[1]-p[1])*(r[2]-p[2])-(q[2]-p[2])*(r[1]-p[1]);
+    const y=(q[2]-p[2])*(r[0]-p[0])-(q[0]-p[0])*(r[2]-p[2]);
+    const z=(q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]);
+    const n=Math.hypot(x,y,z),k=vertices.length/7;
+    for(const t of [p,q,r])vertices.push(t[0]*.001,t[1]*.001,t[2]*.001,x/n,y/n,z/n,finish);
+    indices.push(k,k+1,k+2);
+  }
+}
+
 // Compact five-door hatch, in metres. +X is the nose. The contact patch
 // sits on z=0. Keep creases between material groups, smooth curved panels.
 function streetCar(){
@@ -143,6 +158,7 @@ function streetCar(){
     const n=Math.hypot(vertices[i],vertices[i+1],vertices[i+2]);
     for(let j=0;j<3;j++)vertices[i+j]/=n;
   }
+  streetDetail(vertices,indices,/* glTF spoiler */[[[-1212,-560,1390],[-1212,-560,1424],[-1090,-560,1411],[-1115,-560,1378],[-1288,-225,1440],[-1090,-225,1427],[-1115,-225,1378],[-1288,225,1440],[-1090,225,1427],[-1115,225,1378],[-1212,560,1390],[-1212,560,1424],[-1090,560,1411],[-1115,560,1378],[-1288,-225,1406],[-1288,225,1406]],[[3,2,1,0],[3,1,0,0],[1,2,5,0],[1,5,4,0],[2,3,6,0],[2,6,5,0],[4,5,8,0],[4,8,7,0],[5,6,9,0],[5,9,8,0],[7,8,12,0],[7,12,11,0],[8,9,13,0],[8,13,12,0],[10,11,12,0],[10,12,13,0],[3,0,14,2],[3,14,6,2],[0,1,4,2],[0,4,14,2],[6,14,15,2],[6,15,9,2],[9,15,10,2],[9,10,13,2],[15,7,11,2],[15,11,10,2],[14,4,7,5],[14,7,15,5]]]/* end spoiler */);
   // Soft contact under the chassis uses the same slope as the wheels.
   const k=vertices.length/7;
   for(const [x,y] of [[-1,-1],[1,-1],[-1,1],[1,1]])vertices.push(2.89*x,1.35*y,.026,x,y,0,10);
@@ -168,20 +184,9 @@ function streetLamp(){
   ring(0,-.12,.154,0,false);
   for(const p of [[0,.12,.15,0],[0,.18,.094,0],[0,6.12,.053,0],[-.063,6.37,.05,.52],
     [-.25,6.56,.047,1.05],[-.49,6.64,.044,1.48],[-.89,6.66,.044,1.57]])ring(...p,true);
-  for(let i=0;i<8;i++){
-    const a=i/4*Math.PI,b=(i+1)/4*Math.PI;
-    const point=(t,r,z)=>[.212*r*Math.cos(t),-1.11+.42*r*Math.sin(t),z];
-    const k=vertices.length/7;
-    for(const t of [a,b]){
-      vertices.push(...point(t,1,6.62),Math.cos(t),Math.sin(t),.1,7,
-        ...point(t,.45,6.764),0,0,1,7,...point(t,.89,6.598),0,0,-1,8);
-    }
-    vertices.push(0,-1.11,6.773,0,0,1,7,0,-1.11,6.54,0,0,-1,8);
-    indices.push(k,k+3,k+1,k+1,k+3,k+4,k+1,k+4,k+6,k+2,k+7,k+5,
-      k,k+2,k+3,k+3,k+2,k+5);
-  }
+  streetDetail(vertices,indices,/* glTF luminaire */[[[-132,-1485,6560],[132,-1485,6560],[176,-1420,6560],[176,-1019,6560],[104,-914,6560],[-104,-914,6560],[-176,-1019,6560],[-176,-1420,6560],[-14,-1485,6560],[14,-1485,6560],[14,-914,6560],[-14,-914,6560],[-174,-1544,6620],[174,-1544,6620],[218,-1479,6620],[218,-836,6620],[146,-731,6620],[-146,-731,6620],[-218,-836,6620],[-218,-1479,6620],[-82,-1465,6740],[82,-1465,6740],[126,-1400,6740],[126,-875,6740],[54,-770,6740],[-54,-770,6740],[-126,-875,6740],[-126,-1400,6740]],[[8,11,10,7],[8,10,9,7],[7,0,12,7],[7,12,19,7],[12,0,8,7],[9,1,13,7],[12,8,9,7],[9,13,12,7],[1,2,14,7],[1,14,13,7],[2,3,15,7],[2,15,14,7],[3,4,16,7],[3,16,15,7],[16,4,10,7],[11,5,17,7],[16,10,11,7],[11,17,16,7],[5,6,18,7],[5,18,17,7],[6,7,19,7],[6,19,18,7],[19,12,20,7],[19,20,27,7],[12,13,21,7],[12,21,20,7],[13,14,22,7],[13,22,21,7],[14,15,23,7],[14,23,22,7],[15,16,24,7],[15,24,23,7],[16,17,25,7],[16,25,24,7],[17,18,26,7],[17,26,25,7],[18,19,27,7],[18,27,26,7],[27,20,21,7],[21,22,23,7],[23,24,25,7],[25,26,27,7],[27,21,23,7],[23,25,27,7],[11,8,0,8],[0,7,6,8],[6,5,11,8],[0,6,11,8],[1,9,10,8],[10,4,3,8],[3,2,1,8],[10,3,1,8]]]/* end luminaire */);
   const k=vertices.length/7;
-  for(const [x,y] of [[-1,-1],[1,-1],[-1,1],[1,1]])vertices.push(0,-1.11,6.535,x,y,0,9);
+  for(const [x,y] of [[-1,-1],[1,-1],[-1,1],[1,1]])vertices.push(0,-1.2,6.535,x,y,0,9);
   indices.push(k,k+1,k+2,k+2,k+1,k+3);
   return {vertices:new Float32Array(vertices),indices:new Uint16Array(indices)};
 }

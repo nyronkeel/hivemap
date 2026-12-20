@@ -92,23 +92,30 @@ const terrainMaterials=`
     float crag=swatch(p*5.61,6.,px/5.61);
     vec2 offset=vec2(sin(29.*p.x+34.*p.y),cos(42.*p.x-17.*p.y));
     vec2 q=p*8.83+.043*offset+.016*crag;
-    float a=textureBand(q,4.,px/8.83);
-    if(field>.01)a=mix(a,textureBand(p*14.61,0.,px/14.61),.94*field);
-    if(sand>.01)a=mix(a,.73*textureBand(q*2.15,1.,px/19.)+.11*crag,sand);
-    if(hill+pale>.01){
-      float alpine=textureBand(q*1.41,3.,px/12.45);
-      if(pale>.01)alpine=mix(alpine,textureBand(q*.94,7.,px/8.3),pale);
-      a=mix(a,alpine,max(hill,pale));
+    // Keep a single sampler site for the five coarse/fine material pairs.
+    // The array has one elevation layer and one optional material layer.
+    float a=0.,fine=0.,alpine=0.;
+    vec2 f=p*63.+.018*crag;
+    int count=textureSize(heightMap,0).z>1?5:0;
+    for(int i=0;i<count;i++){
+      float tile,weight;
+      vec2 uv;
+      float pixels;
+      if(i==0){tile=4.;weight=1.;uv=q;pixels=px/8.83;}
+      else if(i==1){tile=0.;weight=field;uv=p*14.61;pixels=px/14.61;}
+      else if(i==2){tile=1.;weight=sand;uv=q*2.15;pixels=px/19.;}
+      else if(i==3){tile=3.;weight=hill;uv=q*1.41;pixels=px/12.45;}
+      else{tile=7.;weight=pale;uv=q*.94;pixels=px/8.3;}
+      if((i==3?hill+pale:weight)<=.01)continue;
+      float band=textureBand(uv,tile,pixels);
+      if(i==3)alpine=band;
+      else if(i==4)alpine=mix(alpine,band,pale);
+      else if(i==2)a=mix(a,.73*band+.11*crag,sand);
+      else a=mix(a,band,i==1?.94*field:1.);
+      if(px>6200.&&weight>.01)fine=mix(fine,swatch(f,tile,px/63.),weight);
     }
+    if(hill+pale>.01)a=mix(a,alpine,max(hill,pale));
     if(px>6200.){
-      // Interpolate fine structure, too. Choosing the dominant material
-      // by threshold produces a false seam through foothills and snow.
-      vec2 f=p*63.+.018*crag;
-      float fine=swatch(f,4.,px/63.);
-      if(field>.01)fine=mix(fine,swatch(f,0.,px/63.),field);
-      if(sand>.01)fine=mix(fine,swatch(f,1.,px/63.),sand);
-      if(hill>.01)fine=mix(fine,swatch(f,3.,px/63.),hill);
-      if(pale>.01)fine=mix(fine,swatch(f,7.,px/63.),pale);
       float close=swatch(mat2(161.,228.,-228.,161.)*p,6.,px/280.);
       a+=(.85*fine+.49*close)*smoothstep(6200.,28000.,px);
     }

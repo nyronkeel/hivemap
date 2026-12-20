@@ -130,27 +130,36 @@ function createOcean(gl,main,batch){
         float otherZ=other<1.?hiveHit(displaced,other,frame.xyz,eye.zw).z:0.;
         float valid=smoothstep(.0,.14,sea.x-otherZ)*(1.-smoothstep(.095,.52,abs(hit.z-otherZ)));
         vec3 bent=mix(original.rgb,textureLod(scene,uv+offset,0.).rgb,valid)+caustic;
-        vec2 normal=slope*vec2(.75,1.);
-        float facing=clamp(dot(normalize(vec3(.48*normal,1.)),toEye),0.,1.);
+        vec3 normal=normalize(vec3(.54*slope,1.));
+        float facing=clamp(dot(normal,toEye),0.,1.);
         float graze=1.-facing,g2=graze*graze;
-        float fresnel=.0204+.45*g2*g2*graze;
-        // Reflected wall near the banks and a broken trail of skylight.
-        vec2 ray=p/max(r,.01);
-        vec2 rim=mat2(eye.xy,-eye.y,eye.x)*ray*9.55;
-        vec2 rimPx=frame.xy+frame.z*vec2(rim.x,rim.y*eye.z-3.75*eye.w);
-        vec4 clip=hiveClip(rimPx,rim.y*eye.w+3.75*eye.z,size,frame.z);
-        vec2 mirror=.5+.5*clip.xy/max(.04,clip.w);
-        vec2 sampleUV=mirror+2.6*offset;
+        float fresnel=.0204+.91*g2*g2*graze;
+        // Intersect the reflected ray with a cylinder around the cavern.
+        // A ray clearing the lip sees the sky. Reuse the scene already
+        // captured for refraction, without a second geometry pass.
+        vec3 bounce=reflect(-toEye,normal);
+        float span=max(.005,length(bounce.xy));
+        vec2 ray=bounce.xy/span;
+        float along=dot(q,ray);
+        float travel=max(0.,sqrt(max(0.,along*along+9.55*9.55-r*r))-along);
+        vec2 rim=q+ray*travel;
+        float z=sea.x+travel*max(0.,bounce.z)/span;
+        vec2 rimPx=frame.xy+frame.z*vec2(rim.x,rim.y*eye.z-z*eye.w);
+        vec4 clip=hiveClip(rimPx,rim.y*eye.w+z*eye.z,size,frame.z);
+        vec2 sampleUV=.5+.5*clip.xy/max(.04,clip.w);
         vec2 border=min(sampleUV,1.-sampleUV);
-        float reflected=smoothstep(.0,.046,min(border.x,border.y))*smoothstep(4.4,8.5,r)*smoothstep(.04,.15,clip.w);
-        vec3 reflection=mix(vec3(.37,.65,.82),textureLod(scene,sampleUV,0.).rgb,reflected);
-        float sun=dot(normal-vec2(-.16,.31),normal-vec2(-.16,.31));
+        float reflected=smoothstep(.0,.046,min(border.x,border.y))*(1.-smoothstep(3.75,4.24,z))*smoothstep(.04,.15,clip.w);
+        vec3 sky=mix(vec3(.72,.86,.95),vec3(.11,.35,.59),smoothstep(.0,.72,bounce.z));
+        vec3 reflection=mix(sky,textureLod(scene,sampleUV,0.).rgb,reflected);
+        reflection=mix(scattering,reflection,smoothstep(-.105,.045,bounce.z));
+        vec2 source=mat2(eye.xy,-eye.y,eye.x)*vec2(-.16,.31);
+        float sun=dot(slope-source,slope-source);
         float gleam=exp2(-.20*dot(p+vec2(3.3,3.6),p+vec2(3.3,3.6)));
         float glint=swell.z*(.12+.41*gleam)*(exp2(-sun*14.)*.135+exp2(-sun*156.)*.38);
-        vec3 surface=mix(bent,reflection,fresnel+.023)+glint*vec3(.88,.96,1.);
+        vec3 surface=mix(bent,reflection,fresnel)+glint*vec3(.88,.96,1.);
         surface+=vec3(.016,.09,.11)*exp2(-path*3.);
-        float crest=smoothstep(.28,.69,w.w+.41*(chop-.36));
-        float foam=w.z*(.22+.26*chop)+swell.w*swell.y*.43*crest;
+        float crest=smoothstep(.27,.65,w.w+.60*(chop-.42));
+        float foam=w.z*(.23+.46*chop)+swell.w*swell.y*.54*crest;
         surface=mix(surface,vec3(.79,.93,.97),min(.83,foam));
         if(r>5.48&&sea.w>0.){
           // Anchored wall shelf and detached drifting slabs, with blue

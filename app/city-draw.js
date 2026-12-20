@@ -33,6 +33,7 @@ function cityProgram(gl,batch){
   }
   void main(){
     vec2 uv=pos.xy;
+    vec2 terrainUV=uv;
     vec2 right=basis.xy,along=vec2(-right.y,right.x);
     vec2 offset=vec2(0.);
     float h=0.;
@@ -44,6 +45,17 @@ function cityProgram(gl,batch){
       h=pos.z>0.?pos.z:-1.6;
       meta.xy=vec2(pos.w,extra.x);
       coord.zw=vec2(extra.y,h);
+      if(extra.w<0.){
+        // The slab, eaves and all attached parts move as a rigid unit.
+        // Foundations still follow the DEM at their actual coordinates.
+        highp int centre=int(-extra.w)-1;
+        terrainUV=(vec2(centre&4095,centre>>12)+.5)/4096.;
+        facadeData.y=pos.z;
+        if(extra.z<=-3.){
+          facadeData.y=extra.y;
+          coord.z=dot(uv,vec2(-meta.y,meta.x))*tileSpan.x;
+        }
+      }
       // The end vertex gives the entire wall length. Fit whole bays to
       // that length while keeping physical metres for the masonry.
       if(extra.y<0.){
@@ -56,10 +68,10 @@ function cityProgram(gl,batch){
         vec3 edge=mix(vec3(50.),side,activeEdge);
         coord.zw=edge.xy;column=edge.z;
       }else if(extra.y>=1.55&&extra.z> -2.){
-        float pitch=extra.z<0.?4.4:extra.w>47.&&extra.z>.27?1.67:2.52+1.23*fract(extra.z*13.);
+        float pitch=extra.z<0.?4.4:facadeData.y>47.&&extra.z>.27?1.67:2.52+1.23*fract(extra.z*13.);
         column=max(1.,round(extra.y/pitch));
       }
-      if(extra.z>=0.)meta.w=extra.w/max(1.,floor(extra.w/(2.95+.64*fract(extra.z*7.))+.45));
+      if(extra.z>=0.)meta.w=facadeData.y/max(1.,floor(facadeData.y/(2.95+.64*fract(extra.z*7.))+.45));
     }else if(kind==2){
       vec2 corner=extra.xy;
       float tall=pos.z;
@@ -81,13 +93,13 @@ function cityProgram(gl,batch){
     vec2 st=uv+chunk.xy;
     vec2 delta=frame*(st-eye.xy)+offset;
     // The camera height above the DEM is constant across the whole pass.
-    float ground=elevation(st);
+    float ground=elevation(terrainUV+chunk.xy);
     float z=ground*eye.w+h-eye.z;
     if(kind==0){coord.zw=st-eye.xy;meta.xy=vec2(z,ground);}
     if(kind==1){
       // Roof fragments do not need the wall's storey pitch or view height.
       // Use those two channels for fixed metric UVs, not the camera scale.
-      int corner=int(extra.w)>>11;
+      int corner=int(facadeData.y)>>11;
       facadeData.y-=float(corner<<11);
       if(extra.y<0.){
         meta=vec4(0.,0.,meta.xy);
@@ -632,34 +644,63 @@ function cityProgram(gl,batch){
         float fetchFactor=mix(.47,.80,sea)*(1.-.26*shallow);
         float metres=tilePixel*light.w;
         vec4 ripples=waveField(st*56.,1./max(.00001,tilePixel*56.),fetchFactor);
-        // Share the two ocean bands across camera heights. Whole cycles
-        // per tile keep their phases fixed as the city window moves.
-        if(swell.y>0.&&metres<5.&&textureSize(spectrum,0).z==2){
+        // Share the two ocean bands across camera heights. Correct the
+        // sample along the view ray for the height of the nearest crest.
+        // Keep the dry mask and the mesh edges on their surveyed banks.
+        float compression=0.;
+        // The periods occupy fixed fractions of a Mercator tile. Filter
+        // them in the source spectrum's metres even at high latitude.
+        float bandPixel=tilePixel*(128.*15.);
+        if(swell.y>0.&&bandPixel<5.&&textureSize(spectrum,0).z==2){
           vec2 bend=.055*sin(6.2831853*mat2(3.,-4.,2.,3.)*uv+swell.x*vec2(.13,-.09));
-          vec3 seaSlope=textureLod(spectrum,vec3(uv*15.+bend,0.),0.).gba-.502;
-          if(metres<.65){
-            vec2 chop=uv*120.+2.*bend.yx-.06*seaSlope.xy;
-            seaSlope+=(1.-smoothstep(.12,.65,metres))*(textureLod(spectrum,vec3(chop,1.),0.).gba-.502);
+          float gain=min(1.28,swell.y)*fetchFactor;
+          vec2 pos=uv;
+          vec4 band=decodeSea(textureLod(spectrum,vec3(pos*15.+bend,0.),0.),0.);
+          if(bandPixel<1.6){
+            // Per-tile integer frequencies keep phase continuous across
+            // the whole grid, including when its floating origin moves.
+            float lift=gain*(1.-smoothstep(.38,1.6,bandPixel))*smoothstep(.02,.16,-ray.z);
+            float shift=-lift*band.x/max(.13,-ray.z);
+            pos+=ray.xy*(shift/(128.*15.));
+            band=decodeSea(textureLod(spectrum,vec3(pos*15.+bend,0.),0.),0.);
           }
-          float w=1.-smoothstep(1.3,5.,metres);
-          ripples.xy=mix(ripples.xy,.18*ripples.xy+seaSlope.xy*min(1.28,swell.y)*1.46*fetchFactor,w);
-          ripples.w=mix(ripples.w,max(0.,seaSlope.z)*.62,w);
+          if(bandPixel<.65){
+            vec2 chop=pos*120.+2.*bend.yx-.073*band.yz;
+            vec4 detail=decodeSea(textureLod(spectrum,vec3(chop,1.),0.),1.);
+            band+=vec4(1.,1.,1.,.56)*(1.-smoothstep(.12,.65,bandPixel))*detail;
+          }
+          float w=1.-smoothstep(1.3,5.,bandPixel);
+          compression=clamp(.74*band.w+.39*band.x,0.,1.)*w;
+          // FFT channels hold positive derivatives. The outward normal
+          // points opposite the derivative, as it does offshore.
+          ripples.xy=mix(ripples.xy,.18*ripples.xy-band.yz*gain*1.48,w);
+          ripples.z=mix(ripples.z,swell.w*smoothstep(.43,.88,compression*gain),w);
+          ripples.w=mix(ripples.w,compression*gain,w);
         }
         ripples.xy+=windRipples(uv,tilePixel)*(.72+.28*sea);
-        ripples+=waterImpact(st*light.w,tilePixel*light.w);
-        vec3 reflection=waterLight(ripples,ray,solar.xyz,.24+.76*shallow);
-        // A low reflected ray sees the shaded bank. Higher facets catch
-        // open sky, with the upper limit set by the pixel footprint.
-        vec3 n=normalize(vec3(.29*ripples.xy,1.));
+        float detail=1.-smoothstep(.28,3.8,metres);
+        ripples.xy*=mix(.39,.75,detail);
+        ripples+=waterImpact(st*light.w,metres)*vec4(.45,.45,1.,1.);
+        vec3 n=normalize(vec3(ripples.xy,1.-.24*compression*min(swell.y,1.)));
         vec3 bounce=reflect(ray,n);
-        float horizon=smoothstep(.03,.53,bounce.z);
-        vec3 daylight=mix(vec3(.058,.136,.185),vec3(.39,.616,.792),horizon);
-        float fresnel=pow(1.-clamp(-dot(ray,n),0.,1.),3.);
-        float detail=1.-smoothstep(.38,2.,tilePixel*light.w);
-        vec3 water=mix(rgb,daylight,(.14+.52*fresnel)*detail);
-        float fringe=shallow*detail*smoothstep(.13,.41,ripples.w+.31*length(ripples.xy));
-        water+=vec3(.54,.65,.69)*fringe*swell.w;
-        water+=(.94-.26*weather.x)*reflection+(.09+.115*detail)*dot(ripples.xy,vec2(.88,.47));
+        vec3 body=mix(rgb,vec3(.012,.139,.211),.37+.41*sea);
+        float facing=dot(n,solar.xyz);
+        body*=1.+.38*(facing-solar.z);
+        body+=vec3(.014,.137,.129)*(shallow*.62+ripples.w);
+        vec3 water=seaReflection(body,ray,n,bounce,solar.xyz,weather.x,1.-detail);
+        // Sample a reflected bank colour from the existing ground atlas.
+        // Fade before the tile edge instead of repeating the opposite bank.
+        if(bounce.z>0.&&bounce.z<.42&&detail>0.&&sea<1.){
+          vec2 bankUV=uv+bounce.xy*(6./(light.w*(.085+bounce.z)));
+          vec2 margin=min(bankUV,1.-bankUV);
+          float weight=smoothstep(.0,.018,min(margin.x,margin.y));
+          vec4 bank=textureLod(paint,vec3(clamp(bankUV,0.,1.),chunk.z),0.);
+          weight*=1.-smoothstep(.055,.175,bank.b-bank.r);
+          weight*=smoothstep(.0,.08,bounce.z)*(1.-smoothstep(.10,.42,bounce.z));
+          water=mix(water,bank.rgb*vec3(.52,.61,.72),weight*(1.-sea)*detail*min(1.,2.*bank.a)*.68);
+        }
+        float fringe=shallow*detail*smoothstep(.11,.38,ripples.w+.57*length(ripples.xy));
+        water=mix(water,vec3(.81,.93,.95),min(.96,ripples.z+fringe*swell.w));
         rgb=mix(rgb,water,wet);
         if(wet>.5){
           bounce.xy=frame*bounce.xy/light.w;
@@ -767,18 +808,24 @@ function cityProgram(gl,batch){
     }
     float sunset=1.-smoothstep(.0,.18,abs(weather.y));
     sky+=vec3(.33,.096,.022)*sunset*exp(-h*7.);
-    if(terrain.y>0.&&h<.71){
+    // Above the highest bearing no terrain sample can affect the colour.
+    float aa=clamp(catalog.y,.0006,.004);
+    if(terrain.y>0.&&ray.z<terrain.y+aa){
       float az=terrain.x+atan(ray.x,-ray.y);
       float x=fract(az*.15915494309)*512.;
       int i=int(floor(x));
       float a=texelFetch(horizon,ivec3(i&511,0,0),0).r;
       float b=texelFetch(horizon,ivec3((i+1)&511,0,0),0).r;
-      float rim=mix(a,b,fract(x))*terrain.y;
+      float rim=mix(a,b,fract(x));
       float rel=ray.z/max(.01,length(ray.xy));
-      float shade=.04*cloudNoise(ray.xy*80.)+.02*cloudNoise(ray.xy*270.);
-      vec3 hill=mix(vec3(.415,.534,.575),vec3(.685,.775,.82),.25+.46*weather.x)+shade;
-      hill=mix(hill,sky,.31+.29*smoothstep(.04,.31,rim));
-      sky=mix(hill,sky,smoothstep(rim-.001,rim+.0015,rel));
+      if(rel<rim+aa){
+        // Azimuth alone stretches one noise sample vertically to the horizon.
+        vec2 p=ray.xy*70.+rel*vec2(57.,-41.);
+        float shade=.025*cloudNoise(p)+.01*cloudNoise(p*3.1);
+        vec3 hill=mix(vec3(.415,.534,.575),vec3(.685,.775,.82),.25+.46*weather.x)+shade;
+        hill=mix(hill,sky,.31+.29*smoothstep(.04,.31,rim));
+        sky=mix(hill,sky,smoothstep(rim-aa,rim+aa,rel));
+      }
     }
     return mix(vec3(.51,.586,.62),sky,smoothstep(-.037,.002,ray.z))*light.rgb;
   }
@@ -960,7 +1007,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     grid.setIndex(indices);
     grid.bytes=grid.attributes.pos.array.byteLength+grid.index.array.byteLength;
   }
-  let skyline,profile,rim;
+  let skyline,profile,rim,peak=0;
   function releaseHorizon(){
     if(skyline){skyline.dispose();skyline=null}
     if(rim){gl.deleteTexture(rim);rim=profile=null}
@@ -1041,13 +1088,46 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   function districtReach(D,sky,cosine){
     return D*2.7+Math.max(90,(1150+sky*1100)*cosine);
   }
+  // Invert the horizontal part of the actual lens, including the polar
+  // projection's local east/south axes. At a shallow tilt every screen ray
+  // travels forward. The shallowest forward component and the two outer
+  // columns bound those rays in map space, regardless of the terrain height.
+  function sight(v,a){
+    const f=v.flight,lens=f.street,weight=lens?.weight||0;
+    const focal=f.D*f.scale*Math.min(innerWidth,innerHeight)*(1-weight)+(lens?.focal||0)*weight;
+    const vs=lens?Math.sin(lens.tilt):v.s,vc=lens?Math.cos(lens.tilt):v.c;
+    const y0=f.y0*(1-weight)+innerHeight*.5*weight;
+    const sin=Math.sin(v.a),cos=Math.cos(v.a);
+    const [u,w,p,q]=a.m,det=u*q-w*p;
+    const x=a.left+a.ox,y=a.top+a.oy;
+    const dx=(p*cos-q*sin)/det,dy=(w*sin-u*cos)/det;
+    const near=vc*focal+vs*(vs<0?y0:y0-innerHeight);
+    let outside;
+    if(near>0&&f.x0>0&&f.x0<innerWidth){
+      // Distance in tile units along the most restrictive side of the
+      // wedge. Subtract the tile half-width before testing the fade skirt.
+      function edge(side,width){
+        const rx=side*near*cos-width*sin,ry=-side*near*sin-width*cos;
+        const i=u*rx+w*ry,j=p*rx+q*ry,n=Math.abs(i)+Math.abs(j);
+        return (du,dv)=>-(du*i+dv*j)/n;
+      }
+      const west=edge(1,f.x0),east=edge(-1,innerWidth-f.x0),front=edge(0,1);
+      outside=t=>{
+        const du=t.x+.5-x,dv=t.y+.5-y;
+        const margin=Math.max(front(du,dv),west(du,dv),east(du,dv))-.5;
+        return margin*ease01(near/(focal*.14));
+      };
+    }
+    const close=ease01((a.span*.93-f.D*2e7)/(a.span*.65));
+    return {focal,vs,vc,y0,sin,cos,x,y,dx,dy,outside,close};
+  }
   // Return only bottom rows completely hidden by opaque district ground.
   // Up to 700 m CityGeo.frame is a rotation times span. A disc in tile
   // space thus bounds every heading, including an off-axis camera.
   function coveredRows(v,o,scale,height){
     const f=v.flight,D=f.D*2e7;
     if(f.street||!o.districts||scale<=2100||D>700||!program||failed||!paint||landing||
-       !visible||visible.offline||!stream.demReady()||patch&&D<345)return 0;
+       !visible||visible.offline||!stream.demReady()||patch)return 0;
     const a=CityGeo.frame(f);
     if(!a||activeKey!==windowKey(a))return 0;
     const altitude=f.alt*2e7;
@@ -1096,7 +1176,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   // Both the regular descent and the explicit camera use the same local
   // horizon. Keep the world underneath until the eye and nearby streets
   // have faded in. A direct #view link has no underlying world renderer.
-  function skyAmount(v,a,now){
+  function skyAmount(v,a,now,lens){
     const f=v.flight;
     if(!main)return f.street?.weight||0;
     if(!stream.demReady()||stream.tiles.size!==9)return 0;
@@ -1110,7 +1190,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       if(fade<1){
         reach??=groundReach(v,a);
         const gap=Math.max(Math.abs(x-t.x-.5),Math.abs(y-t.y-.5))-.5;
-        ready=Math.min(ready,Math.max(fade,ease01((gap-reach-.32)/.16)));
+        lens??=sight(v,a);
+        const margin=Math.max(gap-reach,lens.outside?.(t)??-Infinity);
+        ready=Math.min(ready,Math.max(fade,ease01((margin-.32)/.16)));
         if(!ready)return 0;
         if(!fade)continue;
       }
@@ -1232,16 +1314,21 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       releaseHorizon();
       landing=null;
       if(visible?.offline)visible=null;
-      activeKey=id;since=visible||local||ahead?now-115:now;request=null;
-      if(street)gl.deleteTexture(street);
-      patch=street=null;
+      activeKey=id;since=visible||local||ahead?now-115:now;
+      // Rebase the existing world-space inset when its tile survives
+      // the window shift. Crossing a seam need not clear sharp paint.
+      if(patch&&(patch.x<left||patch.x>=left+3||patch.y<top||patch.y>=top+3)){
+        gl.deleteTexture(street);patch=street=null;
+      }
+      request=patch;
     }
     if(now-since<115){
       requestAnimationFrame(()=>{dirty=true});
       return;
     }
     if(!paint)allocate();
-    stream.update({...anchor,size,ahead:!!ahead,online});
+    const lens=ahead?null:sight(v,anchor);
+    stream.update({...anchor,size,ahead:!!ahead,online,lens});
     if(ahead){
       landing={tx:destination.tx,ty:destination.ty,left,top};
       revealAt=Infinity;visible=null;return;
@@ -1255,25 +1342,35 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // At full lens weight D stays near 25 m even in a high camera shot.
     // Widen the sharp region with eye height, using the same continuous
     // falloff on both rasters at the switch (up 6.25 m, down 4.17 m).
-    const insetReach=f.street?D+(12*f.street.height-D)*f.street.weight:D;
+    const {sin,cos,focal,vs,vc,y0}=lens;
+    const lensPose=f.street,weight=lensPose?.weight||0;
+    // At 4° tilt a 32 m eye is 459 m from the orbit target. Use actual
+    // clearance for the street handoff rather than dropping the patch
+    // as the target moves away along the horizon.
+    const altitude=lensPose?.height??f.alt*2e7;
+    const shallow=ease01((vc-.82)/.16);
+    const patchDistance=D+(Math.min(D,altitude*3)-D)*shallow;
+    const insetReach=lensPose?D+(12*lensPose.height-D)*weight:D;
     const extent=88+106*ease01((insetReach-75)/42);
-    if(D<245){
+    if(patchDistance<245){
       // Resolve 14 cm lane paint with the same texture budget. Hysteresis
       // prevents repeated raster jobs while zooming at the boundary.
       const width=insetReach<(request?.width===88?75:50)?88:194;
-      const aim=(1-(f.street?.weight||0))*ease01((D-50)/75)*ease01(v.c/.4)*.85;
+      // Keep the eye on the sharp plateau when walking. Above a road,
+      // move past the invisible foreground towards the first ground rays.
+      const forward=Math.min(width,extent)*(.245+.19*shallow*ease01((altitude-8)/24))*ease01(vc/.72);
       const step=width/(1024*span);
       function snap(t){
         const tile=Math.floor(t);
         // The shader uses floor on a float32 coordinate in [0,3].
         return tile+Math.min(Math.round((t-tile)/step)*step,1-1.e-6);
       }
-      const px=snap(left+ox+(x-left-ox)*aim),py=snap(top+oy+(y-top-oy)*aim);
+      const px=snap(lens.x+lens.dx*forward),py=snap(lens.y+lens.dy*forward);
       if(request?.width!==width||Math.floor(request.x)!==Math.floor(px)||Math.floor(request.y)!==Math.floor(py)||
          Math.hypot(request.x-px,request.y-py)*span>extent*.24){
         if(stream.refine(px,py,width))request={x:px,y:py,width};
       }
-    }else if(D>390){
+    }else if(patchDistance>390){
       if(street)gl.deleteTexture(street);
       street=patch=request=null;
     }
@@ -1293,22 +1390,17 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(patch){
       const grow=patch.expand===undefined?1:ease01((now-patch.expand)/160);
       gl.uniform1f(u.insetScale,Math.max(1,patch.width/(88+(extent-88)*grow)));
-      gl.uniform4f(u.inset,patch.x-left,patch.y-top,patch.span/patch.width,ease01((now-patch.born)/230)*ease01((345-D)/134));
+      gl.uniform4f(u.inset,patch.x-left,patch.y-top,patch.span/patch.width,ease01((now-patch.born)/230)*ease01((345-patchDistance)/134));
     }
     else gl.uniform4f(u.inset,0,0,0,0);
-    const lensPose=f.street;
-    const weight=lensPose?.weight||0;
-    const focal=f.D*f.scale*Math.min(innerWidth,innerHeight)*(1-weight)+(lensPose?.focal||0)*weight;
-    const vs=lensPose?Math.sin(lensPose.tilt):v.s,vc=lensPose?Math.cos(lensPose.tilt):v.c;
-    const y0=f.y0*(1-weight)+innerHeight*.5*weight;
-
-    const fadeSky=skyAmount(v,anchor,now);
-    visible.weather=lensPose||fadeSky?meteo.cloudAt(...CityGeo.geo(left+ox,top+oy),time):null;
+    const fadeSky=skyAmount(v,anchor,now,lens);
+    const observer=lensPose||fadeSky?CityGeo.geo(left+ox,top+oy):null;
+    visible.weather=observer?meteo.cloudAt(...observer,time):null;
     if(!lensPose&&(skyline||rim))releaseHorizon();
     const cover=o.clouds?(o.clouds+fadeSky*((visible.weather?.cloud??o.clouds)-o.clouds))/100:0;
     function expose(loc){
       gl.uniform4f(loc.lens,2*focal/innerWidth,2*focal/innerHeight,2*f.x0/innerWidth-1,1-2*y0/innerHeight);
-      gl.uniform4f(loc.basis,Math.cos(v.a),-Math.sin(v.a),vs,vc);
+      gl.uniform4f(loc.basis,cos,-sin,vs,vc);
       gl.uniform4f(loc.weather,cover,o.shading?alt:1,(o.airtime||0)*.002,fadeSky);
       gl.uniform4f(loc.light,b*(.183+.817*day),b*(.245+.755*day),b*(.365+.635*day),span);
     }
@@ -1323,14 +1415,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     }
     // The local horizon depends on clearance. A mountain street can
     // sit kilometres above sea level with the eye just above its paving.
-    const altitude=lensPose?.height??f.alt*2e7;
     const eyeHeight=altitude+rise(ox,oy);
     gl.uniform1f(u.aerial,ease01((altitude-550)/2650));
     gl.uniform4f(u.eye,ox,oy,eyeHeight,level);gl.uniformMatrix2fv(u.frame,false,m);
     if(fadeSky>0){
       gl.useProgram(skyProgram);expose(skyU);
       if(lensPose)skyline??=createSkyline(()=>{dirty=true});
-      const line=level>.99?skyline?.sample(...CityGeo.geo(left+ox,top+oy),eyeHeight):null;
+      const line=level>.99?skyline?.sample(...observer,altitude):null;
       gl.uniform4f(skyU.catalog,1/gl.drawingBufferWidth,1/gl.drawingBufferHeight,o.catalog?.amount||0,o.catalog?.exposure||0);
       gl.uniform1i(skyU.starMap,5);
       gl.activeTexture(gl.TEXTURE7);
@@ -1343,11 +1434,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         }
         gl.bindTexture(target,rim);
         gl.texSubImage3D(target,0,0,0,0,512,1,1,gl.RED,gl.FLOAT,line);
+        peak=0;
+        for(let i=0;i<line.length;i++)peak=Math.max(peak,line[i]);
         profile=line;
       }
       visible.horizon=!!line;
       gl.bindTexture(target,rim||height);gl.uniform1i(skyU.horizon,7);
-      gl.uniform2f(skyU.terrain,Math.atan2(f.tx,f.ty),line?1:0);
+      gl.uniform2f(skyU.terrain,Math.atan2(f.tx,f.ty),line?peak:0);
       renderMapMesh(gl,triangle,materials.get(skyProgram));gl.useProgram(program);
     }
     // The mask may be reused across frames, but never across the tree cut-off.
@@ -1377,7 +1470,6 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const material=materials.get(program);
     let changing=stream.demReady()&&now-demBorn<450||patch&&now-patch.born<250;
     const list=[];
-    const sin=Math.sin(v.a),cos=Math.cos(v.a);
     // Test each clip plane against the full relief and building prism.
     // Walls sink 1.6 m into the ground. Buffered roofs are clipped to tile
     // UVs in the fragment shader, and shadows already have a separate pass.
@@ -1391,9 +1483,14 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       const back=-up*vs-depth*vc,z=up*vc-depth*vs;
       const x=rightU*side+backU*back,y=rightV*side+backV*back;
       const pad=Math.abs(back)+Math.abs(side)*focal;
-      const limit=(z>0?groundTop:floor)*z;
-      return (u,v,x0,y0,x1,y1,h,margin)=>
-        (u+(x>0?x1:x0))*x+(v+(y>0?y1:y0))*y+Math.max(0,z)*h+limit+margin*pad>=0;
+      const limit=(z>0?groundTop:floor)*z,height=Math.max(0,z);
+      const test=(u,v,x0,y0,x1,y1,h,margin)=>
+        (u+(x>0?x1:x0))*x+(v+(y>0?y1:y0))*y+height*h+limit+margin*pad>=0;
+      // When looking down, a complete tile can fit inside the lens.
+      // Check the opposite corner once before walking thousands of boxes.
+      const low=(z>0?floor:groundTop)*z+Math.min(x,0)+Math.min(y,0);
+      test.contains=(u,v,h)=>u*x+v*y+low+(z<0?z*h:0)>=0;
+      return test;
     }
     const leftPlane=plane(1,0,f.x0),rightPlane=plane(-1,0,innerWidth-f.x0);
     const bottomPlane=plane(0,focal,innerHeight-y0),topPlane=plane(0,-focal,y0);
@@ -1407,6 +1504,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     }
     function renderBlocks(t,g){
       const {bounds,step}=g.groups3D,u=t.x-left-ox,v=t.y-top-oy;
+      const h=t.counts.tallest;
+      if(leftPlane.contains(u,v,h)&&rightPlane.contains(u,v,h)&&
+         bottomPlane.contains(u,v,h)&&topPlane.contains(u,v,h))return renderMapMesh(gl,g,material);
       let runs=0;
       if(starts.length<bounds.length/5){
         starts=new Int32Array(bounds.length/5);
@@ -1417,11 +1517,29 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         const n=Math.min(step,g.drawRange.count-j);
         if(runs&&starts[runs-1]+counts[runs-1]===j)counts[runs-1]+=n;
         else{
-          // Three.js emulates a batch with individual draws on some
-          // phones. Bound that cost even for scattered footprints.
-          if(!multiDraw&&runs===8)return renderMapMesh(gl,g,material);
           starts[runs]=j;counts[runs++]=n;
         }
+      }
+      if(!multiDraw&&runs>8){
+        // Three falls back to one draw per range. Keep the seven largest
+        // occluded gaps; merge across smaller gaps in original triangle
+        // order. A ninth visible facade used to submit the entire tile.
+        let kept=1;
+        for(let i=1;i<runs;i++){
+          if(kept===8){
+            let join=7,gap=starts[i]-starts[7]-counts[7];
+            for(let j=0;j<7;j++){
+              const d=starts[j+1]-starts[j]-counts[j];
+              if(d<gap){join=j;gap=d}
+            }
+            if(join===7){counts[7]=starts[i]+counts[i]-starts[7];continue}
+            counts[join]+=gap+counts[join+1];
+            for(let j=join+1;j<7;j++){starts[j]=starts[j+1];counts[j]=counts[j+1]}
+            kept--;
+          }
+          starts[kept]=starts[i];counts[kept++]=counts[i];
+        }
+        runs=kept;
       }
       if(runs===1&&counts[0]===g.drawRange.count)renderMapMesh(gl,g,material);
       else if(runs)renderMapBatch(gl,g,material,starts,counts,runs);

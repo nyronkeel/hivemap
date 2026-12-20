@@ -41,6 +41,7 @@ function groundCache(gl,redraw){
     }catch(error){
       if(texture)gl.deleteTexture(texture);
       layer.failed=performance.now();
+      redraw();
       console.warn('Could not load texture '+name,error);
     }finally{
       bitmap?.close?.();

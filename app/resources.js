@@ -103,7 +103,7 @@ async function loadImage(src,w,aspect=.5,cache,signal){
       // Avoid routing megabytes of base64 through a URL parser on each
       // reload of the outer relief. Decode the identical bytes in place.
       const comma=src.indexOf(',');
-      if(cache?.has(src))data=cache.get(src);
+      if(cache?.has(src))data=await cache.get(src);
       else if(Uint8Array.fromBase64&&src.startsWith('data:image/')&&comma>0&&src.slice(comma-7,comma)===';base64'){
         data=new Blob([Uint8Array.fromBase64(src.slice(comma+1))],{type:src.slice(5,comma-7)});
       }else if(src.startsWith('data:')&&location.protocol==='file:'){
@@ -191,6 +191,20 @@ async function loadSurfaceImages(small,webgl=true){
   function source(k){
     if(typeof textures==='undefined')return surfacePath(k);
     return k==='realms'?reliefData:(textures[k]??chartTextures[k]);
+  }
+  // Keep the network busy even when driver setup stalls bitmap decoding.
+  // Request only the selected source set. CPU recovery shares in-flight bytes.
+  if(cache&&typeof textures==='undefined'&&typeof createImageBitmap==='function'){
+    for(const k of queue){
+      const src=surfacePath(k);
+      if(cache.has(src))continue;
+      const bytes=fetch(src).then(r=>{
+        if(!r.ok)throw Error('HTTP '+r.status);
+        return r.blob();
+      });
+      cache.set(src,bytes);
+      bytes.catch(()=>{if(cache.get(src)===bytes)cache.delete(src)});
+    }
   }
   // Bound parallel decoding to avoid allocating multiple full-size bitmaps
   // while the driver links programs and the geometry worker is running.

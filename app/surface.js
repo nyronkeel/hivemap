@@ -92,6 +92,9 @@ async function createSurface(canvas, loadingImages, compact=false) {
   // Query hardware limits before submitting any long-running shader jobs.
   const regionSize=basinRegionSize(gl);
   const linearGrid=!compact&&!!gl.getExtension('OES_texture_float_linear');
+  // Query this before the first link. A late capability check can stall
+  // even a driver with KHR_parallel_shader_compile.
+  gl.getExtension('WEBGL_multi_draw');
   const shaders=createShaderBatch(gl);
   const earthPass=shaders.begin('earth'),{shader}=earthPass;
   const projectionGLSL=`
@@ -170,7 +173,14 @@ async function createSurface(canvas, loadingImages, compact=false) {
     uniform sampler2D dayMap, lightMap, urbanMap, landMap, realms, iceMap, overview, mosaic;
     ${terrainMaterials}
     uniform highp sampler2D projectionMap;
-    uniform vec4 camera, frustum, patchInfo, catalog;
+    uniform vec4 camera, terrainLens, patchInfo, catalog;
+    #ifdef SURVEY_PASS
+      // At map scale <= 4, relief, local haze and cloud volume are zero.
+      // Let the driver remove unreachable terrain and raymarch branches.
+      #define frustum vec4(0.,0.,0.,terrainLens.w)
+    #else
+      #define frustum terrainLens
+    #endif
     uniform vec2 centerPx;
     uniform vec4 solarFoot;
     flat in highp float eyeRipple;
@@ -570,7 +580,10 @@ async function createSurface(canvas, loadingImages, compact=false) {
       #else
           if(frustum.y>.001){
             vec2 dx=vec2(.000043,0.);
-            vec3 N=normalize(vec3(hills(xy-dx)-hills(xy+dx),hills(xy-dx.yx)-hills(xy+dx.yx),2.*dx.x));
+            vec4 h=vec4(0.);
+            vec2 offsets[4]=vec2[4](-dx,dx,-dx.yx,dx.yx);
+            for(int i=0;i<min(4,terrainSteps);++i)h[i]=hills(xy+offsets[i]);
+            vec3 N=normalize(vec3(h.x-h.y,h.z-h.w,2.*dx.x));
             float grain=fbm(xy*8300.+2.*fbm(xy*540.))-.5;
             float scree=textureLod(ridgeMap,xy*271.+grain*.014,0.).r-.5;
             float strata=textureLod(iceMap,foldUV(xy*vec2(14.,19.)+.023*grain),0.).r;
@@ -822,7 +835,10 @@ async function createSurface(canvas, loadingImages, compact=false) {
         float sand=smoothstep(.055,.175,surface.r-surface.b);
         surface=mix(surface,regionalDetail(surface,p/world.x,density,hitHeight/frustum.x,snow,sand),land);
       }
-      surface=settlement(surface,physical,density,land,direction.xy*(rayT*METRES));
+      #ifndef SURVEY_PASS
+        // The urban mask starts at scale 32, well outside the overview.
+        surface=settlement(surface,physical,density,land,direction.xy*(rayT*METRES));
+      #endif
       // Snow and exposed blue crevasses, shaded independently of the day texture.
       float ice=(1.-world.w)*smoothstep(.72,.93,r)*smoothstep(.25,.72,albedo.r);
       if(world.w<.5&&r>.76) {
@@ -953,46 +969,32 @@ async function createSurface(canvas, loadingImages, compact=false) {
       color=vec4(result,sky?eye.w:mix(fade,1.,1.-smoothstep(1.05,1.112,r/world.x)));
     }`;
   shader(gl.VERTEX_SHADER,vertex);
-  // Compile the actual flight programs before accepting camera input.
-  // Some drivers stall every GL command while a new program links, even
-  // with KHR_parallel_shader_compile. At zero gain traceHeight exits early.
-  shader(gl.FRAGMENT_SHADER,fragment);
+  function variant(define){
+    return define?fragment.replace('#version 300 es','#version 300 es\n#define '+define):fragment;
+  }
+  shader(gl.FRAGMENT_SHADER,variant('SURVEY_PASS'));
   const {program}=earthPass;
-  const flight=shaders.begin('flight');
-  flight.shader(gl.VERTEX_SHADER,vertex);
-  flight.shader(gl.FRAGMENT_SHADER,fragment.replace('#version 300 es','#version 300 es\n#define TRANSIT_PASS'));
-  const closeBatch=createShaderBatch(gl),close=closeProgram(closeBatch);
-  function closeProgram(batch){
-    const job=batch.begin('ground');
+  function terrainProgram(batch,name){
+    const job=batch.begin(name);
     job.shader(gl.VERTEX_SHADER,vertex);
-    job.shader(gl.FRAGMENT_SHADER,fragment.replace('#version 300 es','#version 300 es\n#define GROUND_PASS'));
+    job.shader(gl.FRAGMENT_SHADER,variant(name==='ground'?'GROUND_PASS':name==='flight'?'TRANSIT_PASS':''));
     return job.program;
   }
-  const hulls=vesselProgram(gl,closeBatch);
   function readHive(){
     return Promise.allSettled([hiveImage('hive',small?1024:2048),hiveImage('basin',2048),
       hiveImage('ledge',small?512:1024)]);
   }
   const small=compact||innerWidth<700||navigator.deviceMemory<=4;
   draw.compact=compact;
-  // Prepare shaders and geometry now, but don't decode another set of
-  // full-resolution images until the base uploads release their bitmaps.
   let caps,cavern,basins,mist,ocean,neighbours,linked,retryTimer=0,retried=false;
   const skyPoints=createSkyPoints(gl,program,shaders);
-  // Compile before the first gesture, even on a narrow screen. A driver
-  // may otherwise block all drawing while linking the cavern programs.
-  // Keep the compact recovery path and the mobile mesh budget separate.
   const prepared={pending:true,regionSize};
-  if(location.hash==='#hive'||o.hive&&o.outer&&!compact){
-    warmHive(!small||location.hash==='#hive');
-  }
+  if(location.hash==='#hive')warmHive(true);
   const chartCaps=createChartCaps(gl,program,shaders);
   const lightsInCell=createCellLights(gl,program,shaders);
-  // Submit the city shaders alongside the map programs. A late link
-  // stalls GL for hundreds of milliseconds on some integrated GPUs.
   const updateSea=seaBands(gl);
   const districts=createDistricts(gl,program,()=>fleet,updateSea);
-  if(o.districts)districts.warm();
+  let cityStarted=false;
   let dayTexture,urbanTexture,realmsTexture,catalogTexture,catalogRevision,catalogWidth,catalogHeight,stopped=false;
   const uniform = key => gl.getUniformLocation(program, key);
   const keys = ['day','elevation','lights','urban','land','realms','ice'];
@@ -1051,9 +1053,8 @@ async function createSurface(canvas, loadingImages, compact=false) {
     }
     return images;
   }
-  const [images,{noise:noiseField,offsets,encoded},closeReady]=await Promise.all([
+  const [images,{noise:noiseField,offsets,encoded}]=await Promise.all([
     Promise.resolve(loadingImages).then(uploadBase),prepareFields(linearGrid),
-    closeBatch.ready().then(()=>true,error=>{console.warn(tr("Close-up view unavailable"),error);return false}),
     shaders.ready()
   ]).catch(error=>{stopped=true;throw error});
   gl.useProgram(program);
@@ -1062,14 +1063,14 @@ async function createSurface(canvas, loadingImages, compact=false) {
     const loc=k=>gl.getUniformLocation(p,k);
     gl.uniform1i(loc('terrainSteps'),84);
     return {p,terrainQuality:loc('terrainQuality'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight'].map(loc),
-      cameraLoc:loc('camera'),frustumLoc:loc('frustum'),centerLoc:loc('centerPx'),catalogLoc:loc('catalog'),
+      cameraLoc:loc('camera'),frustumLoc:loc('terrainLens'),centerLoc:loc('centerPx'),catalogLoc:loc('catalog'),
       homesLoc:loc('homeSources[0]'),strengthLoc:loc('homeStrength'),
       fieldLoc:loc('groundFrame'),detailLoc:loc('groundDetail'),swell:loc('swell'),waterTap:loc('waterTap'),met:loc('met'),
       urbanFrame:loc('urbanFrame'),blocks:loc('blocks[0]'),demOrigin:loc('demOrigin'),demCeilings:loc('demCeilings'),patchLoc:loc('patchInfo'),coast:loc('coastAxes')};
   }
   const mainUniforms=viewUniforms(program),demWindow=new Float32Array(3),axes=new Float32Array(8);
   const blockGrid=new Float32Array(20);
-  let local,fleet;
+  let local,fleet,transit,detail,close,lastAtlas;
   function setup(p){
     gl.useProgram(p);
     const samplers=[...names,'overview','mosaic','projectionMap','profileMap','windMap',
@@ -1077,14 +1078,38 @@ async function createSurface(canvas, loadingImages, compact=false) {
     samplers.forEach((name,i)=>gl.uniform1i(gl.getUniformLocation(p,name),i));
     return {p,uniforms:viewUniforms(p)};
   }
-  if(closeReady){
-    local=setup(close);
-    fleet=createFleet(gl,hulls);
-    local.tracks=gl.getUniformLocation(close,"tracks[0]");
-    gl.uniform1i(gl.getUniformLocation(close,'seaMap'),2);
+  // Some drivers serialize every GL command behind a pending link. Only
+  // request the next range when the camera actually approaches it.
+  const started=new Set();
+  const failedPasses=new Set();
+  async function requestPass(name){
+    if(started.has(name)||gl.isContextLost())return;
+    started.add(name);
+    try{
+      const batch=createShaderBatch(gl),p=terrainProgram(batch,name);
+      const hulls=name==='ground'?vesselProgram(gl,batch):null;
+      await batch.ready();
+      if(gl.isContextLost())return;
+      try{
+        const pass=setup(p);
+        if(name==='ground'){
+          fleet=createFleet(gl,hulls);
+          if(lastAtlas)fleet.setAtlas(lastAtlas);
+          pass.tracks=gl.getUniformLocation(p,'tracks[0]');
+          gl.uniform1i(gl.getUniformLocation(p,'seaMap'),2);
+          close=p;local=pass;
+        }else if(name==='flight')transit=pass;
+        else detail=pass;
+        history.clear();
+        dirty=true;
+      }finally{gl.useProgram(program)}
+    }catch(error){
+      if(gl.isContextLost())return;
+      failedPasses.add(name);
+      console.warn(tr("Close-up view unavailable"),error);
+      dirty=true;
+    }
   }
-  const transit=setup(flight.program);
-  gl.useProgram(program);
   const fieldCache=groundCache(gl,()=>{dirty=true});
   const meadow=createMeadow(gl,program);
   const antialias=createAntialias(gl,program,()=>{dirty=true});
@@ -1114,6 +1139,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
   const history=hiveHistory();
   draw.hiveStats=history.stats;
   draw.setAtlas=(img,v,region)=>{
+    lastAtlas=img;
     fleet?.setAtlas(img);
     history.clear();
     if(v){
@@ -1340,6 +1366,10 @@ async function createSurface(canvas, loadingImages, compact=false) {
     const probe=draw.probe;
     probe?.poll();
     const scale=o.atlas?v.flight.scale:0;
+    if(scale>512){
+      requestPass('ground');
+      if(o.districts&&!cityStarted){cityStarted=true;districts.warm()}
+    }
     if(o.streetOnly){
       history.clear();
       // The street pass owns the horizon. Never trace the same street
@@ -1387,6 +1417,13 @@ async function createSurface(canvas, loadingImages, compact=false) {
     const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
     const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4):0;
+    const lens=v.flight.scale;
+    // A deep link can skip the middle distance entirely. Only prepare
+    // terrain there if the local texture or its shader cannot be used.
+    if(lens>2&&(scale<3000||failedPasses.has('ground')||!fields[0].texture&&Number.isFinite(fields[0].failed))){
+      const next=lens<=4||transitPass?'flight':'detail';
+      requestPass(failedPasses.has(next)?(next==='flight'?'detail':'flight'):next);
+    }
     const cityMask=urbanCoverage(gl,urbanTexture,v.flight,o);
     if(cityMask[3]>0)CityGeo.blockFrame(blockGrid,v.flight);
     terrainCeilings(ceilings,highDEM,demWindow,v,o);
@@ -1446,8 +1483,9 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.uniform4f(pass.uniforms.patchLoc,patch[0],patch[1],patch[2]*OUTER_RATIO,patch[3]);
     }
     if(mix<1){
-      if(transitPass){
-        use(transit);renderSurface(transit.uniforms);gl.useProgram(program);
+      const pass=lens>4&&(transitPass?transit||detail:detail||transit);
+      if(pass){
+        use(pass);renderSurface(pass.uniforms);gl.useProgram(program);
       }else renderSurface(mainUniforms);
     }
     const stems=(!districts.current()||!districts.stats().buildings)&&meadow.visible(v.flight,fields);
