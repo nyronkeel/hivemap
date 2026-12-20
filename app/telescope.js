@@ -3,7 +3,7 @@ const Telescope=(()=>{
   let dialog,field,lens,chart,choice,zoom,wave,focus,current,glowPass;
   let ratio=1,cx=0,cy=0,room=0,diam=0,scale=0,playingLight=true,elapsedLight=0;
   let yaw=0,pitch=0;
-  let pending=0,stamp=0,lastFrame=0,refresh=true,pressed=null,heldAt=0;
+  let pending=0,stamp=0,lastFrame=0,refresh=true,pressed=null,heldAt=0,aligned=false;
   const visible=[],touches=new Map();
   const active=()=>!!dialog?.open;
   const own=id=>document.getElementById(id);
@@ -27,6 +27,10 @@ const Telescope=(()=>{
     const dms=v=>Math.floor(v)+'° '+fmt(Math.floor((v%1)*60))+'′';
     own('starInfo').textContent='HIP '+p.hip+'   ·   '+p.mag.toFixed(2).replace('.',HiveI18n.decimal)+'ᵐ\n'+
       fmt(Math.floor(ra))+'ʰ '+fmt(Math.floor((ra%1)*60))+'ᵐ   '+(p.dec<0?'−':'+')+dms(degree)+'   ·   J2000';
+    if(gpu){
+      aligned=false;
+      Lookout.follow(current,scale);
+    }
     refresh=true;
   }
   function layout(){
@@ -36,8 +40,8 @@ const Telescope=(()=>{
     chart.setTransform(ratio,0,0,ratio,0,0);
     const bottom=dialog.querySelector('.scopeDock').getBoundingClientRect().top;
     const top=innerWidth<650?own('starInfo').getBoundingClientRect().bottom+5:Math.min(70,innerHeight*.08);
-    cx=innerWidth/2;cy=(bottom+top)*.5;
-    room=Math.max(100,Math.min(innerWidth-14,bottom-top));
+    cx=innerWidth/2;cy=gpu?innerHeight*.5:(bottom+top)*.5;
+    room=Math.max(100,Math.min(innerWidth-14,2*(cy-top),2*(bottom-cy)));
     lens.style.left=cx+'px';lens.style.top=cy+'px';refresh=true;
   }
   function drawChart(){
@@ -45,11 +49,15 @@ const Telescope=(()=>{
     const k=2**(scale/8.5),d=Math.min(w,h)*.57*k;
     const strength=1-ease01((scale-36)/33);
     c.clearRect(0,0,w,h);
-    const back=c.createRadialGradient(cx,cy,0,cx,cy,Math.max(w,h)*.68);
-    back.addColorStop(0,scale>54?'#000103':'#091728');back.addColorStop(1,'#010308');
-    c.fillStyle=back;c.fillRect(0,0,w,h);
+    // Only the software fallback needs its own projection. With WebGL the
+    // selected object and every other star already share the map frustum.
+    if(!gpu){
+      const back=c.createRadialGradient(cx,cy,0,cx,cy,Math.max(w,h)*.68);
+      back.addColorStop(0,scale>54?'#000103':'#091728');back.addColorStop(1,'#010308');
+      c.fillStyle=back;c.fillRect(0,0,w,h);
+    }
     visible.length=0;
-    if(strength>0){
+    if(!gpu&&strength>0){
       const xy=new Map();
       for(const p of Starlight.points){
         const pos=Starlight.aim(p,current);if(!pos)continue;
@@ -75,7 +83,8 @@ const Telescope=(()=>{
     }
     diam=Math.max(7,room*Math.min(1.13,2**((scale-90)/12)));
     lens.style.width=lens.style.height=diam+'px';
-    lens.hidden=scale<21;
+    lens.hidden=scale<21||!aligned;
+    if(!aligned){refresh=false;return}
     if(glowPass&&!lens.hidden){
       // Do not ray march a full lens for a pinprick on the star chart.
       // Consider the requested zoom too, so a flight allocates only once.
@@ -113,16 +122,20 @@ const Telescope=(()=>{
   function frame(now){
     if(!active())return;
     pending=requestAnimationFrame(frame);
-    if(document.hidden){stamp=now;return}
+    if(!ready||document.hidden){stamp=now;return}
     if(now-lastFrame<31&&!refresh)return;
     const dt=Math.min(.12,(now-stamp)/1000);
     stamp=now;lastFrame=now;
     // The ripple slider controls the water only. The gas keeps pulsating
     // in still water unless the user pauses the light itself.
     if(playingLight)elapsedLight+=dt;
-    const diff=+zoom.value-scale;
+    const locked=!gpu||Lookout.acquired();
+    if(aligned!==locked){aligned=locked;refresh=true}
+    const target=aligned?+zoom.value:0;
+    const diff=target-scale;
     if(Math.abs(diff)>.01){
-      scale=reduced||Math.abs(diff)<.25?+zoom.value:scale+diff*(1-Math.exp(-dt*7.5));refresh=true;
+      scale=reduced||Math.abs(diff)<.25?target:scale+diff*(1-Math.exp(-dt*7.5));refresh=true;
+      if(gpu)Lookout.follow(current,scale);
     }
     const redraw=refresh;
     if(refresh)drawChart();
@@ -143,8 +156,8 @@ const Telescope=(()=>{
   function open(point=Starlight.points[0]){
     if(!ready||active())return;
     if(activePanel())closePanel(false);
-    dialog.showModal();identify(point);
-    zoom.value=90;scale=reduced?90:4;stamp=performance.now();lastFrame=0;
+    zoom.value=90;scale=gpu?0:reduced?90:4;stamp=performance.now();lastFrame=0;
+    identify(point);dialog.showModal();
     elapsedLight=elapsed;playLight(!reduced);
     lens.width=lens.height=innerWidth<650?288:384;
     delete lens.dataset.drawn;
@@ -156,6 +169,7 @@ const Telescope=(()=>{
     zoom.value=clamp(n,0,100);parameters()}
   function save(){
     const out=layer(field.width,field.height);
+    if(gpu)Lookout.capture(out);
     out.drawImage(field,0,0);
     if(!lens.hidden){
       out.globalCompositeOperation='screen';
@@ -212,7 +226,7 @@ const Telescope=(()=>{
       touches.delete(e.pointerId);
       if(!pressed||Math.hypot(e.clientX-pressed[0],e.clientY-pressed[1])>9)return;
       let target,best=e.pointerType==='touch'?23:14;
-      for(const {p,x,y} of visible){
+      for(const {p,x,y} of gpu?Lookout.visible:visible){
         const d=Math.hypot(x-e.clientX,y-e.clientY);
         if(d<best){target=p;best=d}
       }
@@ -234,6 +248,7 @@ const Telescope=(()=>{
       e.preventDefault();
     };
     dialog.onclose=()=>{
+      Lookout.releaseScope();
       Lookout.selectStar(current);
       cancelAnimationFrame(pending);touches.clear();pressed=null;
       field.width=field.height=1;glowPass?.release();glowPass=null;dirty=true;
@@ -241,5 +256,11 @@ const Telescope=(()=>{
     window.addEventListener('resize',()=>{if(active())layout()});
     dialog.addEventListener('wheel',e=>{if(e.target===field)e.preventDefault()},{passive:false});
   }
-  return {active,bind,open:p=>{heldAt=performance.now();open(p)}};
+  function recover(){
+    if(!active())return;
+    aligned=false;
+    if(gpu)Lookout.follow(current,scale);
+    layout();
+  }
+  return {active,bind,recover,open:p=>{heldAt=performance.now();open(p)}};
 })();

@@ -21,6 +21,7 @@ function createOcean(gl,main,batch){
   sea.shader(gl.FRAGMENT_SHADER,`#version 300 es
     ${uniforms}
     ${waterGLSL}
+    ${hiveSurfGLSL}
     uniform sampler2D scene,ice,grain;
     uniform highp sampler3D waves;
     out vec4 color;
@@ -58,8 +59,12 @@ function createOcean(gl,main,batch){
       float d=textureLod(depthMap,uv,0.).r;
       vec3 hit=d<1.?hiveHit(pixel,d,frame.xyz,eye.zw):
                    vec3(hivePlane(pixel,0.,frame.xyz,eye.zw),0.);
-      float path=(min(eyeZ,sea.x)-hit.z)/toEye.z;
-      if(path<=0.)return;
+      float gap=min(eyeZ,sea.x)-hit.z;
+      // Only a narrow strip of exposed cliff receives spray. The solid
+      // wall still supplies both the silhouette and all depth occlusion.
+      bool bank=film>0.&&swell.w*swell.y>0.&&gap>-.14&&gap<.44&&length(hit.xy)>7.1;
+      if(gap<=0.&&!bank)return;
+      float path=max(0.,gap)/toEye.z;
       // Keep every wave and ice floe pinned to the water plane until the
       // eye crosses it. Only the strength fades, never the texture position.
       bool above=eyeZ>=sea.x;
@@ -74,14 +79,40 @@ function createOcean(gl,main,batch){
       vec3 base=original.rgb;
       float axial=q.y*eye.w+(above?sea.x:hit.z)*eye.z;
       float pitch=frame.z/max(.04,1.-(axial-lens.w)*frame.z*lens.z);
-      vec4 w=waveField(p,pitch*toEye.z,.57-.17*smoothstep(7.4,9.1,r));
-      // Weak focusing on the submerged ice and the exterior of each dome.
-      base+=vec3(.025,.12,.17)*w.w*w.w*amount*exp2(-.39*path)*smoothstep(.0,.45,abs(eyeZ-sea.x));
+      float footprint=1./max(4.,pitch*toEye.z);
+      float wallFoam=0.;
+      if(bank){
+        // A high dome is shallow too. Check just beyond the contact
+        // for an actual cliff rising out of the water before adding surf.
+        vec2 probe=hit.xy*(1.+.42/length(hit.xy));
+        vec2 px=frame.xy+frame.z*vec2(probe.x,probe.y*eye.z-sea.x*eye.w);
+        vec4 clip=hiveClip(px,probe.y*eye.w+sea.x*eye.z,size,frame.z);
+        vec2 st=clamp(.5+.5*clip.xy/max(.04,clip.w),0.,1.);
+        float sampleDepth=textureLod(depthMap,st,0.).r;
+        float z=sampleDepth<1.?hiveHit(vec2(st.x,1.-st.y)*size,sampleDepth,frame.xyz,eye.zw).z:0.;
+        // Even a fully inflated shell stays at least .02 below the film.
+        float wall=mix(1.,smoothstep(.0,.11,z-sea.x),smoothstep(.0,.02,gap));
+        vec2 rock=mat2(eye.x,-eye.y,eye.y,eye.x)*hit.xy;
+        float grainLod=max(0.,log2(float(textureSize(grain,0).x)*.6*footprint));
+        float grit=textureLod(grain,.60*rock+vec2(.042,.017)*swell.x,grainLod).r;
+        float width=.28+.12*min(1.3,swell.y);
+        wallFoam=wall*hiveSurf(gap/width,rock*1.35,grit,.21/footprint);
+        wallFoam*=smoothstep(-.14,.0,gap)*smoothstep(7.10,7.31,length(hit.xy));
+        if(gap<=0.){
+          color.rgb=mix(base,vec3(.78,.93,.97),wallFoam*film*amount);
+          return;
+        }
+      }
+      vec4 w=waveField(p*1.22,pitch*toEye.z/1.22,.91-.12*smoothstep(7.4,9.1,r));
+      w+=waterImpact(p,footprint)*film;
+      // Bright, narrow caustics on the submerged ice and dome roofs.
+      float focus=w.w*w.w+smoothstep(.16,.52,w.w)*.28;
+      vec3 caustic=vec3(.055,.24,.31)*focus*amount*exp2(-.39*path)*smoothstep(.0,.45,abs(eyeZ-sea.x));
+      base+=caustic;
       if(film>0.){
         float t=frame.w*.014;
         // The ocean is a perspective plane. Its projected texel density
         // falls at the far wall and again when the ray grazes the film.
-        float footprint=1./max(4.,pitch*toEye.z);
         float grainSpan=float(textureSize(grain,0).x)*footprint;
         float windSpan=float(textureSize(waves,0).x)*footprint;
         vec3 a=textureLod(waves,vec3(p*.119,t*.41),0.).rgb;
@@ -92,13 +123,13 @@ function createOcean(gl,main,batch){
         n+=swell.y*vec2(.22,-.14)*(chop-.37);
         float edge=smoothstep(.0,.20,path);
         vec2 slope=mat2(eye.xy,-eye.y,eye.x)*n;
-        vec2 offset=pitch*min(2.,path)*.014*slope/size;
+        vec2 offset=pitch*min(2.,path)*.037*slope/size;
         // Reject displacements onto dry rock and soften depth discontinuities.
         float other=textureLod(depthMap,uv+offset,0.).r;
         vec2 displaced=pixel+offset*vec2(size.x,-size.y);
         float otherZ=other<1.?hiveHit(displaced,other,frame.xyz,eye.zw).z:0.;
         float valid=smoothstep(.0,.14,sea.x-otherZ)*(1.-smoothstep(.095,.52,abs(hit.z-otherZ)));
-        vec3 bent=mix(base,textureLod(scene,uv+offset,0.).rgb,valid);
+        vec3 bent=mix(original.rgb,textureLod(scene,uv+offset,0.).rgb,valid)+caustic;
         vec2 normal=slope*vec2(.75,1.);
         float facing=clamp(dot(normalize(vec3(.48*normal,1.)),toEye),0.,1.);
         float graze=1.-facing,g2=graze*graze;
@@ -115,10 +146,11 @@ function createOcean(gl,main,batch){
         vec3 reflection=mix(vec3(.37,.65,.82),textureLod(scene,sampleUV,0.).rgb,reflected);
         float sun=dot(normal-vec2(-.16,.31),normal-vec2(-.16,.31));
         float gleam=exp2(-.20*dot(p+vec2(3.3,3.6),p+vec2(3.3,3.6)));
-        float glint=swell.z*(.044+.45*gleam)*(exp2(-sun*14.)*.135+exp2(-sun*156.)*.38);
+        float glint=swell.z*(.12+.41*gleam)*(exp2(-sun*14.)*.135+exp2(-sun*156.)*.38);
         vec3 surface=mix(bent,reflection,fresnel+.023)+glint*vec3(.88,.96,1.);
         surface+=vec3(.016,.09,.11)*exp2(-path*3.);
-        float foam=w.z*(.08+.22*chop)+.14*swell.w*exp2(-12.*path)*swell.y;
+        float crest=smoothstep(.28,.69,w.w+.41*(chop-.36));
+        float foam=w.z*(.22+.26*chop)+swell.w*swell.y*.43*crest;
         surface=mix(surface,vec3(.79,.93,.97),min(.83,foam));
         if(r>5.48&&sea.w>0.){
           // Anchored wall shelf and detached drifting slabs, with blue
@@ -139,10 +171,17 @@ function createOcean(gl,main,batch){
           vec3 frost=mix(vec3(.34,.58,.72),vec3(.91,.966,.985),firn);
           frost-=vec3(.27,.17,.10)*(rim+.79*crack);
           surface=mix(surface,vec3(.085,.51,.63),keel*.46);
+          // Break against the moving ice margin, never across its top.
+          if(field>-.17&&field<aa&&swell.w*swell.y>0.){
+            float wash=hiveSurf(-field/.17,p*1.92,chop,.085/footprint);
+            surface=mix(surface,vec3(.81,.95,.99),wash*smoothstep(.0,.28,sea.w));
+          }
           surface=mix(surface,frost,cover);
+          wallFoam*=1.-cover;
           transmission=mix(transmission,vec3(1.),cover*film*amount*edge);
         }
         base=mix(base,surface,film*amount*edge);
+        base=mix(base,vec3(.78,.93,.97),wallFoam*film*amount);
       }
       color.rgb=mix(scattering,base,transmission);
     }`);
@@ -151,7 +190,7 @@ function createOcean(gl,main,batch){
   batch.afterLink(()=>{
     gl.useProgram(sea.program);
     sea.u={};
-    for(const key of ['frame','eye','size','sea','swell','lens'])
+    for(const key of ['frame','eye','size','sea','swell','waterTap','lens'])
       sea.u[key]=gl.getUniformLocation(sea.program,key);
     for(const [key,unit] of Object.entries({scene:0,ice:6,grain:14,waves:12,depthMap:13}))
       gl.uniform1i(gl.getUniformLocation(sea.program,key),unit);
@@ -191,6 +230,7 @@ function createOcean(gl,main,batch){
     gl.uniform4f(u.frame,v.x,v.y,v.r,o.waveTime);
     gl.uniform4fv(u.lens,Hive.lens(v));
     setWater(gl,u.swell,o);
+    setWaterTap(gl,u.waterTap,o,'ocean');
     gl.uniform4f(u.eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
     gl.uniform4f(u.sea,level,film,volume,o.iceCover*.01);
     gl.uniform2f(u.size,gl.drawingBufferWidth,gl.drawingBufferHeight);
@@ -200,7 +240,7 @@ function createOcean(gl,main,batch){
   return {begin,finish,release:discardTarget};
 }
 
-function flatOcean(ctx,v,o){
+function flatOcean(ctx,v,o,ripples){
   const {level,film,volume}=oceanState(v,o);
   if(!volume)return;
   ctx.save();
@@ -213,6 +253,7 @@ function flatOcean(ctx,v,o){
   const g=ctx.createRadialGradient(-2,-3,0,0,0,9);
   g.addColorStop(0,'#9de7f174');g.addColorStop(.5,'#08558242');g.addColorStop(1,'#76f3f993');
   ctx.globalAlpha=volume*(.4+.6*film);ctx.fillStyle=g;ctx.fill();
+  ripples?.(v,o,level);
   if(film&&o.iceCover){
     // Isolated floes near the rock, independent of the lights inside the cell.
     const rand=randomSeries(48716);

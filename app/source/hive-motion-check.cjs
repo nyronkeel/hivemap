@@ -259,3 +259,31 @@ for(let i=0;i<3;i++){
   assert(num[i]>5000&&diff[i]/num[i]<13,'unregistered central chart at '+bounds[i]);
 }
 console.log('Full-size hive tiles registered, chart errors',diff.map((d,i)=>(d/num[i]).toFixed(2)));
+
+// A narrow viewport can link the shaders before its first gesture without
+// allocating the mesh. Hover, entry and retries must share the same work.
+async function checkEntrance(){
+  const source=read('surface');
+  const prepare=source.slice(source.indexOf('async function prepareHiveScene('),source.indexOf('async function linkHive('));
+  let builds=0,links=0,finish;
+  const enter=Function('precomputeScene','linkHive',`
+    const prepared={pending:true,regionSize:128},makeCellSkies=()=>({}),basinZones=a=>a;
+    let linked,neighbours;
+    ${prepare}
+    return prepareHiveScene;
+  `)((_,state)=>{
+    builds++;
+    state.ready=new Promise(done=>{finish=done});
+  },async()=>{if(++links===1)throw Error('link failure')});
+  await assert.rejects(enter(false),/link failure/);
+  await enter(false);
+  assert.equal(builds,0);
+  let arrived=false;
+  const both=Promise.all([enter(),enter()]).then(()=>{arrived=true});
+  await new Promise(done=>setImmediate(done));
+  assert.equal(arrived,false);
+  finish();await both;await enter();
+  assert.equal(builds,1);
+  assert.equal(links,2);
+}
+checkEntrance().catch(error=>{console.error(error);process.exitCode=1});

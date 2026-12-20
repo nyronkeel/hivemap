@@ -18,12 +18,13 @@ function groundCache(gl,redraw){
       const compact=innerWidth<700||navigator.deviceMemory<=4||navigator.connection?.saveData;
       const size=compact?1024:2048;
       let url;
-      if(typeof atlasAsset==='function')url=atlasAsset(name);
+      const prefix=typeof surfacePrefix==='undefined'?'':surfacePrefix;
+      if(typeof atlasAsset==='function')url=atlasAsset(prefix+name);
       else if(location.protocol==='file:'){
-        await atlasScript('terrain/base/'+name+'.js');
+        await atlasScript('terrain/'+prefix+'base/'+name+'.js');
         url=globalThis.groundAsset;
         delete globalThis.groundAsset;
-      }else url='terrain/base/'+name+'.webp';
+      }else url='terrain/'+prefix+'base/'+name+'.webp';
       bitmap=await loadImage(url,size,1);
       if(!layer.wanted||gl.isContextLost())return;
       texture=gl.createTexture();
@@ -66,6 +67,7 @@ function groundCache(gl,redraw){
     return layers;
   }
   return {bind,stats:()=>({loading,bytes:layers[0].bytes+layers[1].bytes,
+    ready:layers.every(l=>l.wanted&&l.amount===1),
     resident:layers.filter(l=>l.texture).map(l=>l.name)})};
 }
 
@@ -87,6 +89,23 @@ function groundFrame(gl,frameLoc,detailLoc,fields,f){
   gl.uniform4f(detailLoc,sx,sy,fields[0].amount,fields[1].amount);
 }
 
+const coastGLSL=`
+  uniform mat4x2 coastAxes;
+  vec2 coastLocal(vec2 metres){
+    return coastAxes[0]*metres.x+coastAxes[1]*metres.y+coastAxes[3];
+  }
+  float coastCoverage(vec2 pos){
+    ivec2 ij=ivec2(clamp(floor(pos)+coastAxes[2],vec2(0.),vec2(1199.)));
+    ivec2 at=ivec2(ij.x/6+200*((ij.y/2)%6),1200+ij.y/12);
+    uvec4 stripe=uvec4(texelFetch(closeHeight,at,0)*255.+.5);
+    uvec3 rows=((ij.y&1)==0?stripe.rgb:stripe.gba)>>uint(ij.x%6);
+    vec2 t=fract(pos);
+    vec2 a=.5*(1.-t)*(1.-t),b=.5*t*t;
+    vec3 middle=vec3((rows>>1u)&1u);
+    vec3 field=middle+(vec3(rows&1u)-middle)*a.x+(vec3((rows>>2u)&1u)-middle)*b.x;
+    return field.y+(field.x-field.y)*a.y+(field.z-field.y)*b.y;
+  }
+`;
 const groundHeightGLSL=`
   // Sub-grid relief follows the coarse elevation rather than replacing it.
   float groundRipple(vec2 point){
@@ -124,7 +143,7 @@ const groundGLSL=`
     float scale=span*(1.+cell.x*(1.-cell.y));
     vec2 uv=p/scale;
     float mip=clamp(log2(max(.001,pixel*.38*float(textureSize(hiveMap,0).x)/scale)),0.,6.);
-    float shape=groundDetail.w*(1.-smoothstep(18.,125.,pixel));
+    float shape=(1.-.52*cell.y)*groundDetail.w*(1.-smoothstep(18.,125.,pixel));
     vec3 n=hill;
     float ao=1.;
     if(shape>0.){
@@ -158,14 +177,14 @@ const groundGLSL=`
       g/=.00003;
     }
     if(w>0.){
-      vec2 e=vec2(clamp(.002*metres,.21,1.3),0.);
+      vec2 e=vec2(clamp(.002*metres,.39,1.3),0.);
       vec2 delta=vec2(groundRipple(p+e)-groundRipple(p-e),groundRipple(p+e.yx)-groundRipple(p-e.yx));
       float amp=smoothstep(.15,7.,level)*(.74+min(3.,length(groundDetail.xy)*14.));
       g=mix(g,groundDetail.xy+amp*delta/(2.*e.x),w);
     }
     return normalize(vec3(-g,1.));
   }
-  vec3 localSurface(vec2 xy,vec3 rd,float metres,float h,float ice){
+  vec3 localSurface(vec2 xy,vec3 rd,inout float metres,float h,float ice){
     vec2 p=groundFrame.xy+rd.xy*metres;
     vec3 hill=fieldNormal(xy,p,metres,h*METRES);
     float grazing=max(.075,abs(dot(rd,hill)));
@@ -179,13 +198,47 @@ const groundGLSL=`
     float pale=smoothstep(.46,.69,min(base.r,base.b))*(1.-warm);
     float cold=max(pale,max(ice,smoothstep(.295,.47,relief)*(1.-.84*warm)));
     float blue=smoothstep(.027,.112,base.b-base.r)*smoothstep(-.05,.049,base.b-base.g);
-    // The plate has a much coarser shoreline than the ray-traced height.
-    // Use colour to resolve flat beaches, never to paint water up a hill.
+    // Keep the old colour and height estimate outside the signed coast.
     float raised=smoothstep(.00008,.00075,relief);
     float land=max(1.-smoothstep(.34,.66,blue),max(cold,raised));
+    vec2 shore=vec2(0.);
+    float r=length(xy);
+    if(demOrigin.z>1.5&&r>.062&&r<.827){
+      shore=shoreline(diskUV(xy,true),r,rd.xy*metres);
+      shore.y*=1.-smoothstep(220.,1600.,pixel);
+      if(abs(shore.x)<110.){
+        // A small stationary irregularity below the survey grid. Keep
+        // both the wash and the waterline on this one displaced contour.
+        float bank=textureLod(ridgeMap,p/4096.,2.).r-.48;
+        shore.x+=bank*27.*(1.-smoothstep(42.,110.,abs(shore.x)));
+      }
+      float aa=min(pixel,785.);
+      land=mix(land,1.-smoothstep(-aa,aa,shore.x),shore.y);
+    }
+    vec4 surf=vec4(0.);
+    bool fallback=shore.y<1.&&blue>.07&&relief<.0017&&(relief>.000001||blue<.94);
+    if(pixel<24.&&cold<1.&&(fallback||(shore.y>0.&&abs(shore.x)<74.))){
+      // Measure from the midpoint of the same colour and height ramps
+      // used by the wide view. Smooth the ground ripple near the eye,
+      // where waves would otherwise follow every pebble up the beach.
+      float local=groundFrame.w*(1.-smoothstep(220.,1650.,metres));
+      vec2 uphill=mix(-hill.xy/max(.2,hill.z),groundDetail.xy,local);
+      float plane=(camera.z+eye.x*camera.w)*METRES-groundFrame.z+
+        dot(groundDetail.xy,rd.xy)*metres;
+      float level=mix(h*METRES,plane,local*.92);
+      float depth=(.000415*frustum.x*METRES-level)/max(.026,length(uphill));
+      float d=(blue-.5)*410.;
+      // Height exaggeration fades out at nadir. Keep open sea clear
+      // even as that height scale tends to zero.
+      d=mix(d,min(d,depth),smoothstep(.0,.00013,frustum.x));
+      float cover=fallback?smoothstep(.07,.34,blue)*(1.-smoothstep(.0012,.0017,relief)):0.;
+      cover=(1.-cold)*mix(cover,1.,shore.y);
+      d=mix(d,shore.x,shore.y);
+      surf=breakers(p,pixel,d,uphill,cover,land);
+    }
     vec3 result=vec3(0.);
     if(land<1.){
-      float shoal=smoothstep(.14,.46,base.g-base.r);
+      float shoal=max(.89*surf.x,smoothstep(.14,.46,base.g-base.r));
       // A sloping shore can share a pixel with the horizontal water.
       // Project the wave footprint against sea level, not the cliff normal.
       // Differentiate the ray-plane hit along both pixel axes. A single
@@ -195,7 +248,10 @@ const groundGLSL=`
       float drop=max(.001*focal,eye.x*focal+eye.y*offset.y);
       float span=length(vec2(focal,eye.y*offset.x));
       float waterPixel=metres*max(.001,-rd.z)*max(drop,span)/(drop*drop);
-      result=closeWater(base,p,max(.0001,waterPixel),rd,light,shoal);
+      float offsetM;
+      vec3 sea=mix(base,vec3(.036,.16,.27),shore.y*(1.-blue));
+      result=closeWater(sea,p,metres,max(.0001,waterPixel),rd,light,shoal,offsetM);
+      metres+=offsetM*(1.-land);
     }
     if(land>0.){
       // A low frequency warp breaks up regular tiling. The two octaves
@@ -210,23 +266,39 @@ const groundGLSL=`
       float desert=dry*(1.-cold);
       // Keep fractional coverage at the edge of each biome. Previously
       // a material threshold could paint a whole low hill in a flat colour.
-      float bare=smoothstep(.24,.68,stone);
-      float sand=smoothstep(.23,.71,desert)*(1.-smoothstep(.26,.72,cliff));
+      float bare=max(surf.z,smoothstep(.24,.68,stone));
+      float sand=max(surf.y,smoothstep(.23,.71,desert)*(1.-smoothstep(.26,.72,cliff)));
       float snow=smoothstep(.16,.83,frost);
       float lod=clamp(log2(max(.001,metres/21.)),0.,8.);
       float span=4.*exp2(floor(lod));
       vec2 warp=vec2(rock,textureLod(ridgeMap,u.yx*2.,1.).r-.5);
-      vec2 q=p+warp*1.35;
-      q+=vec2(.39,.24)*textureLod(ridgeMap,u*16.,3.).r;
+      vec2 q=p+warp*(1.35-.98*max(sand,snow));
       vec4 weights=vec4((1.-bare)*(1.-sand),bare*(1.-sand),sand,0.)*(1.-snow);
       weights.w=snow;
       vec3 soil=vec3(0.);
+      float mineral=weights.y*smoothstep(.095,.58,pixel);
+      if(mineral>.001){
+        // A 3D seam crosses both the slope and the cliff. Integer axes
+        // keep the same exposure when the 4096 m floating origin moves.
+        vec3 vein=vec3(mat2(37.,-31.,21.,40.)*u,relief*34.+dot(u,vec2(7.,-4.)));
+        vec4 bed=textureLod(vaporNoise,vein+rock*.18,0.)-.5;
+        float seam=dot(bed,vec4(.50,.26,.18,.06))*(1.-smoothstep(2.,17.,pixel));
+        float shelf=cold*smoothstep(.53,.87,hill.z+.36*seam-.20*rock);
+        vec3 granite=mix(vec3(.386,.372,.348),vec3(.78,.844,.92),shelf);
+        float diffuse=max(0.,dot(hill,light)+.40*seam);
+        vec3 irradiance=vec3(.39,.46,.55)*(.75+.25*hill.z)+vec3(1.,.884,.71)*diffuse;
+        soil=mineral*granite*irradiance*(1.+.64*seam+.22*rock);
+        weights.y-=mineral;
+      }
       for(int i=0;i<min(4,terrainSteps);i++){
         if(weights[i]<.001)continue;
         vec2 tile=vec2(i&1,i>>1);
-        vec3 fine=groundSample(q,span,pixel,tile,rd,light,hill);
-        vec3 coarse=groundSample(q,span*2.,pixel,tile,rd,light,hill);
-        vec3 sampleColor=mix(fine,coarse,smoothstep(.0,1.,fract(lod)));
+        // Keep the 8 m pebble patch at true scale under the mineral layer.
+        vec3 sampleColor=groundSample(q,i==1?4.:span,pixel,tile,rd,light,hill);
+        if(i!=1&&fract(lod)>0.){
+          vec3 coarse=groundSample(q,span*2.,pixel,tile,rd,light,hill);
+          sampleColor=mix(sampleColor,coarse,smoothstep(.0,1.,fract(lod)));
+        }
         if(i==0){
           float tuft=textureLod(ridgeMap,u*8.,1.).r;
           sampleColor=mix(sampleColor,vec3(.46,.365,.202),.35*smoothstep(.49,.85,tuft));
@@ -236,15 +308,36 @@ const groundGLSL=`
       }
       // A wet texel of the low-resolution plate is not a useful albedo
       // for an elevated patch, even when the water blend is already zero.
-      float dryPlate=1.-blue*raised;
+      float dryPlate=1.-blue*max(raised,shore.y);
       vec3 localTint=clamp((base+.17)/(.17+dot(base,vec3(.27,.57,.16))),.66,1.3);
       soil*=mix(vec3(1.),localTint,.29*(1.-cold)*dryPlate);
       float macro=textureLod(ridgeMap,u,2.).r-.5;
-      soil*=clamp(.97+.21*macro+.26*rock+.13*grain,.65,1.26);
-      soil=mix(soil,base*(.68+.54*max(0.,dot(light,hill))),.37*smoothstep(80.,2900.,metres)*dryPlate);
+      soil*=clamp(.97+(.21*macro+.26*rock+.13*grain)*(1.-.85*max(sand,snow)),.65,1.26);
+      soil=mix(soil,base*(.68+.54*max(0.,dot(light,hill))),(.37-.21*cold*mineral)*smoothstep(80.,2900.,metres)*dryPlate);
       soil=regionalDetail(soil,xy,METRES/pixel,relief,snow,sand);
+      soil=settlement(soil,xy,METRES/pixel,1.-surf.y,rd.xy*metres);
+      float wet=sat(surf.x*(surf.y+surf.z));
+      soil*=1.-.44*wet;
+      float sheen=1.-sat(dot(-rd,hill));
+      soil+=vec3(.14,.19,.22)*sheen*sheen*sheen*wet;
+      if(sand>.03&&pixel<.18){
+        // Vary glints with the filtered spatial signal. Periodic sine waves
+        // created an interference pattern at grazing angles.
+        vec3 dune=normalize(hill+vec3(warp*.065,0.)*(1.-wet*.81));
+        float facing=sat(dot(dune,light)),viewCos=sat(dot(dune,-rd));
+        float glancing=1.-viewCos;
+        // A thin film over packed grains sharpens the sun's reflection.
+        // The highlight integrates toward its mean as grains become subpixel.
+        float spec=sat(dot(reflect(rd,dune),light));
+        float gloss=mix(13.,88.,wet)/(1.+22.*pixel);
+        float film=(.02+.98*pow(glancing,5.))*pow(spec,gloss);
+        float sparkle=smoothstep(.22,.44,grain+.13*rock)*(1.-smoothstep(.002,.021,pixel));
+        soil+=sand*vec3(1.,.945,.84)*facing*(film*(.24+.61*wet)+.15*sparkle*pow(spec,11.));
+      }
       result=mix(result,soil,land);
     }
+    result=mix(result,vec3(.87,.96,.98),surf.w);
+    if(day==1.)return result*material.z;
     vec3 night=vec3(.043,.064,.106)+result*vec3(.29,.36,.48);
     night+=lunarFill(flightUV(xy))*(vec3(.028,.045,.065)+.17*result);
     return mix(night,result,day)*material.z;

@@ -10,12 +10,12 @@ From the repository root, serve the app over HTTP. No build or package installat
 python3 -m http.server 8080 --bind 127.0.0.1 --directory app
 ```
 
-Open [the local map](http://127.0.0.1:8080/). Relative URLs are resolved from `app/`. Only global cloud updates may contact external services by default. Keep city loading opt-in and submit online address queries only on explicit request. Location changes must never trigger point-weather requests.
+Open [the local map](http://127.0.0.1:8080/). Serve both texture sets from this origin. The web app can request city tiles and global NOAA forecasts from the documented providers. Respect the separate user switches, rate limits and fallbacks. Keep search text, precise coordinates and credentials out of these requests. The portable bundle must work without any external data requests.
 
 ## Make changes
 
 - Start with `app/index.html` for markup and script order, `app/style.css` for layout and `app/app.js` for startup and input handling. The deferred scripts share a scope, so load dependencies before their callers.
-- Use one Three.js scene pipeline for normal, sync and Canvas presentation. Keep the CPU fallback for missing or lost WebGL 2 contexts. Preserve offline behavior.
+- Normal, sync and Canvas presentation share one Three.js scene and flight pose. Ground, sky and telescope use the street camera. Preserve its transitions, restore the observing site when the telescope closes and test recovery after WebGL 2 context loss. Keep the CPU fallback.
 - `shader.js` owns the renderer, shared geometry and material lifecycle. Keep direct access to r187 program handles and multi-draw ranges isolated here. The shaders use fixed sampler slots and reconstruct the camera from the flight pose. Rebuild `vendor/three.js` only when changing the pinned dependencies or `source/three-entry.mjs`. Install `three@0.187.0` and `esbuild@0.25.12` in a temporary directory, set `NODE_PATH` to its `node_modules`, then run `node app/source/bundle-three.cjs`.
 - Update localized labels, tooltips and accessible names together. Check that long translations fit on narrow screens.
 - `app/source/` contains checks and data generators. Inspect a generator before running it, since it may overwrite files in `app/terrain/`. Preserve data attribution and third-party notices when changing assets or vendored code.
@@ -31,11 +31,20 @@ node app/source/hive-camera-check.cjs
 node app/source/observer-check.cjs
 node app/source/orloj-check.cjs
 node app/source/weather-check.cjs
+node app/source/local-weather-check.cjs
+node app/source/city-network-check.cjs
+node app/source/city-catalog-check.cjs
+node app/source/city-coast-check.cjs
+node app/source/city-plan-check.cjs
+node app/source/city-import-check.cjs
+node app/source/cinematic.cjs --check
+node app/source/city-mesh-check.cjs
+node app/source/city-relief-check.cjs
 ```
 
-For visual changes, test the affected views on desktop and mobile with keyboard and touch. Watch the actual flight live or review a short recording directly. Use individual frames for diagnosis. Check for loading and shader errors. Keep recordings, screenshots and logs outside the repository.
+For visual changes, run `node app/source/layout-check.cjs` with Playwright for toolbar bounds in all eight languages. Test the affected views on desktop and mobile with keyboard and touch. Watch the actual flight live or review a short recording directly. Use individual frames for diagnosis. Check for loading and shader errors. Keep recordings, screenshots and logs outside the repository.
 
-With Playwright and WebGL 2, run `node app/source/renderer-check.cjs` for mobile presentation parity and context loss. Run `node app/source/flight-profile.cjs` for the fixed offline descent to a Prague street at 1280 × 720. Add `--tour` for the two-way Kyiv, hive and pole flight with day and night checkpoints. Set `HIVE_TOUR_VIDEO=1` for a separate visual pass, with output in the system temp directory. Set `CHROME` to a local Chromium executable if needed. Compare startup, frame intervals, internal resolution and tracked texture and mesh memory on the same GPU. The rate measures renderer submissions during motion.
+With Playwright and WebGL 2, run `node app/source/renderer-check.cjs` for mobile parity and context loss. Run `node app/source/flight-profile.cjs` for Prague, `--tour` for the Kyiv, hive and pole circuit or `--movement` for pans, turns, zoom, reversal and settling. Use `--gestures` for mouse and touch or `--touch` for 391 × 802 portrait gestures including two-finger tilt. Use `--pan` for district seam crossings and a shallow terrain drag, or `--pan --touch` for the same route with one finger. Add `--short` for a subset (960 × 540 on desktop). Check arbitrary viewpoints, tile boundaries, stops and transitions on every layer. Compare startup, frame intervals, resolution and tracked memory on the same GPU. Rates measure submissions. Use `CHROME` for a local browser and `HIVE_TOUR_VIDEO=1` with `--tour` for a separate recording in system temp.
 
 ## Find the right module
 
@@ -44,7 +53,9 @@ With Playwright and WebGL 2, run `node app/source/renderer-check.cjs` for mobile
 | Coordinate transforms and projection | `projection.js`, `scene.js`, `flight.js` |
 | Ice walls and cell layout | `hive.js`, `glacier.js`, `cavern.js` |
 | Detail levels and rendering | `arctic.js`, `pyramid.js`, `surface.js`, `shader.js`, `antialias.js`, `fallback.js` |
-| City search, decoding and geometry | `city-ui.js`, `city-worker.js`, `city-decode.js`, `city-mesh.js` |
+| City search, contours and coast mask | `city-ui.js`, `city-catalog.js`, `cities.js`, `city-coast.js` |
+| City generation, geometry and rendering | `city-worker.js`, `city-decode.js`, `city-mesh.js`, `city-draw.js`, `street-props.js` |
+| Sea state, coasts and vessels | `ocean.js`, `waves.js`, `shore.js`, `marine.js`, `vessels.js` |
 | Weather and time | `meteorology.js`, `forecast.js`, `sky.js` |
 | Observation, telescope and clock | `observer.js`, `observer-math.js`, `starlight.js`, `telescope.js`, `orloj.js` |
 | Settings, languages and project links | `app.js`, `i18n.js`, `translations.js`, `about.js` |
@@ -53,13 +64,15 @@ Paths in the table are relative to `app/`. Some functions are serialized into wo
 
 ## Translations and links
 
-Use English for new UI messages. Wrap dynamic strings in `tr()` and add a row in `translations.js` in the order documented there. Static markup is translated at startup. Keep user input and network responses out of HTML templates. Country labels come from the browser’s regional names.
+Use English for new UI messages. Wrap dynamic strings in `tr()` and add a row in `translations.js` in the order documented there. Static markup is translated at startup. Keep user input and catalog values out of HTML templates. Country labels come from the browser’s regional names.
 
 Test `?lang=uk`, `?lang=ru` and `?lang=en` as well as long translations. Check direct links such as `#about`, `#hive`, `#country-UKR`, `#city-prague`, `#ground`, `#stars` and `#orloj`. Use `?canvas=1` for Canvas presentation of the GPU scene. Disable WebGL 2 to test CPU fallback. Preserve hashes when changing language.
 
 ## Surface assets
 
-`surfaceFiles` in `resources.js` is the shared manifest for the web loader and offline packer. Both renderers use the same source pixels. Resolution, shading and perspective vary by view.
+Keep new trials outside the checkout. The original source is the default. Use `?surface=generated` for the installed alternative and `?surface=original` for the reference. Keep shared tiles byte-identical and update the manifest in `resources.js` when revising either set. Run `python3 -B app/source/surfaces.py DIR --full` and `python3 -B app/source/surfaces-check.py DIR`. See `landscape.py` and `nightlights.py` for geographical inputs. Verify land-mask equality and show the rendered ice, sand and snow before replacing any shipped images. For a filmed comparison, `MAP_PREVIEW` may point to a separate root with a matching `terrain/` tree. It only overrides present files. A partial set still uses installed detail at other levels.
+
+`surfaceFiles` in `resources.js` is the shared manifest for the web loader and offline packer. Both renderers use the same source pixels, including NASA-derived textures credited in the README. Resolution, shading and perspective vary by view.
 
 | Files under `app/` | Purpose |
 | --- | --- |
@@ -68,8 +81,20 @@ Test `?lang=uk`, `?lang=ru` and `?lang=en` as well as long translations. Check d
 | Numbered folders under `terrain/` and `terrain/height/` | Projected map tiles and numeric terrain heights. `arctic.js` defines the resident and streamed levels. |
 | `terrain/hive.webp`, `basin.webp`, `relief.webp`, `ledge.jpg` | Neighboring cells, basin heights, outer relief and cliffs. |
 | `terrain/base/materials.jpg` and `ground*.webp` | Reusable detail textures and ground relief. |
-| `terrain/base/observed.jpg` and `weather.grib2` | Saved cloud mask and forecast. Sample them through `meteo.cloudAt` for local conditions. |
+| `terrain/base/weather.grib2` | Saved NOAA GFS grid for fallback. Use `simulatedWeather` when no saved or online grid applies. Ground and streets sample the shared field via `meteo.cloudAt`. |
 | `source/inputs/` | Generator inputs only. Never display them directly or bundle them as extra surface textures. |
+
+## City catalog
+
+Pack adjacent WGS84 extracts of one survey with `python3 -B app/source/city-import.py INPUT... --source NAME --version DATE --license TERMS --output DIR`. Optional flags include `--streets ROADS`, inclusive z14 `--tile-range X0 Y0 X1 Y1` and `--nyc` for NYC OTI. Inspect separately before installing to `app/terrain/city`. Keep source, date and redistribution terms with each pack and in the README. Missing heights use floor estimates or the runtime fallback. Test edges, inner rings and the boundary with generated blocks.
+
+Load the tiny tile registry in `city-packs.js` first and the full `city-data.js` index on demand. Use the checked-in catalog for normal builds. To refresh it, save [GeoNames cities1000](https://download.geonames.org/export/dump/cities1000.zip) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) and [Natural Earth urban areas](https://naciscdn.org/naturalearth/10m/cultural/ne_10m_urban_areas.zip) (public domain) outside the repository. Set `INPUTS` to that directory. From the repository root, this command replaces the catalog and inventories the city tiles beside it.
+
+```sh
+python3 -B app/source/city-catalog.py "$INPUTS/cities1000.zip" "$INPUTS/ne_10m_urban_areas.zip" app/city-data.js
+```
+
+Update the README counts and credits. Keep mapped extents solid and population estimates dashed. Use `CityGeo.outline` for both display and generation. Preserve measured tiles and stable lot IDs across tile seams. The separate `city-coast.py` generator packs the pinned Natural Earth land and lake masks into `app/channel-data.js`.
 
 ## Data and releases
 
@@ -77,5 +102,5 @@ Test `?lang=uk`, `?lang=ru` and `?lang=en` as well as long translations. Check d
 - A deployment request includes a pull request, passing checks and an AI review of the latest commit. Address and reply to every finding, resolve the threads and obtain a clean review after any fixes. Only then merge, verify the main build, retain a rollback and check the deployed site.
 - Use the checked-in tiles for normal development. Running `python3 -B app/source/build.py` from the root validates tiles, writes ignored helpers for local file access and packages `HiveMap.html`. It requires Node.js and Python 3. Only the optional `--refresh-textures` flag needs Pillow and overwrites the ice, elevation and Moon derivatives.
 - The C++ terrain generators are separate from the web build. They need external source rasters and intermediate files. Work in a scratch directory with enough disk space. Compare regenerated results before replacing tracked tiles.
-- Run the relevant `app/source/*-check.cjs` scripts with Node. The image checks use libwebp and libjpeg command-line tools. The city network check uses external services. Keep screenshots, logs and benchmark output outside the source tree.
+- Image checks use libwebp and libjpeg command-line tools. The city network check uses synthetic traffic. Test missing layers, transport failures, provider cooldowns and switching off during a request. Keep screenshots, logs and benchmark output outside the source tree.
 - For a fork, review the project links, funding configuration and author’s note before publishing. Do not copy personal appeals into an unrelated project. Never commit credentials, private keys or deployment configuration.

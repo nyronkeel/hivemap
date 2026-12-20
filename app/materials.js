@@ -21,6 +21,37 @@ const terrainMaterials=`
     float two=swatch(mat2(-1.914,1.04,-1.04,-1.914)*p+.41,tile,px*.459);
     return one*(1.-.75*smoothstep(940.,4700.,px))+.68*two;
   }
+  // Split lowland blocks into staggered strips. Keep the boundaries in
+  // chart coordinates so a pan or change of terrain resolution cannot
+  // move a field. Filter the boundaries using the local ray footprint.
+  vec3 fieldPattern(vec3 tone,vec2 xy,float px,float coverage){
+    float width=20000000./px;
+    coverage*=smoothstep(.35,2.4,width)*(1.-smoothstep(24.,105.,width));
+    if(coverage<.01)return tone;
+    vec2 p=mat2(.928,.372,-.372,.928)*xy*9400.;
+    p+=.087*sin(p.yx*vec2(1.71,2.8))+.022*sin(p.yx*9.4);
+    vec2 block=floor(p);
+    vec2 s=fract(p);
+    vec3 hash=fract(block.xyx*vec3(.1031,.11369,.13787));
+    hash+=dot(hash,hash.yzx+19.19);
+    vec2 split=fract((hash.xx+hash.yz)*hash.zy);
+    if(split.x>.5)s=s.yx;
+    float bands=2.+floor(3.*split.y);
+    float row=floor(s.y*bands);
+    float strips=4.+floor(7.*fract(split.x+row*.379));
+    vec2 count=vec2(strips,bands);
+    vec2 q=s*count;
+    float seed=fract(split.y*21.73+row*.766+floor(q.x)*.382);
+    vec2 edge=min(fract(q),1.-fract(q))*2128./count;
+    float d=min(edge.x,edge.y);
+    float border=smoothstep(.0,max(2.,width*1.6),d);
+    float hedge=1.-smoothstep(1.,5.+width,d);
+    vec3 crops=mix(vec3(.63,.86,.75),vec3(1.64,1.19,.88),seed);
+    crops*=.91+.22*fract(seed*7.31);
+    crops=mix(vec3(1.),crops,border);
+    crops*=1.-.47*hedge*min(1.,5./width);
+    return tone*mix(vec3(1.),crops,coverage);
+  }
   // Bridge the source map and metre-scale ground with two bands spanning
   // ~18 and ~5 km. Evaluate at the same map point in all three programs.
   vec3 regionalDetail(vec3 base,vec2 xy,float px,float height,float pale,float dry){
@@ -46,6 +77,7 @@ const terrainMaterials=`
     float snow=ridge*pale*(1.-dry);
     float luminance=dot(tone,vec3(.25,.62,.13));
     tone=mix(tone,vec3(.93,.975,1.035)*luminance,snow*.83);
+    tone=fieldPattern(tone,xy,px,field*smoothstep(-.105,.075,woods+.36*farms));
     return mix(base,tone,visible*(1.-.44*arid));
   }
   vec3 landDetail(vec3 base,vec2 p,float px,float h,float slope,float gain){

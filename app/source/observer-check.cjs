@@ -48,4 +48,57 @@ for(const [lat,lon] of [[50.45,30.52],[-33.87,151.21],[0,-180],[90,0],[-90,180]]
     assert(b.az>=0&&b.az<360&&b.alt>=a.alt&&b.alt-a.alt<.65);
   }
 }
-console.log('OK — GMST06, P03, compass, optical horizon, solar/lunar parallax, '+stars.length+' stars at five sites');
+// Run the real map flight, eyepiece and catalogue together with a no-op
+// canvas. A sky command must change the goal but never jump the camera.
+const camera=Function('Astronomy','Carto',[
+  ...['scene','catalog','starlight','sky','observer-math','flight','street','observer'].map(read),
+  `const noop=()=>{},paint=new Proxy({}, {get:()=>()=>paint});
+  const controls={},$=id=>controls[id]??={style:{setProperty:noop},focus:noop,setAttribute:noop,
+    getContext:()=>paint,getBoundingClientRect:()=>({top:500,bottom:70})};
+  const document={body:{dataset:{},classList:{add:noop,remove:noop}}},window={addEventListener:noop};
+  function tr(s){return s}
+  let gpu=true,fallbackPaints=0;
+  const stage=$('stage'),all=()=>[],closePanel=noop,resolution=noop,moon=noop;
+  const Horizon={release:noop,paint:()=>fallbackPaints++};
+  const innerWidth=900,innerHeight=600,devicePixelRatio=1,ready=true,reduced=false;
+  const minZoom=()=>1,maxZoom=()=>gpu?33554432:256,tiled=()=>true,meteo={cloudAt:()=>({cloud:0,time:null})};
+  const o={lat:50.45,lon:30.52,terrain:100},initial={zoom:1,tilt:39,tx:0,ty:0,yaw:-12};
+  let dirty=false,playing=false,seeking=false,speed=1,elapsed=0,mode='3d',time=Date.UTC(2026,11,15,21,15);
+  let cam={...initial},goal={...initial},v;
+  function getView(p){return viewFrame(p,350,1,450,300,Math.sin(p.tilt*RAD),Math.cos(p.tilt*RAD))}
+  function run(steps){
+    for(let i=0;i<steps;i++){
+      Lookout.step(1/30);advanceCamera(1/30);v=getView(cam);streetFrame(v);
+    }
+    return v.flight;
+  }
+  Lookout.bind();Lookout.open('ground');
+  const destination=$('#lookCoords').textContent;
+  const before=cam.zoom;run(1);
+  const mid=cam.zoom,ground=run(300);
+  const target=Starlight.points[0];
+  Lookout.follow(target,0);run(300);
+  const acquired=Lookout.acquired();
+  Lookout.follow(target,90);time+=1000;
+  const magnified=run(80),scene={};Lookout.prepare(scene);
+  const tracked={...Lookout.visible.find(p=>p.p===target)};
+  Lookout.releaseScope();run(300);
+  gpu=false;cam.zoom=goal.zoom=maxZoom();Lookout.recover();Lookout.draw();
+  const fallback=Lookout.detached()&&$('#localSky').style.opacity===''&&fallbackPaints===1;
+  gpu=true;Lookout.recover();
+  const resumed=!Lookout.detached()&&$('#localSky').style.opacity==='0'&&goal.zoom===maxZoom();
+  run(300);Lookout.exit();
+  const leaving=cam.zoom;run(350);
+  return {before,destination,mid,ground,acquired,magnified,tracked,scene,fallback,resumed,leaving,zoom:cam.zoom};`
+].join('\n'))(A,require('../projection.js'));
+assert.equal(camera.before,1);
+assert.equal(camera.destination,'50.450° N  30.520° E');
+assert(camera.mid>1&&camera.mid<33554432);
+near(camera.ground.street.height,1.8);
+assert(camera.acquired);
+assert(camera.magnified.street.focal>500000);
+near(camera.tracked.x,450,1e-4);near(camera.tracked.y,300,1e-4);
+assert(camera.scene.catalog.amount>.99&&camera.scene.catalog.revision>0);
+assert(camera.fallback&&camera.resumed);
+assert.equal(camera.leaving,33554432);assert.equal(camera.zoom,1);
+console.log('OK — GMST06, P03, compass, horizon, parallax, '+stars.length+' stars, map flight, star tracking and recovery');

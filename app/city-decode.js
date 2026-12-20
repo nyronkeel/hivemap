@@ -90,7 +90,7 @@ function decodeCity(bytes,z,x,y){
       }
       // Clockwise in tile coordinates is positive. Each new outside ring
       // starts a polygon, followed by any counter-clockwise courtyards.
-      if(area>0){group=[ring];emit(group)}
+      if(area>0){group=[ring];emit(group,area*.5)}
       else if(area<0&&group)group.push(ring);
     }
   }
@@ -106,10 +106,21 @@ function decodeCity(bytes,z,x,y){
     pitch:'sports',sports_centre:'sports',stadium:'sports',playground:'sports',parking:'parking',
     pedestrian:'paved',footway:'paved',paved:'paved',plaza:'paved',aerodrome:'paved'};
   const layers=new Set(['landcover','landuse','water','park','transportation','transportation_name',
-    'waterway','building','place','water_name','poi','housenumber','aeroway']);
+    'waterway','building','place','water_name','poi','housenumber','aeroway','hive_survey']);
+  // Shortbread and OpenMapTiles carry different layer and attribute names.
+  // Convert the small common subset before classifying individual features.
+  const shortbread={land:'landcover',sites:'landuse',ocean:'water',water_polygons:'water',
+    water_lines:'waterway',streets:'transportation',street_polygons:'transportation',
+    street_labels:'transportation_name',buildings:'building',addresses:'housenumber',
+    place_labels:'place',pois:'poi'};
+  for(const name in shortbread)layers.add(name);
+  const streetKinds={residential:'minor',unclassified:'minor',living_street:'minor',
+    footway:'path',cycleway:'path',steps:'path',pedestrian:'path',bridleway:'path',
+    light_rail:'rail',tram:'transit',subway:'transit'};
   const desired=new Set(['class','subclass','name','name:ru','name_ru','name:en','name_en',
+    'kind','height','min_height','tunnel','bridge','link',
     'ref','housenumber','brunnel','service','indoor','ramp','oneway','rank',
-    'render_height','render_min_height','hide_3d','colour']);
+    'render_height','render_min_height','hide_3d','colour','width_m','source','version','license']);
   const clean=v=>String(v??'').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,120).trim();
   const yes=v=>v===true||v===1||v==='true'||v==='yes'||v==='1';
   function midpoint(path){
@@ -125,6 +136,26 @@ function decodeCity(bytes,z,x,y){
     return path[0];
   }
   function add(layer,props,type,id,paths){
+    if(Object.hasOwn(shortbread,layer)){
+      const k=props.kind||'';
+      props.class=layer==='ocean'?'ocean':k;
+      if(layer==='streets'||layer==='street_labels'){
+        const road=String(k).replace(/_link$/,'');
+        props.class=Object.hasOwn(streetKinds,road)?streetKinds[road]:road;
+        props.subclass=k;
+        props.ramp=props.link||k!==road;
+      }
+      props.brunnel=yes(props.tunnel)?'tunnel':yes(props.bridge)?'bridge':'';
+      props.render_height=props.height;
+      props.render_min_height=props.min_height;
+      layer=shortbread[layer];
+    }
+    if(type===1&&layer==='hive_survey'){
+      const {source,version,license}=props;
+      if(![source,version,license].every(s=>typeof s==='string'&&s.trim()))invalid();
+      out.survey={source,version,license};
+      return;
+    }
     const kind=props.class||'',subclass=props.subclass||'';
     const ru=clean(props['name:ru']||props.name_ru),en=clean(props['name:en']||props.name_en);
     const name=clean(props.name)||ru||en||clean(props.ref);
@@ -135,7 +166,23 @@ function decodeCity(bytes,z,x,y){
       const color=clean(props.colour);
       const hidden=yes(props.hide_3d);
       if(hidden&&(height<30||minHeight>0))return;
-      polygons(paths,rings=>(hidden?outlines:out.buildings).push({id,rings,height,minHeight,color}));
+      polygons(paths,(rings,area)=>{
+        const building={id,rings,height,minHeight,color};
+        if(out.survey&&top===0&&!minHeight){
+          // A measured outline need not have a measured roof. Estimate a
+          // low-rise envelope from the outer footprint. The first point's
+          // absolute latitude and the stable ID are identical in the gutter.
+          const n=2**z,lat=Math.PI*(1-2*(y+rings[0][0][1])/n);
+          const metres=40075016.69/(n*Math.cosh(lat));
+          const size=area*metres*metres;
+          const variation=(Math.imul(id^(id>>>16),0x9e3779b1)>>>0)/4294967296;
+          const floors=size<65?1:size<190?1+Math.round(variation):
+            size<2500?2+Math.floor(variation*3):2;
+          building.height=3.2*floors+.6;
+          building.estimated=true;
+        }
+        (hidden?outlines:out.buildings).push(building);
+      });
     }else if(type===3){
       // Some park boundaries are administrative (historic districts).
       // Avoid covering entire old towns with vegetation.
@@ -159,6 +206,13 @@ function decodeCity(bytes,z,x,y){
           if(yes(props.ramp)||yes(props.oneway))width=Math.max(2,width*.7);
           if(subclass==='pedestrian')width=5;
           if(props.service==='driveway')width=2.8;
+          if(out.survey){
+            if(props.width_m>=1&&props.width_m<=60)width=+props.width_m;
+            if(name){
+              const [x,y]=midpoint(path);
+              out.streets.push({name,ru,en,x,y,path,kind});
+            }
+          }
           out.roads.push({path,kind,subclass,bridge:props.brunnel==='bridge',width,name});
         }else if(layer==='waterway'){
           const width=kind==='river'?9:kind==='canal'?6:kind==='stream'?2.5:1.3;

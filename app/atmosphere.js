@@ -1,6 +1,6 @@
 'use strict';
 // Local implementation of weather-mask driven volume shading.
-// Coordinates are equirectangular for satellite, and cell-centred for GFS.
+// Cell-centred fields are shared with the observer and ground renderer.
 const weatherGLSL=`
   uniform sampler2D profileMap, windMap;
 
@@ -11,22 +11,11 @@ const weatherGLSL=`
   vec2 geography(vec2 point) {
     return polar(point);
   }
-  // Select a coarser weather footprint where a narrow geographic interval
-  // fills an entire ocean arc. Reconstruct small cloud lobes in world units.
-  float weatherLod(vec2 xy){
-    if(world.w<.5||dot(xy,xy)<.13)return met.w;
-    float filterWeight=textureLod(ridgeMap,.5+.5*xy,0.).a;
-    return mix(met.w,max(met.w,5.15),filterWeight);
+  float cover(vec2 uv){
+    vec2 clouds=textureLod(windMap,forecastUV(uv),0.).ba;
+    return mix(clouds.y,clouds.x,world.w*(1.-frustum.y));
   }
-  float cover(vec2 uv, float model, float lod) {
-    // The geostationary composite only applies at its own observation time.
-    if(met.w<0.)return textureLod(profileMap,forecastUV(uv),0.).a;
-    float polarEdge=smoothstep(.342,.375,abs(uv.y-.5));
-    float pixel=textureLod(cloudMap,uv,lod).r;
-    return mix(smoothstep(.03,.93,pixel),model,polarEdge);
-  }
-  // In expanded ocean corridors a very narrow line of the satellite image
-  // covers a wide arc. Preserve its coverage but distribute fine structure
+  // In expanded ocean corridors distribute fine structure
   // in isotropic world space to avoid long stripes along the parallel.
   float oceanCloud(vec2 xy){
     if(world.w<.5||dot(xy,xy)<.126)return 1.;
@@ -52,11 +41,10 @@ const weatherGLSL=`
     float lamp=sun.x-(uv.x-.5)*TAU;
     vec2 shift=vec2(sin(lamp),sin((.5-uv.y)*PI)*cos(lamp)-sun.y);
     mat2 inverseOrbit=mat2(cos(eye.z),-sin(eye.z),sin(eye.z),cos(eye.z));
-    float lod=weatherLod(inverseOrbit*point);
-    float shade=cover(uv+shift*.0009,levels.w,lod);
+    float shade=cover(uv+shift*.0009);
     vec2 slope=vec2(0.,eye.y/max(.16,eye.x))*met.y;
     vec2 centre=geography(point+.52*slope);
-    float observed=mix(cover(centre-d*t,levels.w,lod),cover(centre+d*(1.-t),levels.w,lod),blend);
+    float observed=mix(cover(centre-d*t),cover(centre+d*(1.-t)),blend);
     if(max(shade,observed)<.01&&levels.w<.04)return ground;
     float thickness=min(2.6,1./max(eye.x,.2));
     float depth=0.,skyLight=0.;
@@ -78,7 +66,7 @@ const weatherGLSL=`
         float z=1.-(float(i)+.5)/float(steps);
         vec2 st=geography(point+z*slope);
         float mask=observed;
-        if(eye.x<.97)mask=mix(observed,mix(cover(st-d*t,levels.w,lod),cover(st+d*(1.-t),levels.w,lod),blend),.86);
+        if(eye.x<.97)mask=mix(observed,mix(cover(st-d*t),cover(st+d*(1.-t)),blend),.86);
         vec3 h=(vec3(z)-vec3(.18,.49,.82))/vec3(.195,.29,.145);
         float weight=dot(profile,exp(-h*h)*vec3(2.85,2.1,3.55));
         // Advect periodic noise without a discontinuity at the longitude seam.
@@ -129,4 +117,51 @@ function noiseVolume(){
     }
   }
   return out;
+}
+
+// Each forecast cell spans half a degree. Across the widened ocean
+// corridors one cell can span dozens of degrees on the chart. Prefilter
+// only its cloud coverage once per forecast, never the source observations.
+// Wind and both coverages share one sample during cloud advection.
+function cloudWindField({bands,wind},projection){
+  const packed=new Uint8Array(720*361*4);
+  for(let k=0;k<720*361;k++){
+    packed[4*k]=wind[2*k];packed[4*k+1]=wind[2*k+1];
+    packed[4*k+2]=packed[4*k+3]=bands[4*k+3];
+  }
+  // Weather rows run from north to south, columns start at Greenwich.
+  // Leave the two polar rows and the unexpanded sector untouched.
+  const strongest=new Float64Array(720);
+  for(let y=1;y<360;y++){
+    const expansion=1-projection.angular(90-y*.5);
+    if(!expansion)continue;
+    strongest.fill(0);
+    for(const [width,west,east] of projection.gaps){
+      const l=2*west,r=2*east,spread=width/(east-west);
+      for(let x=Math.floor(l)-1;x<=Math.ceil(r)+1;x++){
+        // d(smoothstep)/du in the interior, taper the filter at the
+        // ends so sub-cell passages still get one filtered column.
+        const u=Math.max(0,Math.min(1,(x-l)/(r-l)));
+        const weight=Math.max(0,Math.min(1,1.5-Math.max(l-x,x-r)));
+        const stretch=(Math.max(1,6*u*(1-u))*spread-1)*expansion;
+        const radius=Math.min(14,Math.round(stretch*1.6));
+        if(!weight||radius<1)continue;
+        const col=(x+720)%720,left=col===0?719:-1,right=col===719?-719:1;
+        // Adjacent tapers can overlap. Keep the kernel with the higher
+        // fraction of weight outside its centre row, independent of order.
+        const amount=weight*Math.min(1,stretch/2);
+        const strength=amount*radius/(radius+1);
+        if(strength<=strongest[col])continue;
+        strongest[col]=strength;
+        const idx=4*(y*720+col)+3;
+        let sum=0,n=0;
+        for(let j=Math.max(-radius,-y);j<=Math.min(radius,360-y);j++){
+          const i=idx+j*2880,w=radius+1-Math.abs(j);
+          sum+=(bands[i+4*left]+2*bands[i]+bands[i+4*right])*w;n+=4*w;
+        }
+        packed[idx-1]=Math.round(bands[idx]+(sum/n-bands[idx])*amount);
+      }
+    }
+  }
+  return packed;
 }

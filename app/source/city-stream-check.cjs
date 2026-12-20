@@ -22,7 +22,7 @@ const accepted=[],discarded=[],maps=[],patches=[],requests=[],local=[],jobs=[];
 const pending=new Set();
 let hold=()=>false,peak=0,vectorPeak=0,workers=0,running=0,maxJobs=0;
 function fetch(url,{signal,credentials}){
-  const m=url.match(/(\d+\/\d+\/\d+)\.(?:pbf|png)$/);
+  const m=url.match(/(\d+\/\d+\/\d+)\.(?:pbf\.gz|png)$/);
   const key=m?.[1]||'meta';
   const request={key,signal,credentials,url};
   requests.push(request);pending.add(request);
@@ -32,7 +32,6 @@ function fetch(url,{signal,credentials}){
     signal.addEventListener('abort',()=>{pending.delete(request);reject(signal.reason)},{once:true});
     if(!hold(key))resolve({
       ok:true,headers:{get:()=>null},
-      json:async()=>({tiles:['https://tiles.openfreemap.org/planet/example/{z}/{x}/{y}.pbf']}),
       arrayBuffer:async()=>new TextEncoder().encode(key).buffer
     });
   }).finally(()=>pending.delete(request));
@@ -92,68 +91,44 @@ function checkOrder(f,keys){
   assert.deepEqual(distances,distances.slice().sort((a,b)=>a-b));
 }
 
-// Neither typing nor pressing Enter in the local field sends an address.
-async function checkAddressConsent(){
-  const app=fs.readFileSync(__dirname+'/../app.js','utf8');
-  const ui=fs.readFileSync(__dirname+'/../city-ui.js','utf8');
-  const o=vm.runInNewContext(app.slice(app.indexOf('const defaults='),app.indexOf('const startingTilt'))+'({...defaults})');
-  assert.equal(o.cityOnline,false);
-  const fields={},sent=[],input={id:'countryQuery',value:'Example Street'};
-  let focused=false;
-  const elements={'#countryQuery':input,'#nearby':{replaceChildren(){}},'#addressBox':{},
-    '#addressBox button':{focus(){focused=true}},'#addressState':{isConnected:true}};
-  const keys=app.slice(app.indexOf('fields.onkeydown='),app.indexOf("fields.addEventListener('change'"));
-  const api=vm.runInNewContext(ui+'\n'+keys+'\n;({cityFind,cityGo})',{
-    fields,o,gpu:true,CityGeo:g,HiveI18n:{language:'en'},renderer:{districts:{tiles:new Map()}},
-    $:key=>elements[key],tr:key=>key,URL,URLSearchParams,AbortController,AbortSignal,
-    fetch:async (url,options)=>{sent.push({url,options});return {ok:true,json:async()=>({features:[]})}}
-  });
-  const enter=()=>fields.onkeydown({target:input,key:'Enter',preventDefault(){}});
-  api.cityFind(input.value);enter();api.cityGo('address');
-  assert(elements['#addressBox'].hidden&&!focused);assert.equal(sent.length,0);
-  o.cityOnline=true;
-  api.cityFind(input.value);enter();
-  assert(!elements['#addressBox'].hidden&&focused);assert.equal(sent.length,0);
-  api.cityGo('address');await next();
-  assert.equal(sent.length,1);assert.equal(sent[0].url.searchParams.get('q'),input.value);
-  assert.equal(sent[0].options.credentials,'omit');
-  o.cityOnline=false;api.cityFind(input.value);
-  assert(elements['#addressBox'].hidden);assert(sent[0].options.signal.aborted);
-}
-
-// Pan one tile east from central Kyiv, leave the saved area, then return.
-async function checkOfflineCoverage(){
-  const ui=fs.readFileSync(__dirname+'/../city-ui.js','utf8');
-  const elements={'#cityCredit':{},'#cityState':{},'#cityRetry':{}};
-  const o={cityOnline:false,clouds:100};
-  const districts={
-    current:()=>({amount:1,weather:{cloud:20,time:null}}),
-    stats(){
-      const tiles=[...stream.tiles.values()];
-      return {ready:tiles.filter(t=>t.born).length,errors:tiles.filter(t=>t.error).length,issue:stream.issue()};
-    }
-  };
-  const hud=vm.runInNewContext(ui+'\ncityHud',{o,renderer:{districts},$:key=>elements[key],tr:key=>key});
-  const [x,y]=centres.kyiv,count=requests.length;
-  for(const [offset,expected] of [[1,'Partial offline coverage'],[3,'Outside offline coverage'],[0,'Simulated clouds 20%']]){
-    stream.update(at(x+offset,y),false);await next();
-    hud();
-    assert.equal(elements['#cityState'].textContent,expected);
-    assert(elements['#cityRetry'].hidden);
-    assert.equal(o.cityOnline,false);assert.equal(requests.length,count);
+function register(x,y){
+  for(let i=x-1;i<=x+1;i++)for(let j=y-1;j<=y+1;j++){
+    const u=(i+16384)%16384;
+    g.seeds.add('14/'+u+'/'+j);g.seeds.add('12/'+(u>>2)+'/'+(j>>2));
   }
 }
 
 async function test(){
-  await checkAddressConsent();
+  const dem=new Uint8ClampedArray(256*256*4);
+  function set(x,y,h){
+    const i=4*(x+y*256),z=(h+32768)*256;
+    dem.set([z>>16,(z>>8)&255,z&255,255],i);
+  }
+  for(let y=0;y<256;y++)for(let x=0;x<256;x++)set(x,y,x<32?-90:1.75);
+  for(let y=0;y<256;y++)set(42,y,-23);
+  set(165,74,-751.0546875);set(0,0,-103);set(255,255,-105);set(144,230,-12);
+  const corrected=dem.slice();
+  ctx.repairCityDem(corrected);
+  set(165,74,1.75);set(255,255,1.75);
+  assert.equal(corrected.findIndex((v,i)=>v!==dem[i]),-1,'repair isolated coastal pits and retain continuous low terrain');
+  assert(!/fetch\s*\(/.test(fs.readFileSync(__dirname+'/../city-ui.js','utf8')));
   assert.equal(g.seeds.size,44);
   for(const [name,,lat,lon] of g.samples){
+    // The New York pack borders procedural ocean tiles. The view must
+    // retain the same shore test while crossing into measured coverage.
+    if(name==='nyc')ctx.CityCatalog={dry:(a,b)=>g.tile(a,b)[0]<4826.1};
     const xy=g.tile(lat,lon),[lat2,lon2]=g.geo(...xy);
     near(lat2,lat);near(lon2,lon);
     assert.deepEqual(Array.from(xy,Math.floor),centres[name]);
     const f=frame(lat,lon);
-    stream.update(f,false);await next();
+    stream.update(f);await next();
     checkGrid(f);checkOrder(f,accepted.slice(-9));
+    if(name==='nyc'){
+      const tile=stream.tiles.get('14/4825/6157');
+      assert.equal(tile.dry?.[6*13+10],1,'dry boundary in the measured tile');
+      assert.equal(tile.dry[6*13+11],0,'wet gutter over the procedural neighbor');
+      delete ctx.CityCatalog;
+    }
   }
   assert.equal(requests.length,0);
   assert.deepEqual(new Set(local),new Set([...g.seeds].map(k=>'city-'+k)));
@@ -162,59 +137,87 @@ async function test(){
 
   // The 3×3 window straddles four parent tiles. Up to three MVT requests
   // can overlap, but the worker must still receive one job at a time.
+  delete ctx.atlasAsset;
+  ctx.location.protocol='https:';
+  register(5003,6003);register(5004,6004);register(7003,8003);register(6003,7003);
   const a=at(5003,6003),b=at(5004,6004);
-  stream.update(a,true);await next();checkGrid(a);
+  stream.update(a);await next();checkGrid(a);
   checkOrder(a,requests.map(r=>r.key).filter(k=>k.startsWith('14/')));
-  assert.equal(requests.length,14); // 4 DEM + 1 TileJSON + 9 MVT
+  assert.equal(requests.length,13); // 4 DEM + 9 MVT
   assert(peak<=5);assert.equal(maxJobs,1);
   assert(requests.every(r=>r.credentials==='omit'));
   const prev=new Map(stream.tiles),removed=discarded.length;
-  stream.update(a,true);await next();assert.equal(requests.length,14);
-  stream.update(b,true);await next();checkGrid(b);
+  stream.update(a);await next();assert.equal(requests.length,13);
+  stream.update(b);await next();checkGrid(b);
   assert.equal(discarded.length-removed,5);
-  assert.equal(requests.length,19); // four old tiles and all DEM parents reused
+  assert.equal(requests.length,18); // four old tiles and all DEM parents reused
   for(const [k,t] of prev)if(stream.tiles.has(k))assert.equal(stream.tiles.get(k),t);
   assert(jobs.every(j=>j.key===`${j.z}/${j.x}/${j.y}`));
   assert(stream.refine(b.x,b.y,128));await next();
-  assert.equal(requests.length,19);assert.equal(patches.length,1);
+  assert.equal(requests.length,18);assert.equal(patches.length,1);
   assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'14/5004/6004');
 
   // Abandon an entire region in flight and ignore all its failed callbacks.
   const n=accepted.length,h=maps.length;
-  hold=()=>true;stream.update(at(7003,8003),true);await next();
-  const blocked=requests.slice(19);
+  hold=()=>true;stream.update(at(7003,8003));await next();
+  const blocked=requests.slice(18);
   assert.equal(blocked.length,5);assert.equal(pending.size,5);
   assert(!stream.demReady());assert.equal(maps.length,h);
-  hold=()=>false;stream.update(a,true);await next();
+  hold=()=>false;stream.update(a);await next();
   assert(blocked.every(r=>r.signal.aborted));
   assert.equal(pending.size,0);checkGrid(a);
   assert(maps.length>h);checkOrder(a,accepted.slice(n));
   const count=requests.length;
-  stream.update(a,false);await next();
-  assert.equal(requests.length,count);assert.equal(workers,0);
-  assert(!stream.demReady()&&stream.demFailed());
-  assert([...stream.tiles.values()].every(t=>t.error));
+  // Outside the measured packs, derive relief locally and create jobs
+  // without any network requests, including on a fine street inset.
+  ctx.heightAt=()=>.005;
+  stream.update(at(3141,5926));await next();
+  assert.equal(requests.length,count);assert(stream.demReady());
+  assert.equal(maps.at(-1)[0],128);assert.equal(maps.at(-1)[1],104);
+  assert([...stream.tiles.values()].every(t=>t.born&&!t.error));
+  assert(stream.refine(3141.5,5926.5,194));await next();
+  assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'');
+  stream.reset();
+  // Loading a distant city must not build all nine reliefs in the
+  // first frame, nor publish a partially stitched height field.
+  const expected=Buffer.from(maps.at(-1)),start=maps.length;
+  const destination={...at(3141,5926),ahead:true};
+  for(const n of [0,3,6,9]){
+    stream.update(destination);
+    assert.equal([...stream.tiles.values()].filter(t=>t.relief).length,n);
+    assert.equal(stream.demReady(),n===9);
+    assert.equal(maps.length,start+Number(n===9));
+  }
+  assert(expected.equals(Buffer.from(maps.at(-1))));
+  stream.reset();
+  // A reversal can keep six slots, three of which have no relief yet.
+  stream.update(destination);stream.update(destination);
+  stream.update(at(3142,5926));await next();
+  assert(stream.demReady()&&[...stream.tiles.values()].every(t=>t.relief));
+  assert(expected.equals(Buffer.from(maps.at(-1))));
+  assert.equal(requests.length,count);
+  stream.reset();
   // Local file:// sidecars remain usable with networking disabled.
-  delete ctx.atlasAsset;
+  ctx.location.protocol='file:';
   ctx.citySeeds={};
   ctx.atlasScript=async url=>{
     const key=url.match(/^terrain\/city\/(\d+\/\d+\/\d+)\.js$/)[1];
     ctx.citySeeds[key]=Buffer.from(key).toString('base64');
   };
   const kyiv=frame(50.4501,30.5234);
-  stream.update(kyiv,false);await next();checkGrid(kyiv);
+  stream.update(kyiv);await next();checkGrid(kyiv);
   assert.equal(requests.length,count);assert.equal(Object.keys(ctx.citySeeds).length,0);
-  await checkOfflineCoverage();
+  ctx.location.protocol='https:';
 
   // Only the top-left 128×128 area includes known heights. Repeat its last
   // column and row until the three adjacent parent images have arrived.
   hold=key=>key.startsWith('12/')&&key!=='12/1250/1500';
-  stream.update(a,true);await next();
+  stream.update(a);await next();
   assert.equal(pending.size,3);assert(stream.demReady());
   assert(Buffer.from(maps.at(-1)).equals(raster(a.left*64,a.top*64,192,127)));
   const before=maps.length;
   hold=key=>key==='12/1500/1750';
-  stream.update(at(6003,7003),true);await next();
+  stream.update(at(6003,7003));await next();
   assert.equal(pending.size,1);assert(!stream.demReady());assert.equal(maps.length,before);
   stream.reset();assert.equal(workers,0);assert(!stream.demReady());
   assert.equal(pending.size,0);
@@ -222,8 +225,8 @@ async function test(){
   // Requests wrap at ±180°, but retained tiles keep their local window X.
   hold=()=>false;
   for(const x of [0,16383])for(const y of [6003,6004]){
-    const f=at(x,y);
-    stream.update(f,true);await next();checkGrid(f);
+    register(x,y);const f=at(x,y);
+    stream.update(f);await next();checkGrid(f);
     for(const t of stream.tiles.values()){
       assert.equal(t.key,`14/${(t.x+16384)%16384}/${t.y}`);
       assert(t.x>=f.left&&t.x<f.left+3);

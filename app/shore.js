@@ -1,74 +1,180 @@
 'use strict';
-// Wind waves in the camera-relative frame. Only the longest swells retain a
-// coherent phase. Short waves refract around the previous band's crests.
+// The same surface supplies the ray hit, lighting normal and crest foam.
+// Coordinates are metres relative to a periodically rebased camera.
 const shoreGLSL=`
-  vec3 closeWater(vec3 base,vec2 metres,float pixel,vec3 ray,vec3 sunDir,float shallow){
-    vec2 p=metres/4096.;
-    // Warp the fronts with two smooth, periodic gust fields. Integer
-    // coefficients keep both the warp and the phase continuous when the
-    // CPU recentres the camera by any multiple of 4096 metres.
-    vec2 flow=vec2(.00062,-.00039)*swell.x;
-    vec2 slope=vec2(0.);
-    float crest=0.;
-    if(pixel<4.2&&swell.y>0.){
-      vec2 gust=vec2(textureLod(ridgeMap,p+flow,4.).r,
-                     textureLod(ridgeMap,p.yx-flow+.37,4.).r)-.48;
-      vec4 kx=vec4(9.,18.,-9.,153.),ky=vec4(3.,-14.,58.,39.);
-      vec4 pass=1.-smoothstep(vec4(.32),vec4(1.25),pixel*vec4(.015,.035,.09,.242));
-      pass*=1.-smoothstep(.42,4.2,pixel);
-      vec4 phase=6.2831853*fract(p.x*kx+p.y*ky)-swell.x*vec4(.38,.585,.94,1.54);
-      phase+=gust.x*vec4(3.1,-3.6,4.7,6.8)+gust.y*vec4(1.7,4.8,5.2,-6.1);
-      vec4 tilt=cos(phase)*pass*vec4(.0026,.0012,.00048,.00023);
-      slope=vec2(dot(kx,tilt),dot(ky,tilt));
-      crest=dot(sin(phase)*pass,vec4(.11,.12,.15,.17));
+  uniform highp sampler2DArray seaMap;
+  vec4 seaBand(vec2 uv,float band){
+    return (textureLod(seaMap,vec3(uv,band),0.)*255.-128.)*vec4(.0125,.003125,.003125,.0078125);
+  }
+  // Signed metres from the shore, positive offshore. Carry the breaker
+  // toward the same contour that cuts the water, regardless of camera yaw.
+  // Return shallow-water tint, beach coverage, cliff coverage and foam.
+  vec4 breakers(vec2 p,float pixel,float d,vec2 uphill,float cover,inout float land){
+    float slope=length(uphill);
+    float rocks=smoothstep(.049,.138,slope);
+    float span=mix(28.,17.,rocks);
+    cover*=1.-smoothstep(8.,24.,pixel);
+    float influence=cover*(1.-smoothstep(1.1,2.4,abs(d)/span));
+    // Narrow the whole transition, including the quiet water beyond
+    // the breakers. Fading the mask with the foam leaves a grass halo.
+    if(influence<=0.){
+      land=mix(land,1.-step(0.,d),cover);
+      return vec4(0.);
     }
+    vec2 uv=p/4096.;
+    float bar=textureLod(ridgeMap,uv*7.,max(0.,log2(pixel))).r-.48;
+    float seam=textureLod(ridgeMap,uv*48.,max(0.,log2(6.*pixel))).r-.48;
+    d+=bar*4.3+seam*1.6;
+    float amp=min(swell.y,1.3);
+    float time=swell.x;
+    float pulse=time*.173+bar*.22+.09*sin(.45*time+TAU*(uv.x*38.+uv.y*17.));
+    float wash=amp*(.31+.69*sin(TAU*(pulse+.082)));
+    float waterline=d+wash*mix(6.7,1.6,rocks);
+    float aa=.46+pixel;
+    land=mix(land,1.-smoothstep(-aa,aa,waterline),cover);
+    float beach=influence*(1.-smoothstep(8.,span*1.58,abs(d)));
+    // Receding swash leaves a darker, reflective strip above the water.
+    float bank=influence*(1.-smoothstep(2.,d<0.?13.:span*1.96,abs(d)));
+    vec4 result=vec4(bank,beach*(1.-rocks),beach*rocks,0.);
+    if(amp<=0.||swell.w<=0.)return result;
+    // Narrow advancing crest, slower widening foam behind it. Filter
+    // the front in metres before it becomes narrower than one pixel.
+    float phase=fract(pulse+d/span+.5)-.5;
+    float blur=pixel/span;
+    float lip=1.-smoothstep(.007,.062+blur,abs(phase));
+    float trail=smoothstep(-.05-blur,.06+blur,phase)*(1.-smoothstep(.06,.41,phase));
+    vec2 flow=vec2(.014,-.011)*time;
+    float lace=textureLod(ridgeMap,uv*116.+flow+.031*bar,max(0.,log2(15.*pixel))).r;
+    float spray=textureLod(ridgeMap,uv.yx*527.-flow*4.,max(0.,log2(66.*pixel))).r;
+    float froth=.62*lace+.38*spray;
+    float front=lip*smoothstep(.09,.48,froth+.16)+trail*smoothstep(.34,.72,froth);
+    float runup=1.-smoothstep(0.,aa+2.7+lace*3.,abs(waterline));
+    float foam=(front+.92*runup*smoothstep(.12,.58,froth))*
+      smoothstep(-aa,aa,waterline)/(1.+4.*blur);
+    // On steep faces the run-up turns into a burst that rises above
+    // the wet band and falls back in broken rivulets on the rock.
+    if(rocks>0.&&d<6.&&d>-24.){
+      float impact=fract(pulse+.35)-.35;
+      float jet=smoothstep(-.074,.095,impact)*(1.-smoothstep(.095,.49,impact));
+      if(jet>0.){
+        // Advect spray up the face along the projected terrain gradient.
+        // Its fine fringe separates into droplets before the drain-back.
+        vec2 climb=uphill*(jet/slope);
+        float plume=textureLod(ridgeMap,uv*78.-climb*.165,max(0.,log2(10.*pixel))).r;
+        float reach=jet*(3.+7.*lace+11.*plume);
+        float sheet=smoothstep(-reach-2.-aa,-reach+2.+aa,d);
+        float droplets=smoothstep(-reach-5.,-reach,d)*smoothstep(.47,.86,spray);
+        float mist=sheet*(.34+.85*plume)+.73*droplets;
+        foam+=rocks*jet*mist*(1.-smoothstep(0.,6.,d))*smoothstep(-24.,-18.,d);
+      }
+    }
+    result.w=sat(foam*influence*amp*swell.w*1.76);
+    return result;
+  }
+  vec3 closeWater(vec3 base,vec2 metres,float distanceM,float pixel,vec3 ray,vec3 sunDir,float shallow,out float offsetM){
+    vec2 p=metres/4096.;
+    vec2 flow=vec2(.00062,-.00039)*swell.x;
+    float strength=min(1.3,swell.y);
+    vec2 slope=vec2(0.);
+    float crest=0.,fold=0.;
+    offsetM=0.;
+    if(pixel<4.2&&strength>0.){
+      // A slow periodic bend separates repeated patches without causing
+      // swimming when the camera crosses a 4096 m boundary.
+      vec2 bend=sin(6.2831853*(mat2(11.,-7.,3.,15.)*p+flow))*.042;
+      vec2 uv=metres/128.+bend;
+      float resolved=1.-smoothstep(.72,4.2,pixel);
+      float lift=resolved*strength*(1.-.56*shallow);
+      float drop=max(.01,-ray.z);
+      // Start on the eye side of the mean plane. Bound the intersection
+      // near the horizon, where many crests project to a single pixel.
+      float scale=lift*smoothstep(.04,.21,drop)*(1.-smoothstep(.38,1.9,pixel));
+      float reach=min(1.48*scale/drop,.88*distanceM);
+      float t=-.48*reach;
+      if(reach>.001){
+        for(int i=0;i<4;i++){
+          vec4 band=seaBand(uv+ray.xy*(t/128.),0.);
+          float error=t*drop+scale*band.x;
+          float gradient=drop+scale*dot(ray.xy,band.yz);
+          t=clamp(t-error/max(.11,gradient),-reach,reach);
+        }
+        offsetM=t;
+      }
+      vec4 mainSea=seaBand(uv+ray.xy*(offsetM/128.),0.);
+      slope=mainSea.yz*resolved*(1.-.38*shallow);
+      crest=mainSea.x*resolved;
+      fold=mainSea.w*resolved;
+      metres+=ray.xy*offsetM;
+      p=metres/4096.;
+      if(pixel<.61){
+        vec4 chop=seaBand(metres/16.-.073*slope+2.*bend.yx,1.);
+        float detail=1.-smoothstep(.18,.61,pixel);
+        slope+=detail*chop.yz;
+        // A rotated, shorter copy gives crossing wavelets. Only resolve
+        // wavelengths that cover at least a few pixels in this view.
+        if(pixel<.19){
+          vec2 crossUV=mat2(4.,-3.,3.,4.)*(metres/16.)-.16*slope;
+          vec4 crossSea=seaBand(crossUV-swell.x*vec2(.047,.013),1.);
+          float fine=1.-smoothstep(.018,.19,pixel);
+          slope+=mat2(.8,.6,-.6,.8)*crossSea.yz*.86*fine;
+          fold+=.31*crossSea.w*fine;
+        }
+        fold+=.56*chop.w*detail;
+      }
+    }
+    // Frequencies below the grazing ray's footprint merge into a
+    // rougher surface. Keep their reflected light, not isolated spikes.
+    float rough=smoothstep(.18,1.8,pixel);
     // At altitude a pixel covers many breakers. Use the measured pattern of
     // wave trains instead of the few resolved sinusoids repeating to infinity.
-    if(pixel>.25&&pixel<300.&&swell.y>0.){
-      // Two oblique trains share a periodic bend, so recentering by 4096 m
-      // never moves the fronts. Bound the UV stretch by sqrt(2) or sqrt(5)
-      // plus .045 * 2pi when selecting a separate mip level for each train.
+    if(pixel>.25&&pixel<300.&&strength>0.){
       vec2 warp=.045*sin(6.2831853*(p.yx+flow));
       vec2 a=mat2(1.,-1.,1.,1.)*p+flow+warp;
       vec2 b=mat2(2.,-1.,1.,2.)*p-flow-warp.yx;
       vec2 train=vec2(swatch(a,5.,2400./pixel),swatch(b,5.,1600./pixel));
-      slope+=train*vec2(.28,.155)*smoothstep(.25,2.4,pixel);
+      slope+=train*vec2(.39,.26)*smoothstep(.25,1.55,pixel);
+      fold+=.43*rough*(train.x+train.y);
     }
-    float strength=min(1.3,swell.y);
-    // Integer transforms preserve the 4096 m wrap. Rotate and stretch the
-    // wave packets independently to break up parallel bands at grazing angles.
-    float spray=0.;
-    vec2 bend=.12*slope;
-    mat2 wind=mat2(19.,-5.,8.,11.);
-    for(int i=0;i<3;i++){
-      float footprint=pixel*(i==0?2.55:i==1?16.:124.);
-      if(strength<.001||footprint>=6.)break;
-      float resolved=1.-smoothstep(.72,6.,footprint);
-      float lod=max(0.,log2(max(.01,footprint*1.14)));
-      float t=swell.x*(i==0?.009:i==1?.019:.042);
-      vec2 uv=fract(wind*p)+bend;
-      vec2 ripple=vec2(textureLod(ridgeMap,uv-vec2(t,.24*t),lod).r,
-                       textureLod(ridgeMap,uv.yx+vec2(.416+.17*t,.28-.83*t),lod).r)-.48;
-      ripple*=resolved;
-      slope+=ripple*vec2(.34,.245)*(i==1?1.12:.9);
-      crest*=(1.-.27*resolved);
-      crest+=dot(ripple,vec2(.54,.65));
-      spray=max(spray,crest*resolved);
-      bend=.054*ripple.yx;
-      wind=i==0?mat2(84.,-59.,102.,54.):mat2(953.,-163.,389.,624.);
+    // Capillary waves and porous foam share two filtered noise samples.
+    float grain=0.;
+    if(strength>0.&&pixel<1.6){
+      vec2 uv=mat2(84.,-59.,102.,54.)*p-.082*slope;
+      float lod=max(0.,log2(max(.01,24.*pixel)));
+      vec2 noise=vec2(textureLod(ridgeMap,uv-swell.x*vec2(.023,.011),lod).r,
+                      textureLod(ridgeMap,uv.yx-swell.x*vec2(.017,-.034),lod).r)-.48;
+      grain=dot(noise,vec2(.84,1.13))*(1.-smoothstep(.14,1.6,pixel));
+      slope+=noise*.31*(1.-smoothstep(.05,.44,pixel));
+      if(pixel<.15){
+        vec2 capillary=mat2(493.,-261.,387.,593.)*p-.18*slope;
+        float mip=max(0.,log2(max(.01,142.*pixel)));
+        vec2 fleck=vec2(textureLod(ridgeMap,capillary-swell.x*.064,mip).r,
+                        textureLod(ridgeMap,capillary.yx+swell.x*.051,mip).r)-.48;
+        float fine=1.-smoothstep(.012,.15,pixel);
+        grain+=fine*(fleck.x+fleck.y);
+        slope+=fleck*.21*fine;
+      }
     }
-    float incidence=smoothstep(.03,.31,-ray.z);
-    vec3 n=normalize(vec3(-slope*strength*mix(.19,1.,incidence),max(.54,1.-.75*crest*strength)));
+    vec4 tap=waterImpact(ray.xy*distanceM,pixel);
+    float incidence=smoothstep(.018,.19,-ray.z);
+    float compression=sat(fold*.74+.39*crest);
+    vec2 tilt=slope*strength*mix(.19,1.,incidence)-tap.xy*.45;
+    vec3 n=normalize(vec3(-tilt,1.-.38*compression*strength));
     vec3 reflection=reflect(ray,n);
-    float fresnel=.055+.76*pow(1.-sat(dot(-ray,n)),4.);
-    vec3 sky=mix(vec3(.76,.863,.92),vec3(.078,.30,.57),1.-exp(-4.2*abs(reflection.z)));
+    float fresnel=.026+.91*pow(1.-sat(dot(-ray,n)),5.);
+    fresnel=mix(fresnel,.035+.58*pow(1.-sat(-ray.z),4.),.52*rough);
+    vec3 sky=mix(vec3(.79,.89,.95),vec3(.066,.25,.49),1.-exp(-3.9*abs(reflection.z)));
     float beam=sat(dot(reflection,sunDir));
-    float facets=smoothstep(.25,8.,pixel);
-    float flash=mix(2.15,.42,facets)*pow(beam,mix(640.,105.,facets));
+    float facets=smoothstep(.035,2.,pixel);
+    float flash=mix(2.8,.33,facets)*pow(beam,mix(780.,92.,facets));
     sky+=swell.z*smoothstep(-.01,.1,sunDir.z)*vec3(1.,.86,.64)*(.32*pow(beam,32.)+flash);
-    vec3 bed=mix(vec3(.013,.109,.18),vec3(.043,.46,.49),shallow);
-    bed=mix(bed,base,.36)+vec3(.028,.122,.138)*crest*strength;
-    float foam=smoothstep(.37,.69,spray*strength)*swell.w*(.62+.28*shallow);
-    return mix(mix(bed,sky,fresnel),vec3(.79,.91,.94),foam);
+    vec3 bed=mix(vec3(.008,.127,.195),vec3(.028,.434,.45),shallow);
+    bed=mix(bed,base,.27)+vec3(.024,.121,.133)*(crest*.55+.21*fold+.19*grain)*strength;
+    bed+=vec3(.043,.21,.19)*shallow*(compression*compression*strength+tap.w);
+    float breaking=smoothstep(.61,.97,(compression+.35*shallow+.82*grain)*strength);
+    float through=sat(dot(ray,sunDir))*(1.-sat(dot(n,-ray)));
+    bed+=vec3(.008,.175,.139)*through*compression*strength;
+    float foam=sat(breaking*swell.w*(.76+.22*shallow)+tap.z);
+    vec3 surface=mix(mix(bed,sky,fresnel),vec3(.81,.93,.95),foam);
+    return vesselWake(surface,ray.xy*(distanceM+offsetM),pixel,reflection);
   }
 `;

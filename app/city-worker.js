@@ -6,8 +6,9 @@ function cityWorker(){
   let ctx;
   const palette={
     residential:'#bcb9a8',industrial:'#aaa9a1',commercial:'#c5bbac',farm:'#a19965',
-    park:'#819864',grass:'#98a96d',forest:'#426647',sand:'#d5c59d',sports:'#73957a',
-    parking:'#9f9e96',paved:'#b7b3a9',ocean:null,water:'#396779'
+    garden:'#74855b',lawn:'#919763',park:'#819864',grass:'#98a96d',forest:'#426647',
+    sand:'#d5c59d',sports:'#73957a',parking:'#9f9e96',paved:'#b7b3a9',
+    walk:'#b1aa98',ocean:null,water:'#396779'
   };
   const major=new Set(['motorway','trunk','primary','secondary','tertiary']);
   async function unpack(bytes){
@@ -29,7 +30,227 @@ function cityWorker(){
     return data;
   }
 
-  function raster(data,span,size){
+  // Every block is addressed in the same wrapped Mercator lattice. Shared
+  // junctions are pure functions of their world indices, even across a
+  // catalogue boundary or the date line. Keep a gutter for seam-crossing lots.
+  function cityPlan(x,y,districts,dry){
+    const buildings=[],roads=[],areas=[];
+    const data={buildings,roads,areas,land:false,dry,rivers:[],labels:[],streets:[]};
+    if(!districts.length)return data;
+    const nx=16,ny=18,period=16384*nx,edges=new Set();
+    function noise(i,j,k){
+      let h=Math.imul(i&(period-1),374761393)^Math.imul(j,668265263)^Math.imul(k,135631);
+      h=Math.imul(h^(h>>>13),1274126177);
+      return ((h^(h>>>16))>>>0)/4294967296;
+    }
+    function junction(i,j){
+      const u=i+x*nx,v=j+y*ny;
+      const bend=Math.PI*(u&127)/64;
+      return [(i+.52*Math.sin(v*.37)+.33*Math.sin(v*.63+bend)+.13*noise(u,v,1))/nx,
+              (j+.70*Math.sin(bend*6)+.28*Math.sin(bend*9+v*.45)+.12*noise(u,v,2))/ny];
+    }
+    function inside({left,right,top,bottom,ring},u,v){
+      if(u<left||u>right||v<top||v>bottom)return false;
+      let hit=false,a=ring.at(-1);
+      for(const b of ring){
+        if((a[1]>v)!==(b[1]>v)&&u<(b[0]-a[0])*(v-a[1])/(b[1]-a[1])+a[0])hit=!hit;
+        a=b;
+      }
+      return hit;
+    }
+    function road(a,b,i,j,horizontal){
+      const id=((j+3)*32+i+3)*2+Number(horizontal);
+      if(edges.has(id))return;
+      edges.add(id);
+      const arterial=(horizontal?j+y*ny:i+x*nx)%4===0;
+      roads.push({path:[a,b],bridge:false,width:arterial?11:5.7,kind:arterial?'primary':'minor'});
+    }
+    for(let i=-2;i<=nx+1;i++)for(let j=-2;j<=ny+1;j++){
+      const a=junction(i,j),b=junction(i+1,j),c=junction(i+1,j+1),d=junction(i,j+1);
+      const point=(u,v)=>[0,1].map(k=>(1-v)*(a[k]*(1-u)+b[k]*u)+v*(d[k]*(1-u)+c[k]*u));
+      const [u,v]=point(.5,.5);
+      if(u<-.08||u>1.08||v<-.08||v>1.08)continue;
+      let density=-1,city;
+      for(const region of districts){
+        if(!inside(region,u,v))continue;
+        const distance=Math.hypot(u-region.x,v-region.y)/region.radius;
+        const weight=Math.min(1,Math.sqrt(region.population/360000))/(1+4*distance*distance);
+        if(weight>density){density=weight;city=region}
+      }
+      if(!city)continue;
+      if(dry){
+        const land=(x,y)=>dry[Math.round(x*8)+2+(Math.round(y*8)+2)*13];
+        if(!land(u,v)||!land(...a)||!land(...b)||!land(...c)||!land(...d))continue;
+      }
+      road(a,b,i,j,true);road(b,c,i+1,j,false);
+      road(d,c,i,j+1,true);road(a,d,i,j,false);
+      const gx=(x*nx+i)&(period-1),gy=y*ny+j;
+      const hash=k=>noise(gx,gy,k);
+      const mass=noise(gx>>2,gy>>2,7);
+      const artery=(gx&3)===0||(gy&3)===0||(gx&3)===3||(gy&3)===3;
+      // Separate the broad urban footprint from much smaller office clusters.
+      // A dense centre need not imply high-rises on every street.
+      const cluster=noise(gx>>3,gy>>3,27);
+      const intensity=density*(.53+.31*mass+.12*cluster)+(artery?.095:0);
+      // Large parks, industrial parcels, commercial centres and residential
+      // courts share the road frontages. No invented street or place names.
+      const square=districts.some(p=>Math.abs(p.x-u)*nx<.45&&Math.abs(p.y-v)*ny<.45);
+      const park=square||hash(12)<.073+.064*(1.-density);
+      const factory=!park&&mass<.12&&intensity<.35;
+      const business=intensity>.46&&!factory;
+      // Plant residential plots before paving. The shared raster then
+      // excludes entrances, curbs and buildings from the tree mask.
+      const soil=.62*hash(52)+.38*mass;
+      const court=soil<.34?'lawn':soil<.82-.36*intensity?'garden':'residential';
+      const kind=square?'paved':park?'park':factory?'industrial':business?'commercial':court;
+      const quad=(l,t,r,b)=>[point(l,t),point(r,t),point(r,b),point(l,b)];
+      areas.push({kind,rings:[[a,b,c,d]]});
+      if(park)continue;
+      // Metric setbacks, dimensions and heights use the block latitude,
+      // never the moving lens or the quality selected by the device.
+      const span=40075016.69/(16384*Math.cosh(Math.PI*(1-2*(y+v)/16384)));
+      const width=span/nx,depth=span/ny;
+      const side=Math.min(.29,9.5/width),front=Math.min(.29,9.5/depth);
+      const columns=factory?1:Math.max(1,Math.min(3,Math.floor(width/(business?38:29))));
+      const rows=factory||depth<56?1:2;
+      if(rows>1)areas.push({kind:business||hash(53)<.56?'park':'grass',rings:[quad(side,.435,1-side,.565)]});
+      if(artery&&width>64&&hash(48)>.32)
+        areas.push({kind:'park',rings:[quad(.063,front,side,1-front)]});
+      for(let col=0;col<columns;col++)for(let row=0;row<rows;row++){
+        const lot=col*2+row,variation=hash(21+lot);
+        if(!factory&&columns>1&&variation<.07)continue;
+        const w=(1-2*side)/columns,depthLot=(1-2*front)/rows;
+        const inset=(business?.035:.09)+.09*hash(31+lot);
+        const l=side+w*(col+inset),r=side+w*(col+1-inset);
+        const h=depthLot*(factory?.9:(business?.72:.51)+.21*hash(41+lot));
+        const t=row?1-front-h:front;
+        const id=(gy*period+gx)*16+lot*2;
+        const skyline=variation**5*intensity*28*Math.max(0,cluster*2.7-1.42);
+        const height=factory?9:3.2*Math.max(1,Math.round(1+variation*1.7+
+          intensity*(1.6+mass*4.15+skyline)));
+        const tower=height>39,base=tower?9.6:height;
+        const gable=!factory&&height<14&&variation>.29?Math.min(3.2,h*depth*.25):0;
+        // The overview uses this same lot address and finish. Choose the
+        // roof material independently from its shape and the wall colour.
+        // The distant pass recognises industrial blocks by mass alone.
+        // Restrict those lots to the cool slate and zinc range at all scales.
+        const covering=hash(51+lot)*(mass<.12?.45:1),form=hash(61+lot);
+        const flat=factory||!gable&&!tower&&form<(business?.56:.26);
+        // Follow the same bilinear lot lines at every zoom. Walks end
+        // under the sidewalk and do not become roads or traffic routes.
+        if(!business&&!factory&&width>38&&depth>32){
+          const middle=(l+r)*.5,half=Math.min((r-l)*.32,(.94+.87*hash(61+lot))/width);
+          const dx=1.28/width,dy=1.28/depth;
+          areas.push({kind:'walk',owner:id,rings:[
+            quad(middle-half,row?t+h:0,middle+half,row?1:t),
+            quad(l-dx,t-dy,r+dx,t+h+dy)
+          ]});
+        }
+        buildings.push({id,parcel:true,rings:[quad(l,t,r,t+h)],height:base+gable,minHeight:0,
+          gable,form,covering,roofShape:flat?'flat':undefined});
+        if(tower)buildings.push({id:id+1,parcel:true,rings:[quad(l+w*.10,t+.14*h,r-w*.10,t+.86*h)],
+          height,minHeight:base,covering});
+      }
+    }
+    return data;
+  }
+
+  // Sample the sea at the block planner's probes or reserve it in the
+  // finer lot occupancy grid. Paired crossings preserve island holes.
+  function surveyCoast(areas,grid){
+    if(!areas.some(a=>a.kind==='ocean'))return;
+    const size=grid?160:13,scale=grid?128:8,offset=grid?15.5:2;
+    const mask=grid||new Uint8Array(size*size).fill(1);
+    const limit=x=>Math.max(0,Math.min(size,Math.ceil(scale*x+offset)));
+    for(let row=0;row<size;row++){
+      const y=(row-offset)/scale;
+      for(const {kind,rings} of areas){
+        if(kind!=='ocean')continue;
+        const cuts=[];
+        for(const ring of rings){
+          let a=ring[ring.length-1];
+          for(const b of ring){
+            if((a[1]>y)!==(b[1]>y))cuts.push(a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]));
+            a=b;
+          }
+        }
+        cuts.sort((a,b)=>a-b);
+        for(let i=1;i<cuts.length;i+=2){
+          mask.fill(grid?1:0,row*size+limit(cuts[i-1]),row*size+limit(cuts[i]));
+        }
+      }
+    }
+    return mask;
+  }
+
+  // An import can cover just a few blocks. Reserve measured footprints
+  // and rights of way first. Test whole procedural lots (including a
+  // tower's podium), never clip a building at the survey boundary.
+  function mergeSurvey(data,plan,span,extra){
+    const grid=new Uint8Array(160*160);
+    const cell=u=>Math.max(0,Math.min(159,16+Math.floor(u*128)));
+    function occupied(points,margin,mark=false){
+      let l=Infinity,r=-Infinity,t=Infinity,b=-Infinity;
+      for(const [u,v] of points){
+        l=Math.min(l,u);r=Math.max(r,u);t=Math.min(t,v);b=Math.max(b,v);
+      }
+      const d=margin/span,x0=cell(l-d),x1=cell(r+d),y1=cell(b+d);
+      for(let y=cell(t-d);y<=y1;y++){
+        if(mark)grid.fill(1,y*160+x0,y*160+x1+1);
+        else for(let x=x0;x<=x1;x++)if(grid[y*160+x])return true;
+      }
+      return false;
+    }
+    if(data.survey){
+      data.survey.buildings=data.buildings.length;
+      data.survey.roads=data.roads.length;
+    }
+    if(surveyCoast(data.areas,grid)){
+      // Protect channels narrower than a grid cell. Split long edges
+      // before marking their bounds so diagonal shores keep their shape.
+      for(const area of data.areas)if(area.kind==='ocean')for(const ring of area.rings){
+        let a=ring[ring.length-1];
+        for(const b of ring){
+          const dx=b[0]-a[0],dy=b[1]-a[1];
+          const n=Math.max(1,Math.ceil(128*Math.max(Math.abs(dx),Math.abs(dy))));
+          let p=a;
+          for(let i=1;i<=n;i++){
+            const q=i===n?b:[a[0]+dx*i/n,a[1]+dy*i/n];
+            occupied([p,q],0,true);
+            p=q;
+          }
+          a=b;
+        }
+      }
+    }
+    for(const b of data.buildings)occupied(b.rings[0],1,true);
+    // Keep survey footprints. Add only street-map buildings beyond
+    // their bounds, then reserve both before filling procedural lots.
+    if(extra){
+      const additions=extra.filter(b=>!occupied(b.rings[0],0));
+      for(const b of additions){
+        data.buildings.push(b);
+        occupied(b.rings[0],1,true);
+      }
+    }
+    for(const r of data.roads)for(let i=1;i<r.path.length;i++)
+      occupied([r.path[i-1],r.path[i]],r.width*.5+2,true);
+    const kept=new Set();
+    for(const b of plan.buildings){
+      if(b.minHeight?!kept.has(b.id-1):occupied(b.rings[0],1.5))continue;
+      kept.add(b.id);data.buildings.push(b);
+    }
+    for(const road of plan.roads)if(!occupied(road.path,road.width*.5+2))data.roads.push(road);
+    for(const area of plan.areas)if(area.kind!=='walk'||kept.has(area.owner))data.areas.push(area);
+    // On a surveyed coast the raster's ocean cutouts replace coarse
+    // 1-arcminute guesses in the transparent pixels below street level.
+    if(data.areas.some(a=>a.kind==='ocean'))data.land=true;
+    else if(data.survey&&!extra)data.land=false;
+    data.dry=data.land?undefined:plan.dry;
+    return data;
+  }
+
+  function raster(data,span,size,lamps){
     if(ctx?.canvas.width!==size){
       ctx=new OffscreenCanvas(size,size).getContext('2d',{willReadFrequently:true});
     }
@@ -56,7 +277,7 @@ function cityWorker(){
     // Let the surrounding terrain show through gaps in mapped land use.
     // A tile-wide urban/rural switch creates sharp squares at town edges.
     if(data.land??(buildings.length||roads.length||rivers.length||areas.some(a=>a.kind!=='ocean'))){
-      ctx.fillStyle='#78836078';
+      ctx.fillStyle=data.surveyGround?'#879165':'#78836078';
       ctx.fillRect(0,0,size,size);
     }
     const patches=Object.create(null);
@@ -111,14 +332,19 @@ function cityWorker(){
         normal.push({path:b.path,w,artery,walk});
       }
       for(const {path,w,artery,walk} of normal){
-        stroke(path,walk?'#c9bfa9':artery?'#646669':'#777977',w);
+        // A 6.3 m avenue is just 2.2 texels at the compact tile size.
+        // Offset the bright kerbs blended into its edges before linear
+        // filtering. Keep surveyed widths and full-resolution paint.
+        const narrow=w<3.6;
+        const asphalt=artery?(narrow?'#505458':'#646669'):(narrow?'#626565':'#777977');
+        stroke(path,walk?'#c9bfa9':asphalt,w);
       }
       if(data.markings)data.markings(elevated,stroke);
       else if(scale>.17){
         ctx.lineCap='butt';
         ctx.setLineDash([3.8*scale,5.2*scale]);
         for(const {path,w,artery} of normal){
-          if(artery&&w>1.8)stroke(path,'#e7e4caa8',Math.max(.43,.32*scale));
+          if(artery&&w>1.8)stroke(path,w<3.6?'#e7e4ca40':'#e7e4caa8',Math.max(.43,.32*scale));
         }
         ctx.setLineDash([]);
         ctx.lineCap='round';
@@ -148,18 +374,92 @@ function cityWorker(){
       paint(footprint,'#a69b90');
     }
     const pixels=ctx.getImageData(0,0,size,size).data;
-    roadLights(pixels,roads,span,size);
+    roadLights(pixels,roads,span,size,data,lamps);
     return pixels;
+  }
+
+  function structures(data,span,focus,southSpan,size){
+    // Collect only ground-floor walls that passed mesh validation and
+    // the triangle budget. A dense tile may be rebuilt around a new focus.
+    // Keep its shelter field in sync without repainting the street inset.
+    const ground=[],mesh=cityMesh(data.buildings,span,focus,southSpan,ground);
+    const n=size>>1,contact=new Uint8Array(n*n);
+    if(ground.length){
+      const pad=2;
+      const footprint=new Path2D();
+      for(const {rings} of ground)for(const ring of rings){
+        footprint.moveTo(ring[0][0],ring[0][1]);
+        for(let i=1;i<ring.length;i++)footprint.lineTo(ring[i][0],ring[i][1]);
+        footprint.closePath();
+      }
+      ctx.clearRect(0,0,n+2*pad,n+2*pad);
+      ctx.save();
+      ctx.translate(pad+.5,pad+.5);
+      ctx.scale(n-1,n-1);
+      ctx.fillStyle='#000';
+      ctx.fill(footprint);
+      ctx.restore();
+      const width=n+2*pad;
+      blurFootprint(ctx.getImageData(0,0,width,width).data,contact,n,span);
+    }
+    return {mesh,contact,groups:buildingGroups(mesh)};
+  }
+
+  // Keep the accepted vertices and draw order intact. Each conservative
+  // box encloses a contiguous run of whole triangles, including every
+  // roof vertex. The shadow pass always uses the uncut mesh.
+  function buildingGroups(mesh){
+    const step=18*3,stride=8*step;
+    const bounds=new Float32Array(5*Math.ceil(mesh.length/stride));
+    for(let i=0,b=0;i<mesh.length;i+=stride,b+=5){
+      let x=Infinity,y=Infinity,u=-Infinity,v=-Infinity,h=0;
+      const end=Math.min(i+stride,mesh.length);
+      for(let j=i;j<end;j+=8){
+        x=Math.min(x,mesh[j]);y=Math.min(y,mesh[j+1]);
+        u=Math.max(u,mesh[j]);v=Math.max(v,mesh[j+1]);h=Math.max(h,mesh[j+2]);
+      }
+      bounds[b]=x;bounds[b+1]=y;bounds[b+2]=u;bounds[b+3]=v;bounds[b+4]=h;
+    }
+    return {bounds,step};
+  }
+
+  // Gaussian with a two-texel gutter. Transpose the first pass to
+  // keep both sets of filter taps adjacent. Sample the shared boundary
+  // in both tiles, including walls just outside the original viewport.
+  function blurFootprint(mask,contact,n,span){
+    const stride=n+4,pad=2;
+    const sigma=Math.max(.56,Math.min(1.7,3.55*n/span));
+    const a=Math.exp(-.5/(sigma*sigma)),b=a**4,gain=1/(1+2*(a+b));
+    const temp=new Uint8Array(n*stride);
+    for(let i=0;i<stride;i++)for(let j=0,p=4*(i*stride+pad)+3;j<n;j++,p+=4){
+      temp[i+j*stride]=Math.round((mask[p]+a*(mask[p-4]+mask[p+4])+b*(mask[p-8]+mask[p+8]))*gain);
+    }
+    for(let i=0;i<n;i++)for(let j=0,p=i*stride+pad;j<n;j++,p++){
+      contact[i+j*n]=Math.round((temp[p]+a*(temp[p-1]+temp[p+1])+b*(temp[p-2]+temp[p+2]))*gain);
+    }
   }
 
   // The lower half of alpha stores ground coverage, the upper half
   // lamp intensity on opaque pavement. No second colour map or draw
   // call is needed, and the same mask works when UTC changes at runtime.
-  function roadLights(pixels,roads,span,size){
-    for(let i=3;i<pixels.length;i+=4)pixels[i]=(pixels[i]+1)>>1;
+  function roadLights(pixels,roads,span,size,{dry,left=0,top=0,zoom=1}={},lamps){
+    for(let i=3;i<pixels.length;i+=4){
+      // Pad the cutout with marine RGB for linear filtering across the
+      // shore and street inset. Keep zero alpha to reveal the world in flight.
+      if(!pixels[i]){
+        // In flight, transparent areas reveal the world below. The street
+        // sky pass needs a land colour too, including just beyond the city.
+        const pos=i>>2;
+        const land=dry&&dry[28+Math.round(8*(left+pos%size/(size*zoom)))+
+          13*Math.round(8*(top+Math.floor(pos/size)/(size*zoom)))];
+        pixels[i-3]=land?97:24;pixels[i-2]=land?115:69;pixels[i-1]=land?72:99;
+      }
+      else pixels[i]=(pixels[i]+1)>>1;
+    }
     const scale=size/span,radius=Math.max(2,14*scale);
     let remaining=5000,samples=20000;
-    for(const {path,kind,width} of roads){
+    for(const road of roads){
+      const {path,kind,width}=road;
       const artery=major.has(kind);
       if(!artery&&kind!=='minor')continue;
       const step=artery?54:82;
@@ -179,6 +479,8 @@ function cityWorker(){
           const x0=Math.max(0,Math.floor(cx-radius)),x1=Math.min(size,cx+radius);
           const y0=Math.max(0,Math.floor(cy-radius)),y1=Math.min(size,cy+radius);
           const gain=artery?127:91;
+          if(lamps)lamps.push({road,x:(x+dx*next/length)*span,y:(y+dy*next/length)*span,
+            ux:dx*span/length,uy:dy*span/length});
           for(let v=y0;v<y1;v++)for(let u=x0;u<x1;u++){
             const p=(v*size+u)*4+3;
             if(pixels[p]<128||pixels[p-1]>pixels[p-3]+24)continue;
@@ -191,6 +493,70 @@ function cityWorker(){
     }
   }
 
+  // Fit a closed course to actual opaque inland water, after roads and
+  // bridge decks have cut the raster but before finish() tints it.
+  function waterRoute(pixels,span,size,buildings){
+    const scale=size/span;
+    const rgba=new Uint32Array(pixels.buffer,pixels.byteOffset,size*size);
+    const water=new Uint32Array(Uint8Array.of(57,103,121,128).buffer)[0];
+    const wet=(x,y)=>rgba[Math.floor(y)*size+Math.floor(x)]===water;
+    // The full ellipse, inflated for the hull, must fit in the tile.
+    // Check scan lines, not just evenly spaced samples of its perimeter.
+    function clear(x,y,u,v,a,b,h){
+      const skew=u*v*(a*a-b*b)/(h*h),radius=a*b/h;
+      for(let j=Math.ceil(y-h-.5);j+.5<=y+h;j++){
+        const d=j+.5-y,c=x+d*skew;
+        const r=radius*Math.sqrt(Math.max(0,1-(d/h)**2));
+        const end=j*size+Math.floor(c+r-.5);
+        for(let i=j*size+Math.ceil(c-r-.5);i<=end;i++)if(rgba[i]!==water)return false;
+      }
+      // Elevated building parts have no footprint in the colour raster.
+      for(const building of buildings)if(building.minHeight>=1){
+        let outside=15;
+        for(const [px,py] of building.rings[0]){
+          const dx=px*size-x,dy=py*size-y;
+          const l=dx*u+dy*v,w=dy*u-dx*v;
+          outside&=(l< -a?1:l>a?2:0)|(w< -b?4:w>b?8:0);
+          if(!outside)return false;
+        }
+      }
+      return true;
+    }
+    // Largest first. A low-discrepancy sequence gives the same candidates
+    // on desktop and compact tiles. Minimum turn radius b²/a exceeds 21m.
+    let remaining=24;
+    for(const [length,width] of [[250,112],[164,72],[110,54],[76,40]]){
+      const b=(width+8)*scale+1,a=b*length/width;
+      if(a*2>=size)continue;
+      for(let i=0;i<896;i++){
+        const x=((.5+i*.754877666)%1)*size,y=((.5+i*.569840291)%1)*size;
+        if(x<b||y<b||x+b>=size||y+b>=size||!wet(x,y)||
+           !wet(x-b,y)||!wet(x+b,y)||!wet(x,y-b)||!wet(x,y+b))continue;
+        for(let k=0;k<8;k++){
+          const u=Math.cos(k*Math.PI/8),v=Math.sin(k*Math.PI/8);
+          const w=Math.hypot(u*a,v*b),h=Math.hypot(v*a,u*b);
+          if(x<w||y<h||x+w>=size||y+h>=size||!wet(x-a*u,y-a*v)||!wet(x+a*u,y+a*v)||
+             !wet(x-b*v,y+b*u)||!wet(x+b*v,y-b*u))continue;
+          if(clear(x,y,u,v,a,b,h))return [x/size,y/size,u,v,length,width];
+          if(!--remaining)return;
+        }
+      }
+    }
+  }
+
+  // Bits W/N/E/S. Only an opaque river or lake can seed an extension.
+  // Ocean cutouts retain marine RGB too, but have no coverage.
+  function riverEdges(pixels,size){
+    const wet=i=>pixels[i+3]>=120&&pixels[i+2]-pixels[i]>=46;
+    let edges=0;
+    for(let i=0;i<size&&edges!==15;i++){
+      if(wet(4*i*size))edges|=1;
+      if(wet(4*i))edges|=2;
+      if(wet(4*((i+1)*size-1)))edges|=4;
+      if(wet(4*((size-1)*size+i)))edges|=8;
+    }
+    return edges;
+  }
   function streetPatch(data,span,size,focus,width){
     if(!Number.isFinite(focus?.x)||!Number.isFinite(focus?.y)||!(width>=50&&width<=500))
       throw Error('Invalid street patch extent');
@@ -216,8 +582,9 @@ function cityWorker(){
       .map(r=>({...r,path:project(r.path)}));
     const roads=lines(data.roads);
     const patch={
+      dry:data.dry,surveyGround:data.surveyGround,left,top,zoom,
       areas:polygons(data.areas),buildings:polygons(data.buildings),roads,rivers:lines(data.rivers),
-      land:!!(data.buildings.length||data.roads.length||data.rivers.length||data.areas.some(a=>a.kind!=='ocean')),
+      land:data.land??!!(data.buildings.length||data.roads.length||data.rivers.length||data.areas.some(a=>a.kind!=='ocean')),
       curb(path,outer,inner,stroke){
         // Slabs, the bevel of the kerb, and its narrow drainage channel.
         // All of these precede the common asphalt pass so junctions stay open.
@@ -293,7 +660,7 @@ function cityWorker(){
     return raster(patch,width,size);
   }
 
-  function finish(pixels,span,size,z,x,y){
+  function finish(pixels,span,size,z,x,y,cutouts){
     // Use the *visible* opaque vegetation colours as the planting mask
     // before tinting the ground. Roads, sports fields, courtyards, roofs,
     // water and even the antialiased edges of those features stay clear.
@@ -328,9 +695,13 @@ function cityWorker(){
       noise(j,32,8);noise(j,8,6);
       for(let i=0;i<size;i++){
         const index=j*size+i,p=index*4;
+        // A single translucent texel keeps the underlying terrain visible
+        // in this whole cell. Collect the 32-byte mask during the tint pass.
+        if(cutouts&&pixels[p+3]<128)cutouts[(j*16/size)|0]|=1<<((i*16/size)|0);
         if(!pixels[p+3])continue;
         const rgb=(pixels[p]<<16)|(pixels[p+1]<<8)|pixels[p+2];
-        const density=rgb===0x426647?255:rgb===0x819864?106:rgb===0x98a96d?23:0;
+        const density=rgb===0x426647?255:rgb===0x819864?106:rgb===0x98a96d?23:
+          rgb===0x74855b?79:rgb===0x919763?34:0;
         if(density){mask[index]=density;cover+=density}
         const natural=density||rgb===0xa19965||rgb===0xd5c59d;
         const tint=(natural?row[i]:row[i]*.32)+(rand()-.5)*(natural?17:8);
@@ -376,36 +747,260 @@ function cityWorker(){
     return {streets,labels};
   }
 
-  self.onmessage=async({data:{id,z,x,y,bytes,span,size,focus,patch,width,refine}})=>{
+  function streetProps(data,pixels,span,size,x,y,lamps=[]){
+    // Leave room inside the tile for a whole car, even at a pack boundary.
+    // Candidate centres live in metre cells. Sweep intersecting roads and
+    // building envelopes over them before committing a single instance.
+    const roads=data.roads;
+    if(!roads.length||!(span>32&&span<=4096))return new Float32Array();
+    const scale=size/span,step=16,n=Math.ceil(span/step),limit=1536;
+    const heads=new Int32Array(n*n),next=new Int32Array(limit*2+1);
+    const owner=new Int32Array(next.length),out=new Float32Array(next.length*4);
+    // Bound the multiplicative work on unusually long buffered roads or
+    // highly detailed coastlines. Never publish partially checked locations.
+    let count=0,available=0,budget=1500000;
+    const street=r=>!r.bridge&&
+      (r.kind==='minor'||r.kind==='primary'||r.kind==='secondary'||r.kind==='tertiary');
+    const eligible=r=>r.width>=5.4&&street(r);
+    const owners=new Map();
+    for(let i=0;i<roads.length;i++){
+      if(street(roads[i]))owners.set(roads[i],-1-i);
+      if(!eligible(roads[i]))continue;
+      const path=roads[i].path;
+      for(let j=1;j<path.length;j++){
+        const a=path[j-1],b=path[j],dx=b[0]-a[0],dy=b[1]-a[1];
+        available+=Math.max(0,span*Math.sqrt(dx*dx+dy*dy)-16);
+      }
+    }
+    if(!available&&!lamps.length)return new Float32Array();
+    const density=Math.min(1,14500/available);
+    const salt=Math.imul(x&16383,73856093)^Math.imul(y,19349663);
+    let state;
+    function rand(){
+      state=(Math.imul(1664525,state)+1013904223)|0;
+      return (state>>>0)/4294967296;
+    }
+    function clear(u,v){
+      const p=4*((u*scale|0)+size*(v*scale|0));
+      return pixels[p+3]>=110&&pixels[p+2]-pixels[p]<20&&
+        !(pixels[p]===166&&pixels[p+1]===155&&pixels[p+2]===144);
+    }
+    function place(u,v,ux,uy,id,seed){
+      if(count>=next.length-1||u<3||v<3||u>=span-3||v>=span-3||!clear(u,v))return;
+      if(id>0&&(!clear(u-2.2*ux,v-2.2*uy)||!clear(u+2.2*ux,v+2.2*uy)))return;
+      const cell=(u/step|0)+(v/step|0)*n;
+      count++;
+      next[count]=heads[cell];heads[cell]=count;owner[count]=id;
+      const at=count*4;
+      out[at]=u;out[at+1]=v;out[at+2]=Math.atan2(uy,ux);out[at+3]=seed;
+    }
+    // Keep poles on the bright side of the very same baked light samples.
+    // Negative owners identify full paths, positive owners individual segments.
+    state=salt;
+    for(let i=0;i<lamps.length;i++){
+      const lamp=lamps[i],id=owners.get(lamp.road);
+      if(!id)continue;
+      const offset=lamp.road.width*.5+.5;
+      place(lamp.x-lamp.uy*offset,lamp.y+lamp.ux*offset,lamp.ux,lamp.uy,id,2+rand());
+    }
+    let segment=0;
+    for(let i=0;i<roads.length;i++){
+      const road=roads[i],path=road.path;
+      if(!eligible(road)){segment+=path.length-1;continue}
+      for(let j=1;j<path.length;j++){
+        segment++;
+        const a=path[j-1],b=path[j],dx=b[0]-a[0],dy=b[1]-a[1];
+        const d=Math.sqrt(dx*dx+dy*dy),length=span*d;
+        if(length<22)continue;
+        const ux=dx/d,uy=dy/d;
+        state=salt^Math.imul(segment,374761393);
+        const ticks=Math.max(1,Math.floor((length-12)/7.6));
+        if((budget-=ticks)<0)return new Float32Array();
+        const first=(length-(ticks-1)*7.6)*.5;
+        let side=rand()<.5?-1:1;
+        for(let k=0;k<ticks;k++){
+          if(rand()>=density*.39)continue;
+          if(rand()<.26)side=-side;
+          const offset=(road.width*.5-1.16)*side;
+          const along=first+k*7.6+(rand()-.5)*.8;
+          const u=a[0]*span+along*ux-uy*offset,v=a[1]*span+along*uy+ux*offset;
+          place(u,v,ux*side,uy*side,segment,rand());
+        }
+      }
+    }
+    // Clear junctions and driveways, including crossings without an MVT
+    // vertex. Do not rely on asphalt colours to detect another road.
+    segment=0;
+    const rivers=data.rivers||[];
+    for(let i=0;i<roads.length+rivers.length;i++){
+      const road=i<roads.length?roads[i]:rivers[i-roads.length],path=road.path;
+      if(road.kind==='path'||road.kind==='track'||road.bridge){segment+=path.length-1;continue}
+      for(let j=1;j<path.length;j++){
+        segment++;
+        const a=path[j-1],b=path[j],ax=a[0]*span,ay=a[1]*span,bx=b[0]*span,by=b[1]*span;
+        const dx=bx-ax,dy=by-ay,inv=1/Math.max(1e-8,dx*dx+dy*dy);
+        const guard=road.width*.5+4.15;
+        const x0=Math.max(0,(Math.min(ax,bx)-guard)/step|0),x1=Math.min(n-1,(Math.max(ax,bx)+guard)/step|0);
+        const y0=Math.max(0,(Math.min(ay,by)-guard)/step|0),y1=Math.min(n-1,(Math.max(ay,by)+guard)/step|0);
+        if(x1<x0||y1<y0)continue;
+        if((budget-=(x1-x0+1)*(y1-y0+1))<0)return new Float32Array();
+        for(let t=y0;t<=y1;t++)for(let s=x0;s<=x1;s++){
+          for(let k=heads[s+t*n];k;k=next[k]){
+            if(--budget<0)return new Float32Array();
+            if(!owner[k]||owner[k]===segment||owner[k]===-i-1)continue;
+            const u=out[k*4]-ax,v=out[k*4+1]-ay;
+            const f=Math.min(1,Math.max(0,(u*dx+v*dy)*inv));
+            const rx=u-f*dx,ry=v-f*dy;
+            if(rx*rx+ry*ry<guard*guard)owner[k]=0;
+          }
+        }
+      }
+    }
+    // At a diagonal street, the building box may stretch across both
+    // lanes. Use the actual walls, including the car's corner clearance.
+    function touches(rings,x,y,radius){
+      let hit=false;
+      for(const ring of rings){
+        if((budget-=ring.length)<0)return true;
+        let a=ring[ring.length-1];
+        for(let j=0;j<ring.length;j++){
+          const b=ring[j],dx=b[0]-a[0],dy=b[1]-a[1],u=x-a[0],v=y-a[1];
+          if((a[1]>y)!==(b[1]>y)&&u<dx*v/dy)hit=!hit;
+          const t=Math.max(0,Math.min(1,(dx*u+dy*v)/Math.max(1e-14,dx*dx+dy*dy)));
+          const rx=u-t*dx,ry=v-t*dy;
+          if(rx*rx+ry*ry<radius*radius)return true;
+          a=b;
+        }
+      }
+      return hit;
+    }
+    const areas=data.areas||[],buildings=data.buildings||[];
+    for(let i=0;i<buildings.length+areas.length;i++){
+      const wet=i>=buildings.length;
+      const area=wet?areas[i-buildings.length]:buildings[i];
+      if(wet&&area.kind!=='water'&&area.kind!=='ocean')continue;
+      const ring=area.rings[0];
+      let l=Infinity,r=-Infinity,t=Infinity,b=-Infinity;
+      for(let j=0;j<ring.length;j++){
+        const u=ring[j][0],v=ring[j][1];
+        if(u<l)l=u;if(u>r)r=u;if(v<t)t=v;if(v>b)b=v;
+      }
+      l=l*span-2.7;r=r*span+2.7;t=t*span-2.7;b=b*span+2.7;
+      const x0=Math.max(0,l/step|0),x1=Math.min(n-1,r/step|0);
+      const y0=Math.max(0,t/step|0),y1=Math.min(n-1,b/step|0);
+      if(x1<x0||y1<y0)continue;
+      if((budget-=(x1-x0+1)*(y1-y0+1))<0)return new Float32Array();
+      for(let v=y0;v<=y1;v++)for(let u=x0;u<=x1;u++){
+        for(let k=heads[u+v*n];k;k=next[k]){
+          if(--budget<0)return new Float32Array();
+          if(!owner[k])continue;
+          const x=out[k*4],y=out[k*4+1];
+          if(x>=l&&x<=r&&y>=t&&y<=b&&
+            touches(area.rings,x/span,y/span,(owner[k]<0?.66:2.7)/span))owner[k]=0;
+          if(budget<0)return new Float32Array();
+        }
+      }
+    }
+    // Lamps win over parking spaces. Also remove duplicate lamps at the
+    // joins of separately encoded pieces of one uninterrupted street.
+    for(let k=1;k<=count;k++)if(owner[k]<0){
+      const u=out[k*4],v=out[k*4+1],a=u/step|0,b=v/step|0;
+      for(let j=Math.max(0,b-1);j<=Math.min(n-1,b+1);j++)
+        for(let i=Math.max(0,a-1);i<=Math.min(n-1,a+1);i++)
+          for(let t=heads[j*n+i];t>k;t=next[t]){
+            const dx=out[t*4]-u,dy=out[t*4+1]-v;
+            if(dx*dx+dy*dy<(owner[t]<0?100:10.24))owner[t]=0;
+          }
+    }
+    let at=0;
+    for(let k=1;k<=count&&at<limit*4;k++)if(owner[k]){
+      out[at++]=out[k*4]/span;out[at++]=out[k*4+1]/span;
+      out[at++]=out[k*4+2];out[at++]=out[k*4+3];
+    }
+    return out.slice(0,at);
+  }
+
+  // Merge providers by layer, never concatenate two copies of a road
+  // network. The secondary tile is only fetched for incomplete coverage.
+  async function compose({z,x,y,bytes,span,districts,infill,dry,layers,canFill}){
+    const local=districts?null:decodeCity(await unpack(bytes),z,x,y);
+    let remote;
+    for(const layer of layers||[]){
+      let tile;
+      try{tile=decodeCity(await unpack(layer),z,x,y)}
+      catch{continue}
+      if(tile.survey)continue; // Private pack metadata is local only.
+      if(!remote){remote=tile;continue}
+      for(const key of ['buildings','roads','streets','areas','rivers','labels']){
+        if(!remote[key].length)remote[key]=tile[key];
+      }
+    }
+    const regions=infill||districts||[];
+    const roads=local?.roads.length||remote?.roads.length;
+    const buildings=local?.buildings.length||remote?.buildings.length;
+    if(canFill&&(!remote||(!roads||!buildings)&&
+      (regions.length||roads||buildings||!remote.areas.length)))return;
+    let data=local||remote,extra;
+    if(!data)return cityPlan(x,y,regions,dry);
+    if(local&&remote){
+      for(const key of ['roads','streets','rivers','labels'])if(!local[key].length)local[key]=remote[key];
+      const ocean=local.areas.some(a=>a.kind==='ocean');
+      for(const area of remote.areas)if(!ocean||area.kind!=='ocean')local.areas.push(area);
+      extra=remote.buildings;
+    }
+    if(data.survey||remote&&regions.length&&(!roads||!buildings)){
+      const coast=surveyCoast(data.areas);
+      data.surveyGround=!!coast;
+      const plan=cityPlan(x,y,remote&&buildings&&roads?[]:regions,coast||dry);
+      if(remote&&roads)plan.roads=[];
+      if(remote&&buildings){
+        // Avoid invented footprints in measured parks, squares and ports.
+        plan.buildings=[];plan.areas=[];
+      }
+      mergeSurvey(data,plan,span,extra);
+    }
+    return data;
+  }
+  self.onmessage=async({data:job})=>{
+    const {id,z,x,y,span,southSpan,size,focus,patch,width,refine}=job;
     try{
       if(!(span>0&&Number.isFinite(span))||!(size===512||size===640||size===768||size===1024))throw Error('Invalid city tile dimensions');
-      const data=decodeCity(await unpack(bytes),z,x,y);
+      const data=await compose(job);
+      if(!data)return self.postMessage({id,more:true});
       if(patch){
-        const pixels=streetPatch(data,span,size,focus,width);
-        const mesh=refine?cityMesh(data.buildings,span,focus):null;
-        self.postMessage({id,patch:true,pixels,mesh},mesh?[pixels.buffer,mesh.buffer]:[pixels.buffer]);
+        const pixels=streetPatch(data,span,1024,focus,width);
+        const {mesh,contact,groups}=refine?structures(data,span,focus,southSpan,size):{};
+        self.postMessage({id,patch:true,pixels,mesh,contact,groups},mesh?[pixels.buffer,mesh.buffer,contact.buffer,groups.bounds.buffer]:[pixels.buffer]);
         return;
       }
       const counts={buildings:data.buildings.length,roads:data.roads.length,areas:data.areas.length,
+        survey:data.survey,
+        water:!!data.rivers.length||data.areas.some(a=>a.kind==='water'||a.kind==='ocean'),
         tallest:data.buildings.reduce((h,b)=>Math.max(h,b.height),0)};
-      const pixels=raster(data,span,size);
-      const trees=finish(pixels,span,size,z,x,y);
-      const mesh=cityMesh(data.buildings,span,focus);
+      const lamps=[],pixels=raster(data,span,size,lamps);
+      const props=streetProps(data,pixels,span,size,x,y,lamps);
+      if(counts.water)counts.riverEdges=riverEdges(pixels,size);
+      const route=data.areas.some(a=>a.kind==='water')?waterRoute(pixels,span,size,data.buildings):undefined;
+      counts.cutouts=new Uint16Array(16);
+      const trees=finish(pixels,span,size,z,x,y,counts.cutouts);
+      const {mesh,contact,groups}=structures(data,span,focus,southSpan,size);
       const {streets,labels}=names(data,focus);
-      // Visible labels are thinned. Snapping needs all named street segments.
+      // Procedural streets are unnamed, but still provide navigation paths.
+      const paths=data.survey||!data.streets.length?data.roads:data.streets;
       let coordinates=0;
-      for(const s of data.streets)if(s.kind!=='rail'&&s.kind!=='transit')
+      for(const s of paths)if(s.kind!=='rail'&&s.kind!=='transit')
         coordinates+=Math.max(0,s.path.length-1)*4;
       const lines=new Float32Array(Math.min(80000,coordinates));
       let k=0;
-      for(const s of data.streets){
+      for(const s of paths){
         if(s.kind==='rail'||s.kind==='transit')continue;
         for(let i=1;i<s.path.length&&k<lines.length;i++){
           const a=s.path[i-1],b=s.path[i];
           lines[k++]=a[0];lines[k++]=a[1];lines[k++]=b[0];lines[k++]=b[1];
         }
       }
-      self.postMessage({id,mesh,trees,pixels,streets,labels,counts,paths:lines},[mesh.buffer,trees.buffer,pixels.buffer,lines.buffer]);
+      self.postMessage({id,mesh,trees,pixels,contact,groups,streets,labels,counts,route,paths:lines,props},
+        [mesh.buffer,trees.buffer,pixels.buffer,lines.buffer,props.buffer,contact.buffer,groups.bounds.buffer]);
     }catch(error){self.postMessage({id,error:String(error.message||error)})}
   };
 }

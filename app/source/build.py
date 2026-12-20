@@ -50,6 +50,10 @@ def tile_size(data):
 # Use the web loader's exact files for local helpers and the portable build.
 resources=(root/'resources.js').read_text()
 files=json.loads(re.search(r'const surfaceFiles=Object.freeze[(]({.*?})[)];',resources,re.S)[1])
+chart=json.loads(re.search(r'const chartLayers=Object.freeze[(](\[.*?\])[)];',resources,re.S)[1])
+shared_tiles=set(json.loads(re.search(r'const sharedChartTiles=new Set[(](\[.*?\])[)];',resources,re.S)[1]))
+if not shared_tiles.issubset(inventory('',8)):
+    raise ValueError('Unknown shared terrain tile')
 if args.refresh_textures:
     from PIL import Image
     for key,size in [('ice',(2048,1536)),('moon',(800,400)),('elevation',(2048,1024))]:
@@ -65,10 +69,14 @@ for key in ('realms','hive','basin','overview'):
 
 urls = []
 layers=[(layer['prefix'],layer['max']+1,layer['residentLevel']+1,layer['hole']) for layer in outer]
-for prefix,levels,first,hole in [('',8,0,0),*layers,('height/',1,0,0)]:
+for prefix,levels,first,hole in [('',8,0,0),('generated/',8,0,0),*layers,('height/',1,0,0)]:
     start = len(urls)
     for key in inventory(prefix,levels,first,hole):
         p = blobs / (key + '.webp')
+        if prefix=='generated/' and key[len(prefix):] in shared_tiles:
+            if p.exists():
+                raise ValueError(f'Unused duplicate of a shared tile: {key}')
+            continue
         data = p.read_bytes()
         if tile_size(data) != ((600,600) if prefix=='height/' else (516,516)):
             raise ValueError(f'Invalid dimensions for WebP tile: {key}')
@@ -78,22 +86,27 @@ for prefix,levels,first,hole in [('',8,0,0),*layers,('height/',1,0,0)]:
             uri = 'data:image/webp;base64,' + base64.b64encode(data).decode()
             sidecar.write_text(f'window.terrainData("{key}","{uri}");\n')
     print(f'{len(urls)-start} tiles verified in {blobs/prefix}')
-def image_uri(key):
+def image_uri(key,generated=False):
     path=root/files[key]
+    if generated and key in chart:
+        path=blobs/'generated'/path.relative_to(blobs)
     mime={'.png':'png','.jpg':'jpeg','.webp':'webp'}[path.suffix]
     return f'data:image/{mime};base64,'+base64.b64encode(path.read_bytes()).decode('ascii')
 
-def image_table(keys):
-    return '{'+','.join(key+":'"+image_uri(key)+"'" for key in keys)+'}'
+def image_table(keys,generated=False):
+    return '{'+','.join(key+":'"+image_uri(key,generated)+"'" for key in keys)+'}'
 
 def write_helpers():
     # Keep GL-only samplers and neighbouring cells out of the Canvas payload.
-    shared=('ice','moon','lights','land','elevation','day','overview')
-    (root/'textures.js').write_text('const textures='+image_table(shared)+';\n')
+    shared=('moon','land','elevation','overview')
+    layers=[key for key in chart if key!='materials']
+    (root/'textures.js').write_text(
+        'const textures='+image_table(shared)+';\n'
+        'const chartTextures=surfacePrefix?'+image_table(layers,True)+':'+image_table(layers)+';\n')
     (root/'hive-data.js').write_text('globalThis.hiveImages='+image_table(('hive','basin','ledge'))+';\n')
-    for key,name,identifier in [('realms','relief','reliefData'),('materials','materials-data','materialData'),
-                                ('observed','observed','OBSERVED')]:
-        (root/(name+'.js')).write_text(f"const {identifier}='{image_uri(key)}';\n")
+    (root/'relief.js').write_text(f"const reliefData='{image_uri('realms')}';\n")
+    (root/'materials-data.js').write_text(
+        f"const materialData=surfacePrefix?'{image_uri('materials', True)}':'{image_uri('materials')}';\n")
 
     data=(blobs/'base'/'weather.grib2').read_bytes()
     chunks=[]
@@ -111,7 +124,7 @@ def write_helpers():
 
 weather=write_helpers()
 page=(root/'index.html').read_text()
-base_scripts=('textures.js','observed.js','weather-data.js','forecast.js','relief.js','materials-data.js')
+base_scripts=('textures.js','weather-data.js','forecast.js','relief.js','materials-data.js')
 page=page.replace('<!-- Deferred base assets. -->','\n'.join(
     f'<script defer src="{js}"></script>' for js in base_scripts))
 page=page.replace('<!-- Deferred hive textures. -->','<script defer src="hive-data.js"></script>')
@@ -124,6 +137,10 @@ page=page.replace('"logo.svg"', '"data:image/svg+xml;base64,'+logo+'"')
 pref,post=page.split('</body>')
 script_pattern=r'^[ \t]*<script defer src="([^"]+)"></script>[ \t]*\n'
 scripts=re.findall(script_pattern,pref,re.M)
+# The web version defers this download. Embed it ahead of its decoder so
+# the portable edition never has to request a script beside the HTML file.
+if 'city-data.js' not in scripts:
+    scripts.insert(scripts.index('city-catalog.js'),'city-data.js')
 if not set(base_scripts)<=set(scripts) or scripts[-1]!='app.js':
     raise ValueError('Missing standalone assets or startup script')
 
@@ -158,7 +175,7 @@ def offline_source(stream,js):
             keys.append(f'snapshot-{i}')
             asset(stream,keys[-1],record)
         return f'globalThis.weatherSnapshot=atlasEntries({json.dumps(keys)});'
-    if js in ('textures.js','hive-data.js','relief.js','materials-data.js','observed.js'):
+    if js in ('textures.js','hive-data.js','relief.js','materials-data.js'):
         def image(match):
             key=js+'-'+str(match.start())
             asset(stream,key,match[2])
@@ -184,8 +201,8 @@ def write_city_tiles(stream):
     # Keep one inert block per tile, in the same format as the file:// sidecars.
     for level,suffix,count,magic in [('14','.pbf.gz',36,b'\x1f\x8b'),('12','.png',8,b'\x89PNG\r\n\x1a\n')]:
         files=sorted((blobs/'city'/level).glob('*/*'+suffix))
-        if len(files)!=count:
-            raise ValueError(f'Expected {count} city tiles at z{level}, found {len(files)}')
+        if len(files)<count:
+            raise ValueError(f'Expected at least {count} city tiles at z{level}, found {len(files)}')
         for path in files:
             key=path.relative_to(blobs/'city').as_posix()[:-len(suffix)]
             data=path.read_bytes()
@@ -200,13 +217,15 @@ tmp=dst.with_suffix('.html.part')
 with tmp.open('w') as stream:
     stream.write(re.sub(script_pattern,'',pref,flags=re.M))
     stream.write(reader)
-    for name in ('ground','ground-shape'):
-        data=(blobs/'base'/(name+'.webp')).read_bytes()
-        if tile_size(data)!=(2048,2048):
-            raise ValueError(f'Unexpected surface atlas size: {name}')
-        uri='data:image/webp;base64,'+base64.b64encode(data).decode()
-        (blobs/'base'/(name+'.js')).write_text("globalThis.groundAsset='"+uri+"';\n")
-        asset(stream,name,uri)
+    for prefix in ('','generated/'):
+        for name in ('ground','ground-shape'):
+            path=blobs/prefix/'base'/(name+'.webp')
+            data=path.read_bytes()
+            if tile_size(data)!=(2048,2048):
+                raise ValueError(f'Unexpected surface atlas size: {path}')
+            uri='data:image/webp;base64,'+base64.b64encode(data).decode()
+            path.with_suffix('.js').write_text("globalThis.groundAsset='"+uri+"';\n")
+            asset(stream,prefix+name,uri)
     for js in scripts:
         if js=='app.js':
             asset(stream,'lines',base64.b64encode((blobs/'base'/'lines.bin').read_bytes()).decode('ascii'))

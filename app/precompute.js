@@ -3,9 +3,10 @@
 // One short-lived worker, including in the standalone file:// edition.
 // Only the small boundary samples cross to it. The completed mesh buffers
 // return by ownership transfer, with no duplicate cell polygons attached.
-function precomputeScene(){
+function precomputeScene(zones,state){
+  const {regionSize}=state;
   let worker,url,timer,resolve;
-  const state={pending:true,ready:new Promise(done=>{resolve=done})};
+  state.ready=new Promise(done=>{resolve=done});
   function finish(result){
     if(!state.pending)return;
     clearTimeout(timer);
@@ -18,6 +19,7 @@ function precomputeScene(){
         delete batch.owner;
       }
       state.shells=shells;state.cavern=cavern;
+      state.regions=result.regions;
     }
     // Missing meshes are computed lazily by the same synchronous builders.
     state.pending=false;
@@ -44,15 +46,18 @@ function precomputeScene(){
         ${shellRecords}
         ${shellMesh}
         ${cavernMesh}
+        ${waterPlanes}
+        ${basinLevels}
+        const regions=basinLevels(data.zones,span,data.regionSize,true);
         const shells=shellMesh(cells),cavern=cavernMesh();
-        const buffers=[shells.data.buffer,shells.indices.buffer,shells.elevation.buffer,shells.bounds.buffer,
+        const buffers=[regions.buffer,shells.data.buffer,shells.indices.buffer,shells.elevation.buffer,shells.bounds.buffer,
                        cavern.vertices.buffer,cavern.indices.buffer,cavern.glass.buffer];
         for(const batch of shells.batches){
           batch.owner=batch.cell.id;
           delete batch.cell;
           buffers.push(batch.coarse.buffer);
         }
-        self.postMessage({shells,cavern},buffers);
+        self.postMessage({shells,cavern,regions},buffers);
       };`;
     url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
     worker=new Worker(url,{name:'Hive Map geometry'});
@@ -61,14 +66,14 @@ function precomputeScene(){
     worker.onmessageerror=()=>finish();
     timer=setTimeout(()=>finish(),6000);
     worker.postMessage({cells:Hive.cells,sites:Hive.sites,slope:Hive.slope,perimeter:Hive.perimeter,
-                        span:Hive.span,centralRims:Hive.centralRims});
+                        span:Hive.span,centralRims:Hive.centralRims,zones,regionSize});
   }catch{finish()}
   return state;
 }
 
 // Generate terrain, clouds and both projection tables while images decode.
 // Fallback uses the same deterministic functions in environments blocking Blob workers.
-function prepareFields(){
+function prepareFields(linear=false){
   return new Promise((resolve,reject)=>{
     let url,worker,timer,done=false;
     const warmWeather=typeof simulatedWeather==='function'&&typeof meteo!=='undefined'&&
@@ -82,7 +87,7 @@ function prepareFields(){
         if(warmWeather&&fields.weather)meteo.prime(fields.weather);
         resolve(fields);
       }else{
-        try{resolve({noise:noiseVolume(),...Carto.textureFields()})}
+        try{resolve({noise:noiseVolume(),...Carto.textureFields(linear)})}
         catch(error){reject(error)}
       }
     }
@@ -97,7 +102,7 @@ function prepareFields(){
         ${createProjection}
         ${warmWeather?simulatedWeather:''}
         const ridges=makeRidges(),shelf=makeGlacier(),noise=noiseVolume();
-        const {offsets,encoded}=createProjection(${OUTER_RATIO}).textureFields();
+        const {offsets,encoded}=createProjection(${OUTER_RATIO}).textureFields(${!!linear});
         const buffers=[ridges.buffer,shelf.buffer,noise.buffer,offsets.buffer,encoded.buffer];
         const weather=${warmWeather?'simulatedWeather()':'null'};
         if(weather)buffers.push(weather.bands.buffer,weather.wind.buffer);

@@ -10,15 +10,15 @@
 
 Start above the polar map. Tilt the camera toward the horizon, then zoom out to see 37 neighboring cells sharing the same ice walls. Each cell has its own landscape and sky. Return to the center to explore cities or set the clock for a different season.
 
-Hive Map combines historical cartography with satellite imagery, street data and astronomical calculations. Use the time controls to follow the Sun and Moon above the map, then switch to ground view to see the sky from a point you choose.
+Hive Map combines historical cartography with locally stored imagery, street data and astronomical calculations. In 3D, the same camera takes you from the overview to a street, turns toward the sky and tracks a star through the telescope.
 
 | Try this | What to look for |
 | --- | --- |
 | [Beyond the ice](https://hivemap.coderseed.win/#outer) | Find the two outer rings and move between 18 destinations. |
-| [The Arctic](https://hivemap.coderseed.win/#north) | Explore the four lands around the pole. Select NASA in Map layers for a satellite view. |
+| [The Arctic](https://hivemap.coderseed.win/#north) | Explore the four lands around the pole. |
 | [Street level](https://hivemap.coderseed.win/#city-prague) | Descend among the buildings of Prague. Nearby terrain and façades are reconstructions. |
 | [Ground view](https://hivemap.coderseed.win/#ground) | Change the observation point and follow the Sun and Moon across the sky. |
-| [The telescope](https://hivemap.coderseed.win/#stars) | Select a star and try different magnifications. |
+| [The telescope](https://hivemap.coderseed.win/#stars) | Select a star and adjust magnification. For stars near or below the horizon, the 3D camera flies to another viewing point. Close the telescope to return. |
 | [Prague Orloj](https://hivemap.coderseed.win/#orloj) | Compare the astronomical clock’s historical mechanisms with calculated sky positions. |
 
 ### Controls and languages
@@ -28,6 +28,12 @@ The map uses the same controls at every zoom level.
 - **Touch** — Drag with one finger to pan. Pinch to zoom, twist two fingers to rotate, or slide both up or down to tilt.
 - **Mouse** — Drag with the left button to pan and scroll to zoom. Drag with the right button or hold **Shift** while dragging to rotate and tilt.
 - **Keyboard** — Use **W, A, S, D** to move, the arrow keys to rotate and tilt, and **+** and **−** to zoom. Press **Space** to play or pause time, **G** for ground view, **T** for the telescope and **R** to reset the camera.
+
+Tap or click the water while time is running to send ripples across the surface. The **Wave intensity** and **Wave crest foam** controls work in both editions. Close to the sea, Hive Map computes two scales of waves locally using a single inverse FFT. Rivers, distant water and the lightweight 2D view use simpler wave models.
+
+Watch the surf spread across a beach, run up a cliff or break against the ice inside the Hive. In 3D, boats follow simulated routes and leave wakes. At sea, six samples of the wave surface set the height, pitch and roll of each hull. In cities, a launch needs a clear stretch of water away from roads, bridges and buildings. No live vessel data is requested.
+
+To see a launch pass a passenger ship, append `#view=20,-38,-38.153,-12,12,79,2026-09-26T16:10Z` to the map URL, open it in a fresh tab and press **Play**.
 
 The interface starts in English. Choose a language in **Settings** or open a link below. The language selector saves your preference in the browser.
 
@@ -47,9 +53,19 @@ Open [localhost](http://127.0.0.1:8080/). The web version uses static files and 
 
 The standard view and `?sync=1` use the same synchronized renderer. If a browser has trouble displaying the map, try [Canvas presentation](https://hivemap.coderseed.win/?canvas=1). It copies the completed Three.js frame to a 2D canvas and keeps the same camera, textures and flight controls. Without WebGL 2, the map switches to a lightweight 2D overview with limited depth and no street flight.
 
-The map includes terrain, a weather snapshot, a star catalog and parts of Kyiv, Paris, Prague and New York. The browser calculates the sky for your location and time. The ground and city views sample the same cloud grid as the map.
+### Data sources and settings
 
-Automatic updates request global cloud data. Turn off **Auto-refresh every 3 hours** in the cloud panel to use saved or simulated clouds. City loading starts off. Enable **Load online** to fetch additional streets and terrain for the area you visit. Typing searches local names. Only the online search button sends the query to Photon.
+**Settings → Surface textures** switches between **NASA and partners** (default) and **Hive Map · procedural**. The map reloads at your camera position. Both sets use the same coastline mask and elevation. The web edition downloads only the selected surface as you move. The standalone file includes both sets and never contacts data providers.
+
+The web edition enables **Online city data** and **Online forecasts** by default. Turn either off in Settings. Preferences are stored in the browser when storage is available. The switches also appear in Map layers and Clouds and wind respectively.
+
+- **Search** runs locally. The index of 162,535 places loads on the first search or close approach. Search terms and GPS readings stay in the browser. Third-party tile servers can infer the approximate area in view from tile coordinates and receive your IP address.
+- **Cities** show 8,654 mapped urban areas as solid outlines and estimated ones as dashed lines. Local surveys cover parts of Kyiv, Paris, Prague, New York, Odesa and Monaco. For additional detail the web renderer requests OpenFreeMap vectors and can recover missing layers through VersaTiles. Both use OpenStreetMap. Mapzen and Mapterhorn supply elevation. The browser builds the geometry and estimates missing blocks. Generated streets, building heights and facades can differ from the actual city.
+- **Weather** uses the same cloud and wind field across the central map, ground and streets. The browser requests only the required fields of a global NOAA GFS forecast from AWS or Google Cloud, without a location query. Fast playback pauses downloads. When the current data is unavailable, the map can reuse a previous field for up to 72 hours or simulate clouds. Outer clouds and the vortex are simulated separately.
+
+### Explore a camera route
+
+With Playwright, a WebGL 2 browser and FFmpeg installed, run `node app/source/cinematic.cjs --film /tmp/journey.mp4` from the repository root. Set `CHROME` to a local Chrome executable if needed. Append shot names such as `downtown avenue walk soho harbour` to record just those clips. The recorder blocks external requests and renders 24 samples per second of model time. Use [flight-profile.cjs](app/source/flight-profile.cjs) to measure interactive performance.
 
 ### Optional offline edition
 
@@ -59,13 +75,26 @@ With Node.js and Python 3 installed, run the following command from the reposito
 python3 -B app/source/build.py
 ```
 
-Open the resulting **HiveMap.html** in a browser. This large, self-contained file includes the local data. Live features still require a network connection. The build also generates local file helpers inside the app directory. Git ignores those copies.
+Open the resulting **HiveMap.html** in a browser. This self-contained file works without a network connection. The build also generates local file helpers inside the app directory. Git ignores those copies.
 
 ## Fork the project
 
-The original code is released under [0BSD](LICENSE). You can copy, modify, redistribute or sell it, including as part of a commercial project. No donation or credit is required for the original code. Third-party material and online services have separate terms listed below.
+The original code is released under [0BSD](LICENSE). You can copy, modify, redistribute or sell it, including as part of a commercial project. No donation or credit is required for the original code. Third-party material has separate terms listed below.
 
 Read [AGENTS.md](AGENTS.md) for a guide to the code, data generators, translations and tests. When reporting a problem, include the view, language, browser and steps to reproduce it. Please leave private location data out of public issues.
+
+### Rendering techniques
+
+| Implementation | What it does | Reference |
+| --- | --- | --- |
+| [Camera paths](app/source/cinematic.cjs) | Space the camera along a centripetal spline by distance in local metres. Turn through the shortest angle and ease the gaze independently. | [Three.js curves](https://github.com/mrdoob/three.js/blob/dev/src/extras/core/Curve.js) and [Cesium camera flight](https://github.com/CesiumGS/cesium/blob/main/packages/engine/Source/Scene/CameraFlightPath.js) |
+| [Material generator](app/source/surfaces.py) | Synthesize periodic height and color fields with random phases and local oriented packets. Compute both normal components from the same height field. | [Random phase textures](https://www.ipol.im/pub/art/2011/ggm_rpn/) and [sparse Gabor noise](https://graphics.cs.kuleuven.be/publications/LLDD09PNSGC/) |
+| [Ground shader](app/ground.js) | Blend scales on the 4,096 m grid, reduce displacement in fine grains and vary reflections with terrain slopes. | We tested the orientation change inspired by [Practical Real-Time Hex-Tiling](https://jcgt.org/published/0011/03/05/). It was too costly on the test GPU. The current shader keeps the original sampling axes. |
+| [Local surveys](app/source/city-import.py) | Keep complete rings across tile boundaries and pack coordinates once. The browser separates courtyards, builds the mesh and fills gaps with estimated blocks. | [MapLibre extrusions](https://github.com/maplibre/maplibre-gl-js/blob/main/src/data/bucket/fill_extrusion_bucket.ts), [NYC building metadata](https://github.com/CityOfNewYork/nyc-geo-metadata/blob/main/Metadata/Metadata_BuildingFootprints.md) and [Overture building fields](https://docs.overturemaps.org/schema/reference/buildings/building/) |
+
+The procedural set uses [UDel climate normals](https://psl.noaa.gov/data/gridded/data.UDel_AirT_Precip.html), [SRTM15+](https://doi.org/10.1029/2019EA000658), [MODIS land cover, vegetation and albedo via NCAR](https://www2.mmm.ucar.edu/wrf/src/wps_files/), the original polar artwork and the shared land mask. [The day generator](app/source/landscape.py) uses numerical climate, relief and land-cover fields. [The night generator](app/source/nightlights.py) estimates light density from settlements and their proximity. The connecting lights do not trace surveyed roads.
+
+The importer also reads local [Microsoft building extracts](https://github.com/microsoft/GlobalMLBuildingFootprints) as compressed GeoJSON lines. Use adjacent files from one survey and `--tile-range X0 Y0 X1 Y1` to build a buffered region. Preserve the data provider's terms with any derived package. Estimated roof heights use the floor count when available, otherwise a repeatable approximation based on the footprint.
 
 ## Support the author
 
@@ -75,7 +104,7 @@ I built Hive Map in Ukraine, where I live through the war and missile attacks. I
 
 ## Sources and licenses
 
-The [0BSD license](LICENSE) covers the project's original code. The libraries, fonts, data, maps and images listed below retain their own terms, including when encoded in JavaScript or included in a single-file build. Keep the applicable notices and attribution when redistributing them. Online providers set their own terms for accessing their services.
+The [0BSD license](LICENSE) covers the project's original code. The libraries, fonts, data, maps and images listed below retain their own terms, including when encoded in JavaScript or included in a single-file build. Keep the applicable notices and attribution when redistributing them.
 
 <details>
 <summary>Show sources, data credits and usage terms</summary>
@@ -93,8 +122,56 @@ The [0BSD license](LICENSE) covers the project's original code. The libraries, f
 ### Maps, elevation and city data
 
 - [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/) supplies public-domain country outlines, coastlines, boundaries and label points from [version 5.1.2](https://github.com/nvkelso/natural-earth-vector/tree/v5.1.2/geojson). Its multilingual names draw on [Wikidata](https://www.wikidata.org/wiki/Wikidata:Licensing) (CC0). Outlines, labels and areas are generalized for display.
+- [GeoNames](https://www.geonames.org/) provides the [cities1000 gazetteer](https://download.geonames.org/export/dump/readme.txt) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Hive Map filters records, selects alternate names, rounds coordinates and packs names, country codes and populations into [city-data.js](app/city-data.js).
+- [Natural Earth Urban Areas at 1:10 million](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-urban-area/) supplies public-domain built-up areas. Hive Map simplifies the polygons and matches them to GeoNames places. These outlines can span multiple municipalities.
 - [OpenFreeMap](https://openfreemap.org/) · [© OpenMapTiles](https://openmaptiles.org/) · [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright). OpenStreetMap data is available under the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The [OpenMapTiles license](https://github.com/openmaptiles/openmaptiles/blob/master/LICENSE.md) covers cartographic design under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and code under BSD 3-Clause.
-- The original vector tiles for the offline areas of Kyiv, Paris, Prague and New York are in `app/terrain/city/14/{x}/{y}.pbf.gz`. The app draws buildings, roads and vegetation from the vector data and estimates missing details. Online address search uses [Photon](https://github.com/komoot/photon) and OpenStreetMap data.
+- [VersaTiles](https://versatiles.org/terms/) supplies additional OpenStreetMap vectors and elevation tiles from [Mapterhorn and its data contributors](https://mapterhorn.com/attribution/). See [OpenFreeMap terms](https://openfreemap.org/tos/).
+- The original vector tiles for parts of Kyiv, Paris, Prague and New York are in `app/terrain/city/14/{x}/{y}.pbf.gz`. The app draws buildings, roads and vegetation from the vector data and estimates missing details.
+- NYC Open Data, Office of Technology and Innovation. [Building Footprints](https://data.cityofnewyork.us/d/5zhs-2jue) and [Citywide Street Centerline](https://data.cityofnewyork.us/d/inkn-q76z), retrieved December 20, 2026. Tile `14/4824/6159` includes a surveyed part of Lower Manhattan. We selected buildings, garages and roadway segments, converted feet to metres and quantized the coordinates. The renderer estimates one missing roof height. The importer infers road classes from widths. Surrounding blocks and greenery can be procedural.
+- [IGN BD TOPO®](https://www.data.gouv.fr/datasets/bd-topo-r), [Open Licence 2.0](https://www.data.gouv.fr/pages/legal/licences/etalab-2-0), retrieved December 20, 2026 via Géoplateforme WFS. For Monaco we filtered in-service road and path segments from `troncon_de_route`, excluding ferries and underground sections. The local marine mask uses the high-water lines from `limite_terre_mer` with a 1.5 m line simplification tolerance.
+- [Microsoft Global ML Building Footprints](https://github.com/microsoft/GlobalMLBuildingFootprints), November 12, 2026. Parts of Odesa (quadkey `120321213`) and Monaco (`120223030`) include machine-detected outlines. The browser estimates missing heights. The following terms apply to these data.
+
+<details>
+<summary>Microsoft data license</summary>
+
+Community Data License Agreement - Permissive - Version 2.0
+
+This is the Community Data License Agreement - Permissive, Version 2.0 (the "agreement"). Data Provider(s) and Data Recipient(s) agree as follows:
+
+1. Provision of the Data
+
+1.1. A Data Recipient may use, modify, and share the Data made available by Data Provider(s) under this agreement if that Data Recipient follows the terms of this agreement.
+
+1.2. This agreement does not impose any restriction on a Data Recipient's use, modification, or sharing of any portions of the Data that are in the public domain or that may be used, modified, or shared under any other legal exception or limitation.
+
+2. Conditions for Sharing Data
+
+2.1. A Data Recipient may share Data, with or without modifications, so long as the Data Recipient makes available the text of this agreement with the shared Data.
+
+3. No Restrictions on Results
+
+3.1. This agreement does not impose any restriction or obligations with respect to the use, modification, or sharing of Results.
+
+4. No Warranty; Limitation of Liability
+
+4.1. All Data Recipients receive the Data subject to the following terms:
+
+THE DATA IS PROVIDED ON AN "AS IS" BASIS, WITHOUT REPRESENTATIONS, WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED INCLUDING, WITHOUT LIMITATION, ANY WARRANTIES OR CONDITIONS OF TITLE, NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+
+NO DATA PROVIDER SHALL HAVE ANY LIABILITY FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING WITHOUT LIMITATION LOST PROFITS), HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE DATA OR RESULTS, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+5. Definitions
+
+5.1. "Data" means the material received by a Data Recipient under this agreement.
+
+5.2. "Data Provider" means any person who is the source of Data provided under this agreement and in reliance on a Data Recipient's agreement to its terms.
+
+5.3. "Data Recipient" means any person who receives Data directly or indirectly from a Data Provider and agrees to the terms of this agreement.
+
+5.4. "Results" means any outcome obtained by computational analysis of Data, including for example machine learning models and models' insights.
+
+</details>
+
 - [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) provide elevation through Terrarium PNGs, including offline tiles in `app/terrain/city/12/{x}/{y}.png`. The [data sources and licenses](https://github.com/tilezen/joerd/blob/master/docs/data-sources.md) and [required credits](https://github.com/tilezen/joerd/blob/master/docs/attribution.md) vary by region.
 
 #### Elevation credits by region
@@ -114,7 +191,7 @@ The [0BSD license](LICENSE) covers the project's original code. The libraries, f
 
 ### Satellite imagery, ice and terrain
 
-The renderer reprojects, rescales and shades imagery and combines it with generated relief. See [NASA Earth Science](https://science.nasa.gov/earth/faq/) and [NASA media usage guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/) for reuse and third-party rights. Crediting a source does not imply its endorsement.
+The default terrain includes NASA imagery processed into local files. Both editions also include a selectable procedural surface. See [NASA Earth Science](https://science.nasa.gov/earth/faq/) and [NASA media usage guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/) for reuse and third-party rights. Crediting a source does not imply its endorsement.
 
 | Layer | Source |
 | --- | --- |
@@ -143,8 +220,8 @@ The surface texture combines eight single-channel contrast samples. Processing r
 ### Moon, clouds and weather
 
 - INOVE, [Solar System Scope](https://www.solarsystemscope.com/textures/), based on NASA data, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Moon 2K](https://www.solarsystemscope.com/textures/download/2k_moon.jpg) is projected onto a disk with simulated phases and lighting.
-- **Contains modified EUMETSAT data**. [Live Cloud Maps](https://clouds.matteason.co.uk/) by [Matt Eason](https://github.com/matteason/live-cloud-maps) supplies the observed cloud mask. The app reprojects the mask, crops it near the poles and adds wind and volumetric effects.
-- [NOAA NCEP Global Forecast System](https://registry.opendata.aws/noaa-gfs-bdp-pds/) supplies four cloud cover grids. The saved snapshot also contains wind vectors. For online updates, Hive Map computes cloud drift locally. When no usable data is available, a deterministic simulation supplies cloud cover and motion.
+- [NOAA NCEP Global Forecast System](https://registry.opendata.aws/noaa-gfs-bdp-pds/) supplies forecasts through [NOAA Open Data](https://www.noaa.gov/nodd/datasets) partners and the saved cloud and wind grids for 15 December 2026 at 03:00 UTC. The map can reuse that snapshot for up to 72 hours after its timestamp.
+- The archived mask `app/terrain/base/observed.jpg` **contains modified EUMETSAT data** from [Live Cloud Maps](https://clouds.matteason.co.uk/) by [Matt Eason](https://github.com/matteason/live-cloud-maps). Neither edition loads this image.
 
 ### Polar lands and outer worlds
 

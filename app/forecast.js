@@ -4,8 +4,7 @@
 // https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp5-3.shtml
 // https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp7-3.shtml
 // Each field is west-to-east starting at 0 E, north-to-south starting at 90 N.
-// Cloud fractions are normalized to 0..1. Only the offline snapshot includes
-// vector wind at 700 hPa (m/s). Live cloud motion is simulated locally.
+// Cloud fractions are normalized to 0..1, wind at 700 hPa is in m/s.
 const Forecast = (() => {
   const hour=3600000, width=720, height=361, n=width*height;
   const cloudFields=[
@@ -139,9 +138,9 @@ const Forecast = (() => {
   }
 
   // The renderer only samples RGBA8 and RG8. Reuse one float scratch grid
-  // across the four live records or six offline records.
+  // across the four cloud and two wind records.
   async function decode({run,time,records},signal,cooperative){
-    check(records.length===4||records.length===fields.length);
+    check(records.length===fields.length);
     const bands=new Uint8Array(n*4),wind=new Uint8Array(n*2),values=new Float32Array(n);
     for(let i=0;i<records.length;i++){
       if(cooperative){
@@ -154,19 +153,6 @@ const Forecast = (() => {
         for(let k=0;k<n;k++)bands[k*4+i]=Math.round(255*values[k]);
       }else{
         for(let k=0;k<n;k++)wind[k*2+i-4]=Math.max(0,Math.min(255,Math.round(values[k]+128)));
-      }
-    }
-    if(records.length===4){
-      // Match the latitude bands of simulatedWeather. A periodic wave adds
-      // local variation and fades to zero at both poles.
-      for(let y=0,k=0;y<height;y++){
-        const angle=y*Math.PI/(height-1),scale=Math.sin(angle);
-        const jet=14*Math.cos(6*angle)*scale;
-        for(let x=0;x<width;x++,k++){
-          const wave=6*Math.PI*x/width+4*angle;
-          wind[2*k]=128+Math.round(jet+4*scale*Math.cos(wave));
-          wind[2*k+1]=128+Math.round(4*scale*Math.sin(wave));
-        }
       }
     }
     return {run,time,width,height,bands,wind};
@@ -221,74 +207,94 @@ const Forecast = (() => {
     return prepare(localForecast(buffer),signal);
   }
 
+  // NOAA NODD publishes one GFS model through independent storage providers.
+  // Use Google's JSON download API because the XML endpoint lacks CORS.
+  const mirrors=[
+    key=>'https://noaa-gfs-bdp-pds.s3.amazonaws.com/'+key,
+    key=>'https://storage.googleapis.com/storage/v1/b/global-forecast-system/o/'+encodeURIComponent(key)+'?alt=media'
+  ];
+  function cycle(time,now=Date.now()){
+    // Allow time to publish a cycle. f000 lacks the forecast cloud fields.
+    const run=Math.floor(Math.min(time-3*hour,now-5*hour)/(6*hour))*6*hour;
+    return run>=Date.UTC(2021,2,22,12)&&time<=run+384*hour&&time%(3*hour)===0?run:null;
+  }
   async function bytes(url,signal,start,end){
     const range=start!=null;
-    const res=await fetch(url,{signal,credentials:'omit',
+    const res=await fetch(url,{signal,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',
       headers:range?{Range:'bytes='+start+'-'+end}:{}});
     const size=Number(res.headers.get('content-length'));
-    // Reject ignored range requests before reading the multi-megabyte parent file.
-    if(!size || size>550000 || (range ? res.status!==206 || size!==end-start+1 : !res.ok)){
+    // Ignore full responses to range requests before touching the parent
+    // object (over 150 MB). An index is about 40 kB. A range is <=1.1 MB.
+    if(!Number.isSafeInteger(size)||size<=0||
+       (range?res.status!==206||size!==end-start+1:res.status!==200||size>120000)){
       await res.body?.cancel();
       throw Error('NOAA GFS · HTTP '+res.status);
     }
-    const data=new Uint8Array(await res.arrayBuffer());
-    check(data.length===size);
+    // The browser may transparently inflate an encoded body. Cap the
+    // decoded bytes too, independently of the transport's length header.
+    const data=new Uint8Array(size),reader=res.body.getReader();
+    let offset=0;
+    for(;;){
+      const {value,done}=await reader.read();
+      if(done)break;
+      if(offset+value.length>size){
+        await reader.cancel();
+        throw Error('Oversized GFS response');
+      }
+      data.set(value,offset);offset+=value.length;
+    }
+    check(offset===size);
     return data;
   }
-
-  async function load(run,time,signal){
-    const iso=new Date(run).toISOString();
-    const day=iso.slice(0,10).replace(/-/g,''), cycle=iso.slice(11,13);
+  async function load(url,run,time,signal){
+    const date=new Date(run).toISOString(),day=date.slice(0,10).replace(/-/g,''),cycle=date.slice(11,13);
     const lead=(time-run)/hour;
-    const url='https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.'+day+'/'+cycle+
-              '/atmos/gfs.t'+cycle+'z.pgrb2.0p50.f'+String(lead).padStart(3,'0');
-    const index=new TextDecoder().decode(await bytes(url+'.idx',signal)).split(/\r?\n/);
-    const ranges=cloudFields.map(([,name])=>{
+    const path='gfs.'+day+'/'+cycle+'/atmos/gfs.t'+cycle+'z.pgrb2.0p50.f'+String(lead).padStart(3,'0');
+    const index=new TextDecoder().decode(await bytes(url(path+'.idx'),signal)).split(/\r?\n/);
+    const ranges=[];
+    fields.forEach(([,name],field)=>{
       const key=':d='+day+cycle+':'+name+':'+lead+' hour fcst:';
       const i=index.findIndex(line=>line.includes(key));
-      check(i>=0 && index[i+1]);
-      const start=Number(index[i].split(':')[1]), end=Number(index[i+1].split(':')[1])-1;
-      check(Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
-            start>=0 && end>start && end-start<550000);
-      return [start,end];
+      check(i>=0&&index[i+1]);
+      const start=Number(index[i].split(':')[1]),stop=Number(index[i+1].split(':')[1]);
+      check(Number.isSafeInteger(start)&&Number.isSafeInteger(stop)&&start>=0&&
+        stop-start>=20&&stop-start<=550000);
+      // U and V are usually consecutive. Never fetch the average cloud
+      // fields between instantaneous records just to join two ranges.
+      const previous=ranges.at(-1);
+      if(previous?.stop===start&&stop-previous.start<=1100000){
+        previous.stop=stop;
+        previous.parts.push({field,start,stop});
+      }else ranges.push({start,stop,parts:[{field,start,stop}]});
     });
     const records=[];
-    // Keep at most two range requests in flight. Publish only a complete cycle.
     for(let i=0;i<ranges.length;i+=2){
-      const results=await Promise.allSettled([i,i+1].map(async j=>{
-        records[j]=await bytes(url,signal,...ranges[j]);
+      await Promise.all(ranges.slice(i,i+2).map(async range=>{
+        const data=await bytes(url(path),signal,range.start,range.stop-1);
+        for(const {field,start,stop} of range.parts)
+          records[field]=data.subarray(start-range.start,stop-range.start);
       }));
-      for(const r of results)if(r.status==='rejected')throw r.reason;
     }
     return prepare({run,time,records},signal);
-  }
-
-  // GFS v16 atmospheric files contain instantaneous low, mid and high layers
-  // from 2021-03-22 12Z. Analysis files (f000) lack the forecast fields.
-  const firstRun=Date.UTC(2021,2,22,12);
-  function cycle(time,now=Date.now()){
-    const run=Math.floor((Math.min(time,now)-3*hour)/(6*hour))*6*hour;
-    return run>=firstRun&&time<=run+384*hour&&time%(3*hour)===0?run:null;
   }
   async function fetchAt(time,signal){
     const run=cycle(time);
     if(run===null)throw Error('Outside NOAA GFS range');
-    const controller=new AbortController(), stop=()=>controller.abort();
-    if(signal?.aborted)stop();
-    signal?.addEventListener('abort',stop,{once:true});
-    const timer=setTimeout(stop,30000);
-    try{
-      try{return await load(run,time,controller.signal)}
-      catch(err){
-        // Earlier run, same valid time. Never substitute today's weather.
-        if(controller.signal.aborted||run-6*hour<firstRun||time-run>378*hour)throw err;
-        return await load(run-6*hour,time,controller.signal);
+    // Re-read the index on each mirror. Do not mix offsets, records or
+    // timestamps. Abort the sibling request before switching providers.
+    for(const mirror of mirrors){
+      const controller=new AbortController(),abort=()=>controller.abort();
+      if(signal?.aborted)throw signal.reason;
+      signal?.addEventListener('abort',abort,{once:true});
+      const timer=setTimeout(abort,10000);
+      try{return await load(mirror,run,time,controller.signal)}
+      catch(error){if(signal?.aborted||mirror===mirrors.at(-1))throw error}
+      finally{
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',abort);
+        abort();
       }
-    }finally{
-      clearTimeout(timer);
-      signal?.removeEventListener('abort',stop);
     }
   }
-
   return Object.freeze({cached,cachedAsync,fetchAt,cycle});
 })();

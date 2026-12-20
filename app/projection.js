@@ -97,14 +97,17 @@ function createProjection(OUTER_RATIO){
     }
     return table;
   }
-  // Keep the floating-point offsets for the polar relief. The projection
-  // shader consumes those same samples and the latitude as two RGBA8 pairs.
-  function textureFields(){
-    const offsets=grid(),encoded=new Uint8Array(offsets.length*4);
+  // Keep identical quantized coordinates for both GPU paths. Latitude
+  // only depends on the row, so one extra column fits both fields in R32F
+  // at nearly the cost of the original pairs of packed RGBA8 channels.
+  function textureFields(linear=false){
+    const offsets=grid(),encoded=linear?new Float32Array((W+1)*H):new Uint8Array(offsets.length*4);
     for(let y=0;y<H;y++){
       const lat=Math.round((90-latitude(y/(H-1)))*65535/180);
+      if(linear)encoded[(y+1)*(W+1)-1]=lat;
       for(let x=0;x<W;x++){
         const i=y*W+x,n=Math.round(32768+offsets[i]*360);
+        if(linear){encoded[i+y]=n;continue}
         encoded[4*i]=n>>8;encoded[4*i+1]=n&255;
         encoded[4*i+2]=lat>>8;encoded[4*i+3]=lat&255;
       }

@@ -4,10 +4,11 @@ const assert=require('node:assert/strict');
 const read=name=>require('node:fs').readFileSync(__dirname+'/../'+name+'.js','utf8');
 const app=read('app');
 const input=app.slice(app.indexOf('const pointers=new Map()'),app.indexOf('stage.onpointerup='));
-const create=Function('innerWidth','innerHeight','reduced',[
-  read('scene'),read('flight'),`
+const create=Function('Carto','innerWidth','innerHeight','reduced','renderer',[
+  read('scene'),read('flight'),read('street'),`
     const OUTER_RATIO=123/448,gpu=true,tiled=()=>true;
-    const o={outer:true,hive:true,terrain:0};
+    const o={outer:true,hive:true,terrain:0,districts:!!renderer?.districts};
+    const cityStreet=a=>!!a;
     const minZoom=()=>.022,maxZoom=()=>33554432,matchMode=()=>{};
     const startingTilt=()=>innerWidth<=770?39:23,initialCamera={yaw:-12};
     const getView=c=>viewFrame(c,220,OUTER_RATIO,innerWidth/2,innerHeight/2,
@@ -15,11 +16,108 @@ const create=Function('innerWidth','innerHeight','reduced',[
     const cam={tx:7,ty:-6,yaw:858,tilt:70,zoom:.26},goal={...cam};
     const closePanel=()=>{},stage={setPointerCapture(){}},$=()=>({}),v=true,mode='hive';
     let dirty=false;
-  `,input,'return {cam,goal,stage,zoom,pan,turn,descend,landHere,hiveVisibility,getView,constrain,advanceCamera,cameraMoving,startingTilt,nearestYaw}'
-].join('\n'));
+  `,input,`return {cam,goal,stage,zoom,pan,turn,moveByKey,streetTarget,descend,landHere,hiveVisibility,
+    getView,constrain,advanceCamera,cameraMoving,startingTilt,nearestYaw,set lens(value){streetLens=value}}`
+].join('\n')).bind(null,require('../projection.js'));
 const near=(x,y)=>assert(Math.abs(x-y)<1e-8,x+' != '+y);
 const offset=c=>Math.hypot(c.tx,c.ty);
 for(const [w,h] of [[960,600],[375,667]]){
+  // Reverse a wheel gesture, then aim at the sky from the same street.
+  // The target may be 20 m away, but the lens must stay at eye height.
+  const street=create(w,h,false,{}),limit=33554432;
+  Object.assign(street.cam,{zoom:limit,tx:.1,ty:.2,tilt:4});
+  Object.assign(street.goal,street.cam);
+  for(const delta of [9,-9])for(let i=0;i<16;i++)street.zoom(Math.exp(-delta*.0016));
+  assert.equal(street.goal.zoom,limit,'reverse wheel lost street scale');
+  Object.assign(street.cam,street.goal);
+  street.goal.tx+=20/20000000;
+  street.goal.yaw+=50;
+  street.advanceCamera(1/60);
+  assert.equal(street.cam.zoom,limit,'unexpected climb on the way to the sky');
+  street.zoom(1-1e-8);
+  assert(street.goal.zoom<limit,'a small intentional zoom must still move');
+  // Kyiv street to sky and back. The two aim points differ by metres
+  // even when the observer stands still. Test the eye on every frame.
+  let roads=true;
+  const walk=create(w,h,false,{districts:{current:()=>roads}});
+  const site=[50.4471562,30.53630573];
+  walk.streetTarget(...site,80);walk.turn(-49.4636324,12);
+  const saved={...walk.goal};
+  Object.assign(walk.cam,saved);
+  const origin=walk.getView(walk.cam).flight;
+  function followEye(distance=0){
+    let frames=0,last=0;
+    for(;walk.cameraMoving();frames++){
+      assert(frames<150,'street turn did not settle');
+      walk.advanceCamera(1/30);
+      const {ex,ey,alt}=walk.getView(walk.cam).flight;
+      const x=(ex-origin.ex)*2e7,y=(ey-origin.ey)*2e7;
+      near(alt*2e7,1.8);
+      assert(Math.abs(y)<.001&&x>=last-.001&&x<=distance+.001,'street eye drifted '+x+', '+y+' m');
+      last=x;
+    }
+    assert(frames>2&&Math.abs(last-distance)<.001);
+  }
+  roads=false;walk.lens={observer:true};
+  walk.streetTarget(...site,180);followEye();
+  walk.lens=null;
+  Object.assign(walk.goal,saved);followEye();
+  roads=true;
+  walk.turn(107,4);followEye();
+  walk.goal.tx+=24/2e7;walk.turn(-35,8);followEye(24);
+  for(const reduced of [true,false]){
+    let pending=true;
+    const gate=create(w,h,reduced,{hivePending:()=>pending});
+    Object.assign(gate.cam,{zoom:1,tx:0,ty:0});
+    Object.assign(gate.goal,gate.cam,{zoom:.067});
+    for(let i=0;i<100&&gate.cameraMoving();i++)gate.advanceCamera(1/60);
+    assert.equal(gate.cam.zoom,.84);
+    assert(!gate.cameraMoving(),'waiting on rock must not animate a stationary camera');
+    pending=false;assert(gate.cameraMoving(),'loaded rock should wake the camera');
+    pending=true;gate.zoom(.10/gate.goal.zoom,null,null,true);near(gate.goal.zoom,.10);
+    gate.zoom(1.05);assert(gate.goal.zoom>.84,'reverse input was swallowed');
+    gate.goal.zoom=.067;
+    gate.stage.onpointerdown({pointerId:1,clientX:12,clientY:120});
+    gate.stage.onpointermove({pointerId:1,clientX:60,clientY:120});
+    near(gate.goal.zoom,.84);
+    // Context recovery while visiting a distant cell parks at the home rim.
+    const side=create(w,h,reduced,{hivePending:()=>pending});
+    Object.assign(side.cam,{tx:0,ty:0,zoom:.84});
+    Object.assign(side.goal,{tx:7,ty:-6,zoom:.26});
+    side.advanceCamera(1/60);
+    near(offset(side.cam),0);
+    assert(!side.cameraMoving(),'a deferred lateral destination cannot keep drawing');
+    pending=false;
+    assert(side.cameraMoving());
+    side.advanceCamera(1/60);
+    assert(offset(side.cam)>0&&side.cam.zoom<.84,'resume lateral travel after loading');
+    pending=true;
+    Object.assign(side.cam,{tx:0,ty:0,zoom:.84});
+    side.moveByKey(1,0);
+    near(side.goal.zoom,.84);
+    assert(offset(side.goal)>0&&offset(side.goal)<2,'keyboard pan starts at the displayed pose');
+    const fingers=create(w,h,reduced,{hivePending:()=>pending});
+    Object.assign(fingers.cam,{tx:0,ty:0,zoom:.84,yaw:0,tilt:40});
+    Object.assign(fingers.goal,fingers.cam,{zoom:.067});
+    const touch=(pointerId,clientX,clientY)=>({pointerId,clientX,clientY});
+    fingers.stage.onpointerdown(touch(1,60,130));
+    fingers.stage.onpointerdown(touch(2,260,130));
+    fingers.stage.onpointermove(touch(2,230,150));
+    for(let i=0;i<32;i++)fingers.advanceCamera(1/60);
+    fingers.stage.onpointermove(touch(1,70,120));
+    near(fingers.goal.yaw,Math.atan2(30,160)*180/Math.PI);
+    near(fingers.goal.zoom,.84*Math.hypot(30,160)/200);
+  }
+  for(const z of [.067,.26,1,100,10000,33554432]){
+    const steer=create(w,h,false);
+    Object.assign(steer.cam,{tx:0,ty:0,zoom:z,yaw:0});
+    Object.assign(steer.goal,steer.cam,{yaw:6});
+    for(let i=0;i<5;i++)steer.advanceCamera(1/60);
+    assert(steer.cam.yaw>4,'short turn lagged at '+z);
+    steer.goal.yaw=-6;
+    for(let i=0;i<36;i++)steer.advanceCamera(1/60);
+    assert(!steer.cameraMoving(),'rest took over 600 ms at '+z);
+  }
   const a=create(w,h,false),b=create(w,h,false);
   for(const {x,y} of require('../hive.js').cells){
     const map=create(w,h,false);
@@ -98,24 +196,25 @@ for(const [w,h] of [[960,600],[375,667]]){
   assert.equal(cross.cam.zoom,33554432,'a 60 m street drag stays at ground level');
   // At shallow pitch the projected drag can span many screen widths.
   // Neither the drag nor the easing after release should start a flight.
-  for(const [dx,dy] of [[240,0],[150,70]]){
-    const map=create(w,h,false),z=16000000;
-    Object.assign(map.cam,{tx:.112,ty:.195,tilt:5,yaw:21,zoom:z});
+  for(const [dx,dy] of [[240,0],[150,70],[0,185]])for(const z of [.224,1.8,18,1440,16384,16000000]){
+    const map=create(w,h,false);
+    Object.assign(map.cam,{tx:.112,ty:.195,tilt:z<.84?23:5,yaw:21,zoom:z});
     Object.assign(map.goal,map.cam);
     const point=i=>({button:0,pointerId:1,clientX:50+dx*i/6,clientY:200+dy*i/6});
     map.stage.onpointerdown(point(0));
     for(let i=1;i<=6;i++){
       map.stage.onpointermove(point(i));
       map.advanceCamera(1/60);
-      assert.equal(map.cam.zoom,z,'city drag changed zoom');
+      assert.equal(map.cam.zoom,z,'drag changed zoom at '+z);
     }
     map.stage.onpointercancel(point(6));
     assert(map.cameraMoving()&&map.cam.tx!==.112);
     for(let i=0;i<180&&map.cameraMoving();i++){
       map.advanceCamera(1/60);
-      assert.equal(map.cam.zoom,z,'city drag changed zoom after release');
+      assert.equal(map.cam.zoom,z,'drag changed zoom after release at '+z);
     }
     assert(!map.cameraMoving());
+    if(z<18)continue;
     map.pan(20,0);
     map.goal.tx+=1;
     map.advanceCamera(1/60);

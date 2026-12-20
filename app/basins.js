@@ -54,6 +54,25 @@ const basinRelief=`
   }
 `;
 
+// Signed distance in breaker widths, positive in open water. The incoming
+// crest moves toward zero. At contact it leaves a wider, slower backwash.
+// Both water passes use the same timing and fade out unresolved fronts.
+const hiveSurfGLSL=`
+  float hiveSurf(float gap,vec2 p,float grain,float density){
+    float t=2.27*swell.x+dot(p,vec2(2.71,-1.58))+.84*sin(4.6*p.y+2.7*p.x-.72*swell.x);
+    float curl=clamp(2.1*(grain-.38),-.62,.82);
+    float surge=.5+.5*cos(t+curl);
+    gap+=.18*(surge-.5)+.12*curl;
+    float reach=1.-smoothstep(.15,.83,gap);
+    float contact=1.-smoothstep(.04,.21+.36*surge,abs(gap));
+    float resolved=smoothstep(1.3,5.,density);
+    float crest=smoothstep(.37,.96,cos(t+gap*6.4+curl));
+    float backwash=.5+.5*cos(t-2.6*gap-1.08+curl);
+    float froth=contact*(.12+.86*surge)+reach*mix(.18,.57*crest+.24*backwash,resolved);
+    return clamp(froth*(.72+.65*curl)*swell.w*swell.y,0.,.92);
+  }
+`;
+
 function basinGrid(n){
   const vertices=new Float32Array((n+1)**2*2),indices=new Uint16Array(n*n*6);
   let i=0,k=0;
@@ -73,14 +92,20 @@ function basinGrid(n){
   return {vertices,indices};
 }
 
-function skyRegions(state,span,n){
+function basinRegionSize(gl){
+  return Math.min(2048,gl.getParameter(gl.MAX_3D_TEXTURE_SIZE));
+}
+function basinZones(state){
   // Paint from outermost to innermost. The last containing cap owns the
   // pixel. Heating, sea level and lamp indexing all use the same byte.
-  return basinLevels(state.zones.filter(z=>z.cell.id).map(z=>({
+  return state.zones.filter(z=>z.cell.id).map(z=>({
     id:z.index,x:z.cx,y:z.cy,edge:z.edge
-  })),span,n,true);
+  }));
 }
-function createBasins(gl,main,shaders){
+function skyRegions(state,span,n){
+  return basinLevels(basinZones(state),span,n,true);
+}
+function createBasins(gl,main,shaders,prepared){
   const job=shaders.begin('basins',{
     transparent:true,blending:THREE.NormalBlending,side:THREE.BackSide,
     depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth
@@ -119,6 +144,7 @@ function createBasins(gl,main,shaders){
   shader(gl.FRAGMENT_SHADER,`#version 300 es
     ${common}
     ${waterGLSL}
+    ${hiveSurfGLSL}
     ${terrainMaterials}
     ${cellDayGLSL}
     uniform sampler2D atlas,rock,mosaic,weather,centralCoast;
@@ -161,7 +187,7 @@ function createBasins(gl,main,shaders){
         float glint=pow(max(.0,dot(eye.yx,p/r)*.5+.5),4.)*eye.w;
         vec3 shallows=mix(vec3(.009,.050,.117),vec3(.045,.48,.57),transmission);
         vec3 sea=mix(rgb,shallows,.31)+vec3(.23,.32,.37)*glint*optics.z*(.38+.9*glitter);
-        sea+=vec3(.22,.26,.27)*smoothstep(.73,.98,glitter)*glint;
+        sea+=vec3(.22,.26,.27)*smoothstep(.73,.98,glitter)*glint*optics.z;
         sea=mix(rgb,sea,smoothstep(.0,.027,depth));
         // Anchor fractured ice to the bathymetry. Resolve open leads on
         // the shelf and retain dark water between the offshore floes.
@@ -175,13 +201,24 @@ function createBasins(gl,main,shaders){
           vec3 floe=mix(vec3(.18,.38,.49),vec3(.69,.85,.92),smoothstep(.68,1.08,edge));
           sea=mix(sea,floe,packIce);
         }
-        if(frame.z>34.&&swell.y>0.&&packIce<1.){
+        float density=frame.z*gl_FragCoord.w*eye.z;
+        if(density>18.&&swell.y>0.&&packIce<1.){
           float fetchFactor=.4+.6*smoothstep(.001,.043,depth);
-          vec4 waves=waveField(p*4.3,frame.z*eye.z/4.3,fetchFactor);
+          vec4 waves=waveField(p*4.3,density/4.3,fetchFactor);
+          waves+=waterImpact(p,1./density);
           vec3 ray=-vec3(eye.yx*eye.w,eye.z);
-          sea+=waterLight(waves,ray,sun,transmission)*(.28*smoothstep(34.,68.,frame.z)*(1.-packIce));
+          sea+=waterLight(waves,ray,sun,transmission)*(.41*smoothstep(18.,52.,density)*(1.-packIce));
         }
         if(packIce<1.)sea=mix(seaDetail(sea,p*.29,frame.z*3.45,glint*optics.z,swell.x,swell.y),sea,packIce);
+        // Use the uncompressed seabed, including inlets between the ice
+        // rings. Vary the width of the shoal with the local wave energy.
+        if(depth<.026&&swell.w*swell.y>0.&&packIce<1.&&density>18.){
+          float surfDepth=.013+.008*min(1.3,swell.y);
+          float mip=max(0.,log2(1.76*float(textureSize(rock,0).x)/density));
+          float grit=textureLod(rock,p*1.76+vec2(.02,-.018)*swell.x,mip).r;
+          float wash=hiveSurf(depth/surfDepth,p*5.7,grit,density*.05);
+          sea=mix(sea,vec3(.78,.93,.97),wash*smoothstep(18.,58.,density)*(1.-packIce));
+        }
         sea*=1.-slopeShade*.68;
         rgb=sea;
       }else{
@@ -239,7 +276,7 @@ function createBasins(gl,main,shaders){
     gl.useProgram(program);
     for(const [name,unit] of Object.entries({bed:0,heightMap:1,levels:2,weather:3,centralCoast:7,mosaic:8,rock:14,atlas:15}))
       gl.uniform1i(at(name),unit);
-    for(const n of ['frame','eye','size','optics','detail','drift','swell','lens'])loc[n]=at(n);
+    for(const n of ['frame','eye','size','optics','detail','drift','swell','waterTap','lens'])loc[n]=at(n);
     gl.useProgram(main);
   });
   const grids=new Map(),offsets=new Float32Array(512);
@@ -269,6 +306,7 @@ function createBasins(gl,main,shaders){
     gl.useProgram(program);
     light(neighbours);
     setWater(gl,loc.swell,o);
+    setWaterTap(gl,loc.waterTap,o,'hive');
     gl.uniform4fv(loc.lens,L);
     gl.uniform2f(loc.size,w,h);gl.uniform4f(loc.eye,ca,sa,v.s,v.c);
     gl.uniform4f(loc.frame,v.x,v.y,v.r,o.hiveFade);
@@ -293,13 +331,14 @@ function createBasins(gl,main,shaders){
   draw.upload=(img,day,state)=>{
     // TEXTURE2 carries a 2D light map and city arrays in other passes.
     // A one-slice 3D texture has its own binding, without disturbing them.
-    const n=Math.min(2048,gl.getParameter(gl.MAX_3D_TEXTURE_SIZE)),target=gl.TEXTURE_3D;
+    const n=prepared.regionSize,target=gl.TEXTURE_3D;
     levels=gl.createTexture();
     gl.activeTexture(gl.TEXTURE2);gl.bindTexture(target,levels);
     gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
     gl.texParameteri(target,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     for(const dir of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(target,dir,gl.CLAMP_TO_EDGE);
-    gl.texImage3D(target,0,gl.R8UI,n,n,1,0,gl.RED_INTEGER,gl.UNSIGNED_BYTE,skyRegions(state,Hive.span,n));
+    prepared.regions??=skyRegions(state,Hive.span,n);
+    gl.texImage3D(target,0,gl.R8UI,n,n,1,0,gl.RED_INTEGER,gl.UNSIGNED_BYTE,prepared.regions);
     gl.activeTexture(gl.TEXTURE0);
     texture=gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D,texture);

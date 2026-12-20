@@ -369,8 +369,9 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
       vec3 n=normalize(N),v=normalize(toEye);
       // Interpolated normals can cross the eye plane within one facing
       // triangle. Preserve a narrow glint instead of a solid white wedge.
-      float mu=min(1.,abs(dot(n,v)));
-      vec3 ray=2.*mu*n-v;
+      float incidence=dot(n,v);
+      float mu=min(1.,abs(incidence));
+      vec3 ray=2.*incidence*n-v;
       // Grazing-angle reflection outlines the curved silhouette. Where
       // neighbouring bubbles meet, catch a narrower glint along their
       // actual roof edge, softened by the pixel footprint in distant views.
@@ -386,7 +387,11 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
       float sky=smoothstep(-.48,.93,altitude-.18*ray.x);
       float cool=clamp(.45-.51*n.y-.19*n.x,0.,1.);
       float shoulder=smoothstep(.42,.99,arc)*(1.-panel);
-      float blur=min(fwidth(altitude),.14);
+      // Fold the angular spread of the normal into the reflection lobe.
+      // Stabilizes glints near the silhouette without blurring the terrain.
+      vec3 nx=dFdx(n),ny=dFdy(n);
+      float variance=min(.08,.35*(dot(nx,nx)+dot(ny,ny)));
+      float blur=min(sqrt(.0009+variance+pow(fwidth(altitude),2.)),.24);
       float horizon=1.-smoothstep(.0,.24+blur,abs(altitude+.12));
       float glint=(1.-smoothstep(.0,.18+blur,abs(altitude-.48+.24*ray.x)))*smoothstep(.0,.79,-ray.x);
       vec3 tint=mix(vec3(.025,.092,.183),vec3(.28,.565,.79),sky);
@@ -411,6 +416,12 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
         tint=mix(tint,film,side);
         alpha=mix(alpha,density,side);
       }
+      // Optical path inside glass (IOR 1.5). The reinforced wall base has
+      // a greater thickness. Use extinction without a costly scene copy.
+      float path=(.32+.51*side+.35*joint+.18*shoulder)*inversesqrt(1.-.44444*(1.-mu*mu));
+      vec3 pass=exp(-path*vec3(.205,.071,.032));
+      tint*=pass;
+      alpha+=(1.-alpha)*(1.-pass.g)*(1.-fresnel);
       float coverage=min(.93,alpha)*transmission;
       if(coverage<.001)discard;
       color=vec4(tint,coverage);

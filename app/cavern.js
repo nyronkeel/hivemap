@@ -196,6 +196,7 @@ function cavernMesh(contours=false){
 // The last shelves and the world behind them meet at the same radiance.
 // Volumetric fog is composited separately over the actual scene depth.
 const caveAir=[.213,.292,.378];
+const caveSunGLSL='normalize(vec3(-.75,.35,.63))';
 const caveMistGLSL=`
     vec3 caveMist(sampler2D rockNoise,vec2 xy,float time,float density){
       return vec3(${caveAir.join(',')});
@@ -498,7 +499,7 @@ function createCavern(gl,main,preparedScene,shaders){
       // film above the waterline.
       float wet=tide.y*(1.-smoothstep(0.,.16,z-tide.x+.072*(grit-.5)));
       vec3 stoneColor=mix(shale*(1.-.24*wet),frozen,frost);
-      vec3 sun=normalize(vec3(-.75,.35,.63));
+      vec3 sun=${caveSunGLSL};
       float light=max(0.,dot(N,sun));
       float sky=smoothstep(.03,2.68,deep);
       float ambient=.32+.36*sky+.12*N.z;
@@ -517,6 +518,72 @@ function createCavern(gl,main,preparedScene,shaders){
       color=vec4(col,frame.w);
     }`);
   const {program,material}=job;
+  // The same distant light illuminates the cliff and the air above it.
+  // Clip the shared screen triangle at the pinhole horizon. All solid
+  // geometry, glass, celestial bodies and foreground mist follow this pass.
+  const sky=shaders.begin('air above the rim'),skyLoc={};
+  sky.shader(gl.VERTEX_SHADER,`#version 300 es
+    uniform vec3 viewport,lens;
+    uniform vec4 eye;
+    out vec3 direction;
+    void main(){
+      vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+      vec2 px=vec2(p.x*viewport.x,(1.-p.y)*viewport.z);
+      gl_Position=vec4((2.*px/viewport.xy-1.)*vec2(1.,-1.),0.,1.);
+      vec2 q=(px-lens.xy)*lens.z;
+      vec2 xy=mat2(eye.x,-eye.y,eye.y,eye.x)*vec2(q.x,q.y*eye.z-eye.w);
+      direction=vec3(xy,-eye.z-q.y*eye.w);
+    }`);
+  sky.shader(gl.FRAGMENT_SHADER,`#version 300 es
+    precision highp float;
+    uniform highp sampler3D vapor;
+    uniform vec3 air;
+    uniform vec2 cloud;
+    in vec3 direction;
+    out vec4 color;
+    void main(){
+      vec3 ray=normalize(direction),horizon=vec3(${caveAir.join(',')});
+      float h=max(0.,ray.z);
+      float haze=exp(-5.*h/(1.+.54*air.z));
+      float beam=pow(max(0.,dot(ray,${caveSunGLSL})),6.);
+      vec3 tint=mix(vec3(.032,.096,.194),horizon,haze);
+      tint+=vec3(.17,.148,.108)*beam;
+      if(cloud.x>0.){
+        // Sample in viewing direction, periodic in the shared wind phase.
+        vec3 p=ray*vec3(.86,.86,1.92)-vec3(cloud.y,0.,0.);
+        vec4 bank=textureLod(vapor,p,0.);
+        vec4 curl=textureLod(vapor,3.*p+.21*bank.rgb,0.);
+        float density=dot(.68*bank+.32*curl,vec4(.54,.27,.13,.06));
+        float cover=smoothstep(.35,.68,density);
+        float light=.48+.34*beam+.27*(1.-cover)+.14*(curl.y-.5);
+        vec3 ice=vec3(.63,.77,.89)*light+vec3(.18,.12,.064)*beam;
+        tint=mix(tint,ice,cover*cloud.x);
+      }
+      vec3 sky=mix(horizon,tint,smoothstep(0.,.16,h)*air.y);
+      color=vec4(sky*air.x,1.);
+    }`);
+  shaders.afterLink(()=>{
+    gl.useProgram(sky.program);
+    for(const name of ['viewport','lens','eye','air','cloud'])
+      skyLoc[name]=gl.getUniformLocation(sky.program,name);
+    gl.uniform1i(gl.getUniformLocation(sky.program,'vapor'),12);
+    gl.useProgram(main);
+  });
+  draw.sky=(v,o)=>{
+    const fade=o.hiveFade*(1-v.flight.blend);
+    if(!o.hive||o.catalog||fade<=0||v.c<=0||!o.atmosphere)return;
+    const L=Hive.lens(v),h=gl.drawingBufferHeight;
+    const rows=Math.min(h,L[1]-v.s/(v.c*L[2]));
+    if(rows<=0)return;
+    gl.useProgram(sky.program);
+    gl.uniform3f(skyLoc.viewport,gl.drawingBufferWidth,h,rows);
+    gl.uniform3f(skyLoc.lens,L[0],L[1],L[2]);
+    gl.uniform4f(skyLoc.eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
+    gl.uniform3f(skyLoc.air,o.brightness*.01,Math.min(1,o.atmosphere*.01),o.fog*.01);
+    gl.uniform2f(skyLoc.cloud,o.clouds*.01,o.cloudShift);
+    renderMapPass(gl,sky.program,fade);
+    gl.useProgram(main);
+  };
   let eye,size,frame,optics,tide,lens,cameraCell,membrane;
   shaders.afterLink(()=>{
     const loc=n=>gl.getUniformLocation(program,n);

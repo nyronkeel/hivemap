@@ -39,7 +39,9 @@ function mapFrameQueue(gl,draw,compact=false){
     }
     return fences.length;
   }
-  draw.busy=(playback=false)=>pending()>=(compact||playback?1:gl.drawingBufferWidth*gl.drawingBufferHeight<260000?3:2);
+  // A low pixel budget is often a sign of GPU pressure. Do not put an
+  // additional stale camera pose ahead of a turn on the slowest devices.
+  draw.busy=(playback=false)=>pending()>=(compact||playback?1:2);
   draw.lastFrameReady=()=>{
     const fence=fences.at(-1);
     return ()=>!fence||!fences.includes(fence)||gl.clientWaitSync(fence,0,0)!==gl.TIMEOUT_EXPIRED;

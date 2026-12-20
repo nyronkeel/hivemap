@@ -9,7 +9,7 @@ const source=fs.readFileSync(path.join(root,'forecast.js'),'utf8');
 const file=fs.readFileSync(path.join(root,'terrain/base/weather.grib2'));
 const bytes=file.buffer.slice(file.byteOffset,file.byteOffset+file.byteLength);
 const valid=Date.UTC(2026,11,15,3);
-const exits=[],requests=[];
+const exits=[];
 let active=0,transfers=0;
 class Background {
   constructor(url){
@@ -40,32 +40,14 @@ class Background {
   postMessage(data){this.worker.postMessage(data)}
   terminate(){active--;exits.push(this.worker.terminate())}
 }
-const labels=['LCDC:low cloud layer','MCDC:middle cloud layer','HCDC:high cloud layer',
-  'TCDC:entire atmosphere','UGRD:700 mb','VGRD:700 mb'];
-const records=[],cloudRanges=[];
-let pos=0;
-const index=labels.map((key,i)=>{
-  const line=(i+1)+':'+pos+':d=2026121500:'+key+':3 hour fcst:';
-  const start=pos;
-  pos+=file.readUInt32BE(pos+12);
-  if(i<4)cloudRanges.push('bytes='+start+'-'+(pos-1));
-  records.push(file.toString('base64',start,pos));
-  return line;
-}).concat('7:'+file.length+':').join('\n');
-assert.equal(pos,file.length);
-async function localTransport(url,{headers}){
-  requests.push(url.endsWith('.idx')?'index':headers.Range);
-  let packet=index,status=200;
-  if(!url.endsWith('.idx')){
-    const [,a,b]=/^bytes=(\d+)-(\d+)$/.exec(headers.Range);
-    packet=file.subarray(+a,+b+1);
-    status=206;
-  }
-  return new Response(packet,{status,headers:{'content-length':String(packet.length)}});
+const records=[];
+for(let pos=0;pos<file.length;){
+  const end=pos+file.readUInt32BE(pos+12);
+  records.push(file.toString('base64',pos,end));pos=end;
 }
 function service(worker,weatherSnapshot){
-  return Function('Worker','fetch','Date','globalThis',source+';return Forecast')(
-    worker,localTransport,class extends Date{static now(){return valid+3600000}},{weatherSnapshot});
+  return Function('Worker','fetch','globalThis',source+';return Forecast')(
+    worker,()=>assert.fail('External weather transport'),{weatherSnapshot});
 }
 function verify(out){
   assert.equal(out.time,valid);
@@ -74,18 +56,6 @@ function verify(out){
   const digest=createHash('sha256').update(out.bands).update(out.wind).digest('hex');
   assert.equal(digest,'95db91d4d6a751135778ae195dd4134163ab6fe16700e12feedba720a59e070b');
   assert.equal(active,0);
-}
-async function liveClouds(forecast,local){
-  const live=await forecast.fetchAt(valid);
-  // Both wind records are listed in the index but must never be downloaded.
-  assert.deepEqual(requests.splice(0),['index',...cloudRanges]);
-  assert.equal(live.time,valid);
-  assert.deepEqual(live.bands,local.bands);
-  assert.equal(live.wind.length,720*361*2);
-  assert(live.wind.every(value=>Math.abs(value-128)<=18));
-  assert(live.wind.some(value=>value!==128));
-  assert.equal(active,0);
-  return live;
 }
 // Exercise the actual relief worker with tiny stand-ins for its unrelated
 // terrain tables. If the weather module is absent it still produces terrain.
@@ -114,9 +84,8 @@ async function test(){
   assert(responding);
   const local=await forecast.cachedAsync(undefined,bytes);
   verify(local);
-  const live=await liveClouds(forecast,local);
-  assert.deepEqual(await liveClouds(service(undefined),local),live);
-  assert.equal(transfers,3);
+  assert.deepEqual(await service(undefined).cachedAsync(undefined,bytes),local);
+  assert.equal(transfers,2);
   const controller=new AbortController();
   const interrupted=forecast.cachedAsync(controller.signal);
   controller.abort();
@@ -132,7 +101,7 @@ async function test(){
   await assert.rejects(forecast.cachedAsync(undefined,bad),/NOAA GFS/);
   assert.equal(active,0);
   verify(await service(class{constructor(){throw Error('worker blocked')}}).cachedAsync(undefined,bytes));
-  assert.equal(transfers,3);
+  assert.equal(transfers,2);
   const generator=Function(fs.readFileSync(path.join(root,'meteorology.js'),'utf8')+';return simulatedWeather')();
   let primed;
   const weather={prime:field=>{primed=field}};
@@ -142,10 +111,10 @@ async function test(){
   assert.equal((await prepare(Background,weather,generator)).weather,primed);
   assert.equal(primed.bands.length,720*361*4);
   assert.equal(primed.wind.length,720*361*2);
-  assert.equal(transfers,5);
+  assert.equal(transfers,4);
   assert.equal(active,0);
   await Promise.all(exits);
-  console.log('GFS OK · 6 offline fields, 4 live cloud ranges, cancellation, fallback, byte-exact, prewarm ·',
+  console.log('GFS OK · 6 offline fields, cancellation, fallback, byte-exact, prewarm ·',
     'dispatch',Math.round(sent-start),'ms, ready',Math.round(finished-start),'ms');
 }
 test().catch(error=>{console.error(error);process.exitCode=1});

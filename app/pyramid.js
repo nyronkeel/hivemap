@@ -106,7 +106,11 @@ function createPyramid(invalidate, options) {
       if (cache.size + pending.size >= capacity) return;
       const next = queue.shift(), {id} = next;
       if (cache.has(id) || pending.has(id) || missing.has(id)) continue;
-      const data = embedded?.[id];
+      // Logical IDs stay independent of packaging. Only the central disk
+      // has a second set, and only its nonidentical tiles need another URL.
+      const key = !prefix && typeof surfacePrefix !== 'undefined' && surfacePrefix && !sharedChartTiles.has(id)
+        ? surfacePrefix + id : id;
+      const data = embedded?.[key];
       if (!data && base == null) {
         if (wanted.has(id)) {missing.add(id); invalidate();}
         continue;
@@ -132,7 +136,7 @@ function createPyramid(invalidate, options) {
       // for local sidecars, older engines, and decoders lacking WebP support.
       if (!data && !sidecars && typeof createImageBitmap === 'function') {
         const controller = request.controller = new AbortController();
-        const url = base + id + '.' + ext;
+        const url = base + key + '.' + ext;
         fetch(url, {signal:controller.signal, priority:img.fetchPriority}).then(response=>{
           if (!response.ok) throw Error(String(response.status));
           return response.blob();
@@ -157,8 +161,8 @@ function createPyramid(invalidate, options) {
         // deliver a data URL for just this tile without reading arbitrary files.
         const script = request.script = document.createElement('script');
         let received = false;
-        script.atlasTile = (key, uri) => {
-          if (received || key !== id || typeof uri !== 'string' || !uri.startsWith('data:image/webp;base64,')) return;
+        script.atlasTile = (loaded, uri) => {
+          if (received || loaded !== key || typeof uri !== 'string' || !uri.startsWith('data:image/webp;base64,')) return;
           received = true;
           img.src = uri;
         };
@@ -167,10 +171,10 @@ function createPyramid(invalidate, options) {
           releaseScript(request);
           if (!received) settle(null);
         };
-        script.src = base + id + '.js';
+        script.src = base + key + '.js';
         document.head.appendChild(script);
       } else {
-        img.src = data || base + id + '.' + ext;
+        img.src = data || base + key + '.' + ext;
       }
     }
   }

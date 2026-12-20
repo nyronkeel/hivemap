@@ -51,6 +51,10 @@ reducedFade.hold(frame);reducedFade.reveal();
   const ready=draw.lastFrameReady();
   queue.finish();assert(draw.busy()&&!ready());
   queue.release();assert(!draw.busy()&&ready()&&freed.length===2);
+  gl.drawingBufferWidth=480;gl.drawingBufferHeight=270;
+  queue.finish();assert(!draw.busy());
+  queue.finish();assert(draw.busy(),'small drawing buffer added a frame of latency');
+  queue.release();
   const compact=make(gl,draw,true);
   compact.finish();assert(draw.busy());compact.release();
 }
@@ -60,6 +64,21 @@ for(let i=0;i<180;i++)p.update(70,false);
 assert.equal(p.pixels,202000);
 for(let i=0;i<180;i++)p.update(70,true);
 assert(p.pixels<202000);
+{
+  const street=framePacer();
+  street.fit(127000,520000);
+  for(let i=0;i<60;i++)street.update(62,true);
+  const floor=street.pixels;
+  assert(floor<202000);
+  street.begin();street.streetOnly(true);
+  for(let i=0;i<8;i++)street.update(1000/60,false);
+  assert(street.pixels>floor,'a fast district recovers detail after the descent');
+  assert(street.streetOnly(false));
+  assert.equal(street.pixels,floor);
+  street.begin();street.streetOnly(true);
+  for(let i=0;i<8;i++)street.update(1000/60,i===1);
+  assert.equal(street.pixels,floor,'do not increase resolution with a GPU backlog');
+}
 // A 1080p window bottoms out at 410 kpx. Neither a long GPU backlog
 // nor a prior small viewport should delay the first useful upshift.
 for(const duration of [24,60,180]){
@@ -143,12 +162,14 @@ const run=Function('framePacer','detailFade',[
   let playing=true,speed=7200,time=0,elapsed=0,mistClock=0,last=0,dirty=true;
   let blocked=false,move=true,timer;
   const cameraMoving=()=>move,renderer={busy:()=>blocked};
-  const setTime=t=>{time=t;dirty=true},render=()=>{dirty=false};
+  let motionTiles;
+  const setTime=t=>{time=t;dirty=true},render=()=>{motionTiles=motionAtlas();dirty=false};
   const setTimeout=cb=>timer=cb,clearTimeout=()=>{timer=null};
   return {
     step(t,busy=false){blocked=busy;tick(t)},
-    release(){move=false;dirty=true},slow(){speed=1},pause(){playing=false;dirty=true},
+    drag(){move=dirty=true},release(){move=false;dirty=true},slow(){speed=1},pause(){playing=false;dirty=true},
     get pixels(){return earth.width*earth.height},get preview(){return o.playbackPreview},
+    get motionTiles(){return motionTiles},
     get pending(){return timer}
   };
   `
@@ -160,6 +181,12 @@ const endOfDrag=run.pixels;
 run.release();run.step(t+=34);
 assert(!run.pending&&run.preview);
 assert.equal(run.pixels,endOfDrag,'releasing the camera must not jump to full DPR');
+assert(run.motionTiles,'immediate follow-up input should reuse the moving atlas');
+run.drag();run.step(t+=102);run.release();
+for(let i=0;i<3;i++)run.step(t+=34);
+assert(run.motionTiles,'a second gesture must extend the grace period past the first deadline');
+for(let i=0;i<4;i++)run.step(t+=34);
+assert(!run.motionTiles,'the detailed atlas must return even under sustained GPU pressure');
 run.slow();
 for(let i=1;i<=200*12;i++)run.step(t+=1000/60,i%12===1);
 assert(!run.preview&&Math.abs(run.pixels-2950000)<4000,'idle headroom restores full quality on 4K');
@@ -167,5 +194,6 @@ for(let i=0;i<24;i++){run.step(t+=90,true);run.step(t+=120)}
 assert(run.preview&&run.pixels<endOfDrag*2,'playback still responds to sustained GPU pressure');
 run.pause();run.step(t+=17);assert(run.pending);
 run.pending();run.step(t+=17);
+assert(!run.motionTiles,'the paused render must use the settled atlas');
 assert(!run.preview&&Math.abs(run.pixels-2950000)<4000,'a paused view restores full detail');
 console.log('OK — motion, GPU pacing during playback, paused GL and Canvas refinement, fade and basin coverage');

@@ -45,6 +45,23 @@ assert.deepEqual(sample.buildings[0],{id,height:17.25,minHeight:4,color:'#44aabb
 assert.equal(sample.roads.length,1);assert.equal(sample.roads[0].bridge,true);
 assert.equal(sample.roads[0].width,6);
 assert.deepEqual(decode(tile.buffer,14,0,0),sample);
+const shortbread=Uint8Array.from([
+  ...bytes(3,...string(1,'buildings'),...feature(0,0,1,1),
+    ...string(3,'height'),...string(3,'min_height'),
+    ...bytes(4,21,...height),...bytes(4,48,zig(4)),40,32,120,2),
+  ...bytes(3,...string(1,'streets'),
+    ...bytes(2,...bytes(2,0,0,1,1),24,2,...bytes(4,...line)),
+    ...bytes(2,...bytes(2,0,0,2,1),24,2,...bytes(4,...line)),
+    ...string(3,'kind'),...string(3,'bridge'),...string(3,'tunnel'),
+    ...bytes(4,...string(1,'residential')),...bytes(4,56,1),40,32,120,2),
+  ...bytes(3,...string(1,'ocean'),...feature(),40,32,120,2)
+]);
+const alternate=decode(shortbread,14,0,0);
+assert.deepEqual(alternate.buildings[0],{...sample.buildings[0],color:''});
+assert.equal(alternate.roads.length,1);
+assert.equal(alternate.roads[0].kind,'minor');
+assert.equal(alternate.roads[0].bridge,true);
+assert.equal(alternate.areas[0].kind,'ocean');
 assert.deepEqual(decode(new Uint8Array(),14,0,0).buildings,[]);
 // Only a neighbouring wing with a shared wall corroborates an omitted
 // main building. A tower inside a courtyard must not fill that courtyard.

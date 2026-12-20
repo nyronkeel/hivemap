@@ -224,3 +224,125 @@ for(const [,lo,hi] of Carto.gaps){
   near(Carto.localScale(40,lon).area,1,1e-5);
 }
 console.log('OK — six land samples and 14 ocean gaps');
+
+// Both spectra must be real, centred, repeatable and independent of the
+// number of intervening frames (pause, a dropped frame or context restore).
+const water=Function('Hive','Carto',[read('scene'),read('flight'),read('ocean'),read('waves'),
+  read('surface').split('async function createSurface')[0],
+  'return {seaSpectrum,seaBands,waterContact,setWaterTap,chartBounds}'].join('\n'))(Hive,Carto);
+const simulate=water.seaSpectrum(),first=simulate(15).slice();
+assert.equal(first.length,64*64*2*4);
+let changed=0;
+const next=simulate(15+1/30);
+for(let layer=0;layer<2;layer++){
+  let energy=0,mean=0;
+  const start=4096*layer;
+  for(let i=0;i<4096;i++){
+    const height=k=>first[4*(start+k)]-128;
+    const h=height(i);
+    energy+=h*h;mean+=h;
+    if(next[4*(start+i)]!==128+h)changed++;
+    // Test the slope across the wrap as well as inside each patch.
+    const east=(i&63)===63?i-63:i+1,west=(i&63)===0?i+63:i-1;
+    const value=(height(east)-height(west))*(layer?.8:1);
+    near(first[4*(start+i)+1]-128,Math.min(127,Math.max(-128,value)),1.51);
+  }
+  assert(Math.abs(mean/4096)<.2&&energy/4096>800&&energy/4096<1100);
+}
+assert(changed>4096);
+assert.deepEqual(simulate(15),first);
+assert.deepEqual(water.seaSpectrum()(15),first);
+let uploads=0;
+const bindings=[],waveTexture={};
+const update=water.seaBands({TEXTURE0:33984,activeTexture(unit){bindings.push(unit)},
+  createTexture:()=>waveTexture,bindTexture(_,texture){assert.equal(texture,waveTexture)},
+  texStorage3D(){},texParameteri(){},texSubImage3D(...args){uploads++;assert.equal(args.at(-1).length,32768)}});
+for(const [waves,waveTime] of [[0,0],[82,1],[82,1],[0,2],[82,2]])update({waves,waveTime});
+assert.equal(update({waves:82,waveTime:2},5),update({waves:82,waveTime:2}));
+assert.deepEqual(bindings.slice(-2),[33989,33986],'city and ocean share the same texture on separate units');
+assert.equal(uploads,2);
+console.log('OK — two wave bands, wrapped normals, replay and paused uploads');
+
+const marine=Function('TAU',[read('marine'),read('vessels'),
+  'return {vesselMesh,seaHeight,vesselPose,seaLane,riverCourse}'].join('\n'))(2*Math.PI);
+for(const kind of [0,1]){
+  const {vertices,indices}=marine.vesselMesh(kind);
+  assert(vertices.every(Number.isFinite)&&indices.every(i=>i<vertices.length/9));
+  assert(indices.length%3===0&&indices.length>3000);
+  const heights=vertices.filter((_,i)=>i%9===2);
+  assert(Math.min(...heights)<0&&Math.max(...heights)>2);
+  const at=t=>marine.seaLane(kind,0,0,t);
+  const lane=at(5),{dx,dy}=lane;
+  near(lane.x,0);near(Math.hypot(dx,dy),1);
+  near(at(5.001).y-lane.y,at(5.001).x*dy/dx);
+  // A camera move must not drag a boat along with it.
+  near(marine.seaLane(kind,52,10,5).x+52,lane.x);
+  const probe=(x,y)=>marine.seaHeight(first,x,y,15);
+  near(probe(-.1,29),probe(4095.9,-4067));
+  const flat=marine.vesselPose(kind,dx,dy,()=>0);
+  near(flat.lift,0);near(flat.axes[8],1);
+  const {axes,lift}=marine.vesselPose(kind,dx,dy,(x,y)=>.1*x-.03*y+.5);
+  near(lift,.5);
+  for(let i=0;i<9;i+=3)for(let j=0;j<9;j+=3)
+    near(axes[i]*axes[j]+axes[i+1]*axes[j+1]+axes[i+2]*axes[j+2],i===j?1:0);
+  assert(axes[8]<1);
+}
+console.log('OK — indexed hulls, map anchoring, wave probes, pitch and roll');
+
+// Bound every visible point on the edge of the Earth pass even when the
+// lens is inside a different cell, or close to a tilted horizon.
+for(const tilt of [8,36,64,90])for(const r of [62,240,480])for(const off of [-2.7,-.5,0,1.8]){
+  const c=Math.cos(tilt*Math.PI/180),s=Math.sin(tilt*Math.PI/180),ratio=Carto.OUTER_RATIO;
+  const v={x:480+off*r,y:270-.45*off*r*s,r,c,s,a:0,
+    flight:{x0:480,y0:270,R:r*ratio,D:780/(r*ratio),tx:-off/ratio,ty:.45*off/ratio,z:0,ratio}};
+  const [ox,oy,k,target]=Hive.lens(v);
+  const [l,b,w,h]=water.chartBounds(v,960,540);
+  for(let i=0;i<96;i++)for(const z of [-.08,.24]){
+    const x=Math.cos(i*Math.PI/48)*1.006,y=Math.sin(i*Math.PI/48)*1.006;
+    const d=1-(y*c+z*s-target)*r*k;
+    const px=ox+(v.x-ox+x*r)/d,py=oy+(v.y-oy+(y*s-z*c)*r)/d;
+    if(d>.04&&px>=0&&px<960&&py>=0&&py<540)
+      assert(px>=l&&px<=l+w&&540-py>=b&&540-py<=b+h,'clipped central cell');
+  }
+}
+console.log('OK — central map scissor across 48 oblique and overhead views');
+
+// Pick through the same perspective and deliver only the current impulse
+// to the water pass. The street grid can recenter during propagation.
+const f={D:.5,R:1300,tx:.1,ty:-.2,x0:400,y0:250,ex:0,ey:0,z:.007,ratio:Carto.OUTER_RATIO};
+const v={flight:f,r:f.R,a:.7,c:.8,s:.6,zoom:1};
+const options={...o,waveTime:5};
+const tap=water.waterContact(v,510,330,options);
+assert.equal(tap.layer,'earth');
+const [px,py]=model.projectXY(v,tap.x,tap.y);
+near(px,510);near(py,330);
+assert.equal(water.waterContact(v,400,-400,options),undefined);
+// The upper ocean and the open basins occupy different planes. Reproject
+// the same off-axis tap to catch drift from either height or unit changes.
+const cell=Hive.cells[1],ratio=f.ratio;
+for(const [layer,zoom,level] of [['ocean',.09,model.oceanState(view,o).level],['hive',.3,cell.water]]){
+  const outer={...v,zoom,r:38,flight:{...f,R:38,D:24,z:level/ratio,
+    tx:cell.x/ratio,ty:cell.y/ratio}};
+  const impact=water.waterContact(outer,416,262,{...options,outer:true,hive:true,ocean:true});
+  assert.equal(impact.layer,layer);
+  const [x,y]=model.projectXY(outer,impact.x/ratio,impact.y/ratio,level/ratio);
+  near(x,416);near(y,262);
+}
+function sendTap(...args){
+  let result;
+  water.setWaterTap({uniform4f:(_, ...values)=>{result=values}},null,...args);
+  return result;
+}
+options.waterTap=tap;
+const local=sendTap(options,'earth',tap.x-1e-6,tap.y,2e7);
+near(local[0],20);near(local[1],0);near(local[3],tap.radius*2e7);
+assert.deepEqual(sendTap(options,'hive'),[0,0,0,0]);
+options.waveTime=8;
+assert.deepEqual(sendTap(options,'earth'),[0,0,0,0]);
+const city={ox:1.5,oy:1.5,left:8192,top:7200,amount:1,m:[1400,0,0,1400]};
+const viewCity={...v,flight:{...f,alt:5/2e7}};
+options.waterTap=water.waterContact(viewCity,400,250,options,{current:()=>city,rise:()=>0});
+const hit=sendTap(options,'city',8193,7200,1400);
+near(hit[0],700-5*v.c/v.s*Math.sin(v.a));near(hit[1],2100-5*v.c/v.s*Math.cos(v.a));
+assert.equal(options.waterTap.underlay.layer,'earth');
+console.log('OK — water contact projection, coordinate changes and expiry');

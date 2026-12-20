@@ -45,7 +45,14 @@ function elevationPatch(renderer,refresh){
   function prepare({x,y,id}){
     if(id===key||id===failed||id===prepared?.id||id===patch?.id)return;
     abort();prepared=null;key=id;failed='';
-    const red=new Uint8Array(1440000);
+    // Each texel stores a complete 2x2 neighbourhood in RGBA order.
+    // The four quadrants may arrive in any order. Each source sample
+    // writes its own channel across seams, without a second packing pass.
+    // Append the coast to the DEM upload. Share the existing sampler and
+    // spread the row packing across the same four idle jobs as the relief.
+    const coast=typeof CityCoast!=='undefined'&&CityCoast.available;
+    const stride=1200*4,red=new Uint8Array((coast?1300:1200)*stride);
+    const mask=coast&&red.subarray(1200*stride);
     let loaded=0;
     function failure(){
       if(key!==id)return;
@@ -57,7 +64,7 @@ function elevationPatch(renderer,refresh){
       img.onerror=()=>{if(pending[i]===job)failure()};
       function read(){
         if(id!==key||pending[i]!==job)return;
-        // Read one quadrant at a time. Only the one-byte height plane stays
+        // Read one quadrant at a time. Only the single height channel stays
         // resident. No full-size RGBA mosaic or second copy is retained.
         if(buffer.canvas.width!==600)buffer.canvas.width=buffer.canvas.height=600;
         buffer.drawImage(img,0,0);
@@ -65,8 +72,17 @@ function elevationPatch(renderer,refresh){
         const offset=(i%2)*600+(i>>1)*720000;
         for(let row=0,p=0;row<600;row++){
           const start=offset+row*1200;
-          for(let col=0;col<600;col++,p+=4)red[start+col]=data[p];
+          for(let col=0,j=start*4;col<600;col++,j+=4,p+=4){
+            const h=data[p];
+            red[j]=h;
+            if(col||i%2)red[j-3]=h;
+            if(row||i>=2){
+              red[j-stride+2]=h;
+              if(col||i%2)red[j-stride-1]=h;
+            }
+          }
         }
+        if(mask)CityCoast.pack(mask,x,y,i*300,(i+1)*300);
         img.onload=img.onerror=null;img.removeAttribute('src');
         if(++loaded!==4)return;
         prepared={id,red,x,y};abort();buffer.canvas.width=1;refresh();
@@ -139,8 +155,8 @@ function elevationPatch(renderer,refresh){
     const u=((lon+180)/10-patch.x+36)%36*.5,v=(9-lat/10-patch.y)*.5;
     const edge=Math.min(u,v,1-u,1-v);
     if(edge<=.01)return coarse;
-    const x=1200*u-.5,y=1200*v-.5,k=(y|0)*1200+(x|0),t=x%1,s=y%1,a=patch.red;
-    const detail=((a[k]*(1-t)+a[k+1]*t)*(1-s)+(a[k+1200]*(1-t)+a[k+1201]*t)*s)/255;
+    const x=1200*u-.5,y=1200*v-.5,k=((y|0)*1200+(x|0))*4,t=x%1,s=y%1,a=patch.red;
+    const detail=((a[k]*(1-t)+a[k+1]*t)*(1-s)+(a[k+2]*(1-t)+a[k+3]*t)*s)/255;
     return coarse+(detail-coarse)*ease01((edge-.01)/.11);
   }
   return {update,sample,prefetch,dispose,failed:()=>!!failed&&failed===visible,

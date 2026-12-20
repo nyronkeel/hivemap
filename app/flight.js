@@ -99,7 +99,7 @@ async function readElevation(img,relief){
     return elevation*(1-ease01((d-.827)/.023));
   };
 }
-const descentZoom=16384;
+const descentZoom=16384,streetZoom=33554432,streetHeight=1.8;
 function viewFrame(camera,base,ratio,x0,y0,s,c){
   const a=camera.yaw*RAD,sa=Math.sin(a),ca=Math.cos(a);
   const tx=camera.tx,ty=camera.ty;
@@ -109,8 +109,8 @@ function viewFrame(camera,base,ratio,x0,y0,s,c){
   const metres=MODEL_RADIUS_KM*1000;
   const descent=gpu&&tiled()?clamp(Math.log2(camera.zoom/descentZoom)/11,0,1):0;
   if(descent>0){
-    const end=innerHeight*.95*s*metres/1.8;
-    R*=Math.pow(end/(33554432*base*ratio),descent);
+    const end=innerHeight*.95*s*metres/streetHeight;
+    R*=Math.pow(end/(streetZoom*base*ratio),descent);
   }
   const r=R/ratio;
   const scale=R/Math.min(innerWidth,innerHeight);
@@ -146,7 +146,7 @@ function viewFrame(camera,base,ratio,x0,y0,s,c){
   const ex=tx+sa*D*c,ey=ty+ca*D*c;
   const floor=gain?heightAt(ex,ey)*gain:0;
   const lift=ease01((Math.log2(scale)-8)/4);
-  const clearance=.000048+lift*(Math.min(.000048,Math.max(1.8/metres,.65*D*s))-.000048);
+  const clearance=.000048+lift*(Math.min(.000048,Math.max(streetHeight/metres,.65*D*s))-.000048);
   const local=ease01((Math.log2(scale)-13)/5);
   const z=Math.max(tz+local*(floor-tz),floor+clearance-D*s);
   const flight={tx,ty,z,D,gain,blend,x0,y0,R,ratio,scale,alt:z+D*s-floor,ex,ey,floor};
@@ -158,12 +158,12 @@ function hiveVisibility(v){
   const inside=ease01((6.6-Math.hypot(f.ex,f.ey)*f.ratio)/1.4);
   return 1-inside*ease01((v.zoom-.35)/.49);
 }
-function screenToDisk(v,x,y,pick=false){
+function screenToDisk(v,x,y,pick=false,plane){
   const {tx,ty,x0,y0,D,gain,z}=v.flight;
   const a=Math.sin(v.a),b=Math.cos(v.a),f=1/D;
   const dx=(x-x0)/v.r,dy=(y-y0)/v.r,den=v.s+dy*v.c*f;
   if(den<=.001)return;
-  let h=pick&&gain?heightAt(tx,ty)*gain:z,u,w;
+  let h=pick&&gain?heightAt(tx,ty)*gain:(plane??z),u,w;
   for(let i=0;i<(pick&&gain?6:1);i++){
     w=(dy+(h-z)*(v.c-v.s*dy*f))/den;
     const right=dx*(1-f*(w*v.c+(h-z)*v.s));
@@ -189,7 +189,7 @@ function constrain(){
   goal.tx*=k;goal.ty*=k;
 }
 function onStreet(){
-  return o.districts&&goal.zoom===maxZoom()&&renderer?.districts?.current()&&renderer.cityStats().roads>0;
+  return o.districts&&goal.zoom===maxZoom()&&!!cityStreet(renderer?.districts?.current());
 }
 function turn(yaw,tilt){
   const eye=onStreet()&&centralView(goal).flight;
@@ -201,6 +201,7 @@ function turn(yaw,tilt){
   matchMode();dirty=true;
 }
 function moveByKey(dx,dy){
+  if(waitingAtRim())Object.assign(goal,cam);
   if(!onStreet())return pan(dx*75,dy*75);
   const view=centralView(goal),step=1.65*view.r/20000000;
   pan(dx*step,dy*step*view.s);
@@ -210,7 +211,7 @@ function moveByKey(dx,dy){
 let panX,panY;
 const followingPan=()=>goal.tx===panX&&goal.ty===panY;
 function pan(dx,dy){
-  const local=goal.zoom>descentZoom&&cam.zoom===goal.zoom&&
+  const local=cam.zoom===goal.zoom&&
     (followingPan()||cam.tx===goal.tx&&cam.ty===goal.ty);
   const {r,a,s}=centralView(goal),c=Math.cos(a),b=Math.sin(a);
   goal.tx-=(dx*c+dy*b/s)/r;
@@ -219,8 +220,14 @@ function pan(dx,dy){
   if(local){panX=goal.tx;panY=goal.ty}
   matchMode();dirty=true;
 }
-function zoom(f,cx,cy){
-  const prev=goal.zoom,next=clamp(prev*f,minZoom(),maxZoom());
+function zoom(f,cx,cy,absolute=false){
+  // A reverse gesture starts at the visible rim, even when a previous
+  // zoom-out requested a destination beyond a still-loading basin.
+  if(!absolute&&f>1&&waitingAtRim())Object.assign(goal,cam);
+  // Reciprocal wheel and pinch events can land a few ULPs below the
+  // street limit. Keep the exact endpoint used by walking and the lens.
+  const prev=goal.zoom,limit=maxZoom(),scaled=prev*f;
+  const next=scaled>=limit*(1-64*Number.EPSILON)?limit:Math.max(minZoom(),scaled);
   const guided=o.outer&&o.hive&&Math.min(prev,next,cam.zoom)<.84;
   const v=cx==null||guided?null:centralView(goal);
   const p=v&&screenToDisk(v,cx,cy);
@@ -270,10 +277,18 @@ function landHere(){
   goal.tilt=12;goal.zoom=maxZoom();
   constrain();o.spin=0;matchMode();dirty=true;closePanel(false);
 }
-const cameraMoving=()=>cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty||cam.tilt!==goal.tilt||cam.yaw!==goal.yaw;
+const awaitingHive=()=>o.hive&&o.outer&&goal.zoom<.84&&typeof renderer!=='undefined'&&renderer?.hivePending?.();
+const waitingAtRim=()=>cam.zoom===.84&&awaitingHive();
+const cameraMoving=()=>cam.tilt!==goal.tilt||cam.yaw!==goal.yaw||
+  (cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty)&&!waitingAtRim();
+// At full descent viewFrame gives D*sin(tilt) = streetHeight in metres.
+// The horizontal offset needs no projection, terrain or city tile lookup.
+function streetOffset(p){
+  const run=streetHeight/(MODEL_RADIUS_KM*1000*Math.tan(p.tilt*RAD));
+  return [run*Math.sin(p.yaw*RAD),run*Math.cos(p.yaw*RAD)];
+}
 function advanceCamera(dt){
   const overview=o.hive&&o.outer&&Math.min(cam.zoom,goal.zoom)<.84;
-  const t=reduced?1:1-Math.exp(-Math.min(dt,.19)*(overview?7.8:9.5));
   // Large wheel bursts can request the entire approach in a single frame.
   // Limit angular travel even if the previous frame was unusually long.
   const steering=overview&&goal.zoom>cam.zoom&&goal.zoom>.26;
@@ -282,29 +297,57 @@ function advanceCamera(dt){
   if(o.hive&&o.outer&&goal.zoom>=2&&cam.zoom<2&&tilt<23)
     tilt+=(23-tilt)*(1-ease01((cam.zoom-.84)/1.16));
   const remaining=Math.max(Math.abs(goal.yaw-cam.yaw),2*Math.abs(tilt-cam.tilt));
+  const dist=Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty);
+  // Measure steering error in camera-relative units. Small corrections
+  // and reversals should follow the hand equally well at every altitude.
+  // Keep the gentler response for long flights and large turns.
+  const error=Math.max(dist*Math.min(cam.zoom,goal.zoom),remaining/55,2*Math.abs(Math.log(goal.zoom/cam.zoom)));
+  const near=1-ease01((error-.16)/.68);
+  const rate=overview?7.8:9.5;
+  const t=reduced?1:1-Math.exp(-Math.min(dt,.19-.11*near)*(rate+(19-rate)*near));
   const angle=remaining?Math.min(t,Math.min(24,240*dt)/remaining):t;
   let speed=overview?Math.min(.16,dt*2.45):Math.min(.14,dt*3.4);
   // Keep enough of the approach in front of us to finish a large turn.
   if(steering&&remaining>24)speed=Math.min(speed,Math.log(.84/cam.zoom)*angle);
-  const dist=Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty);
-  // Dragging a block at a shallow street angle can cross many screen
-  // widths. Keep the street lens and height throughout a local move.
+  // An oblique drag can project across several screen widths on any
+  // layer. Reserve automatic clearance for travel to a new destination.
   const panning=cam.zoom===goal.zoom&&followingPan();
   const walking=panning||goal.zoom===maxZoom()&&cam.zoom===goal.zoom&&dist*MODEL_RADIUS_KM<.15;
   const clearance=dist&&!walking?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
-  const destination=Math.min(goal.zoom,clearance);
+  const approach=cam.zoom>=.84&&awaitingHive();
+  // Keep the requested pose intact so a new gesture can reverse the flight.
+  const destination=Math.max(approach?.84:0,Math.min(goal.zoom,clearance));
   // Ease out first when jumping across continents, then descend on the same axis.
   const travel=(steering?Math.min(.34,t):t)*Math.min(1,clearance/cam.zoom);
+  // When the aim swings around a pedestrian, interpolate the eye itself.
+  // Interpolating aim and heading separately can carry it through a wall.
+  let eyeX,eyeY;
+  if(walking&&cam.zoom===streetZoom&&remaining&&!reduced&&(dist||streetLens)){
+    const [x,y]=streetOffset(cam),[u,v]=streetOffset(goal);
+    const dx=goal.tx+u-(cam.tx+x),dy=goal.ty+v-(cam.ty+y);
+    // The lens can finish closing before the return turn settles.
+    const fixed=Math.hypot(dx,dy)*MODEL_RADIUS_KM<1e-6;
+    if(fixed||streetLens||onStreet()){
+      eyeX=cam.tx+x+travel*dx;eyeY=cam.ty+y+travel*dy;
+    }
+  }
   for(const k of ['tx','ty','zoom','tilt','yaw']){
+    // On context recovery the target may be a distant cell. Defer travel
+    // on both axes with the zoom, leaving rotation responsive.
+    if((approach||eyeX!==undefined)&&(k==='tx'||k==='ty'))continue;
     const b=k==='zoom'?destination:k==='tilt'?tilt:goal[k];
     const epsilon=(k==='tx'||k==='ty') ? .00005/Math.max(1,goal.zoom,cam.zoom) :
       k==='zoom'?Math.max(.000001,b*.00006):.001;
     // Two distant streets may have the same final zoom. First rise to
     // the clearance for this leg, even when the final zoom already matches.
-    if(reduced)cam[k]=goal[k];
+    if(reduced)cam[k]=k==='zoom'&&approach?destination:goal[k];
     else if(Math.abs(cam[k]-b)<epsilon)cam[k]=b;
     else if(k==='zoom')cam[k]*=Math.exp(clamp(Math.log(b/cam[k])*t,-speed,speed));
     else cam[k]+=(b-cam[k])*(k==='tx'||k==='ty'?travel:angle);
+  }
+  if(eyeX!==undefined){
+    const [x,y]=streetOffset(cam);
+    cam.tx=eyeX-x;cam.ty=eyeY-y;
   }
   if(!panning||cam.tx===goal.tx&&cam.ty===goal.ty)panX=panY=undefined;
 }

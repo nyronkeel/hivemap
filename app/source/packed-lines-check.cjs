@@ -10,10 +10,42 @@ const binary=fs.readFileSync(path.join(root,'terrain/base/lines.bin'));
 const buffer=()=>binary.buffer.slice(binary.byteOffset,binary.byteOffset+binary.byteLength);
 const parse=Function(names+';return readCountryLines')();
 const table=name=>source.split('const '+name+'=[\n')[1].split('\n];')[0].split(',\n');
+function verifyPaths({ints,values,offset,count}){
+  class Path{
+    moveTo(x,y){this.xy=[x,y]}
+    lineTo(x,y){this.xy.push(x,y)}
+  }
+  const simplify=Function('Path2D',names+';return borderPath')(Path);
+  // Measure distance to the finite segment. A path that turns back along
+  // the same line cannot be tested with distance to the infinite line.
+  const loop=[0,0,1,0,2,0,3,0,2,0,1,0,0,0];
+  assert.deepEqual(simplify(loop,0,12,.1).xy,[0,0,3,0,0,0]);
+  assert.deepEqual(simplify(loop,0,12,0).xy,loop);
+  assert(simplify(loop,0,12,4).xy.length>=6);
+  for(const scale of [1024,4096,32768]){
+    let kept=0;
+    for(let k=0;k<count;k++){
+      const i=4+6*k,start=offset+2*ints[i],last=start+2*ints[i+1]-2;
+      const line=simplify(values,start,last,.25/scale).xy;
+      kept+=line.length/2;
+      let j=0;
+      for(let p=start;p<=last;p+=2){
+        const x=line[j],y=line[j+1],dx=values[p]-x,dy=values[p+1]-y;
+        const u=line[j+2]-x,v=line[j+3]-y;
+        if(dx===u&&dy===v&&j+4<line.length){j+=2;continue}
+        const t=Math.max(0,Math.min(1,(dx*u+dy*v)/(u*u+v*v)||0));
+        assert(Math.hypot(dx-u*t,dy-v*t)*scale<=.250001,'border deviation at '+[scale,k,p]);
+      }
+      assert.equal(j,line.length-4);
+    }
+    console.log('OK —',scale,'px radius,',kept,'vertices within 0.25 px');
+  }
+}
 function verify(){
   const countries=Function(read('terrain/base/places.js')+';return NATIONS')();
   assert.deepEqual(countries,table('NATIONS').map(s=>JSON.parse(s)));
   const pack=parse(buffer());
+  verifyPaths(pack);
   const {ints,values,offset}=pack;
   let points=0,paths=0,maxError=0;
   for(const name of ['BORDERS','COASTS']){
@@ -99,10 +131,54 @@ async function check(mode){
   assert(count>1&&count<parse(buffer()).count/2);
   update();draw();assert.equal(uploads,2);assert.equal(strokes,after);
   api.countryLines(screen(),view,1100,675);assert.equal(created,count);
+  const all=strokes;
+  api.countryLines(screen(),view,1100,675,{x:0,y:0,w:4,h:4});
+  assert(strokes-all<all-after,'a narrow tile patch must not redraw distant paths');
+  const dense=screen();
+  dense.getTransform=()=>({a:2,d:2});
+  api.countryLines(dense,view,1100,675);
+  assert(created>count,'high-DPI overlay needs a finer path');
+  const resume=tx=>atlas.update({...view,flight:{tx,ty,scale:3}},true,
+    {width:540,height:330},renderer,false,null,true,true,false,true);
+  resume(tx+.001);resume(tx-.001);update();
+  assert.equal(uploads,2,'a small drag and release should keep the settled texture');
+  const pan=(x,r=4096,moving=true)=>atlas.update({...view,r,flight:{tx:x/4096,ty:0,scale:3}},
+    true,{width:1100,height:675},renderer,false,null,true,true,false,moving);
+  pan(831);
+  const initial=uploads;
+  for(const x of [833,831,833])pan(x);
+  assert.equal(uploads,initial,'jitter at a pan boundary must reuse the window');
+  pan(1131);assert.equal(uploads,initial+1,'follow a large pan');
+  pan(1131,5800);assert.equal(uploads,initial+1,'keep the motion zoom level across a small reversal');
+  pan(1131,5800,false);assert.equal(uploads,initial+2,'restore the stationary grid');
+  pan(1131,5800,false);assert.equal(uploads,initial+2);
+  const pole=(r,moving=true,borders=true)=>atlas.update({...view,r,flight:{tx:0,ty:0,scale:1.6}},
+    true,{width:540,height:330},renderer,false,null,borders,true,false,moving);
+  pole(1213,false);
+  const settled=uploads;
+  for(const r of [1150,1059,950,1062,1213,1042])pole(r);
+  assert.equal(uploads,settled,'pinch reversal should reuse the map with its existing borders');
+  pole(1042,true,false);
+  assert.equal(uploads,settled+1,'an explicit border toggle is immediate');
+  pole(1213);pole(1042);
+  const held=uploads;
+  pole(1042,false);
+  assert.equal(uploads,held+1,'release restores the exact stationary border threshold');
+  pole(1213);
+  const detailed=uploads;
+  pole(830);
+  assert.equal(uploads,detailed+1,'a wide zoom-out must retire cached borders');
   const bin='terrain/base/lines.bin',js='terrain/base/lines.js';
   assert.deepEqual(files,{file:[js],http:[bin],embedded:['lines'],blocked:[bin,js],retry:[bin,js,bin]}[mode]);
 }
 async function run(){
+  const ink=Function('innerHeight','ease01',names+';return urbanInk')(800,t=>Math.max(0,Math.min(1,t)));
+  const stops=[],ctx={createLinearGradient:()=>({addColorStop:(i,s)=>stops.push(+s.split(',').pop().slice(0,-1))})};
+  const v={s:.5,c:Math.sqrt(.75),r:800,flight:{D:1,y0:500}};
+  ink(ctx,v,'184,237,255',1);
+  assert.equal(stops[0],0);
+  assert(stops.at(-1)>0&&stops.at(-1)<1&&stops.every((k,i)=>!i||k>=stops[i-1]));
+  assert.equal(ink(ctx,{...v,c:0,s:1},'184,237,255',1),'rgba(184,237,255,1)');
   verify();
   for(const mode of ['file','http','embedded','blocked','retry'])await check(mode);
   console.log('OK — file, HTTP, embedded, fallback, retry, stationary redraw, Path2D reuse');

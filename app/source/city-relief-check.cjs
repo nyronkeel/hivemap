@@ -2,23 +2,90 @@
 // Exercise the real Terrarium upload and vertex-uniform path on a synthetic
 // non-planar height field. No WebGL context, worker or network required.
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync(__dirname+'/../city-draw.js','utf8');
+const source=['street-props','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
+// Test the actual worker packing with sea, bank, inland water and road.
+// Transparent RGB must survive bilinear filtering without a black fringe.
+const worker=fs.readFileSync(__dirname+'/../city-worker.js','utf8');
+const {palette,roadLights,riverEdges,streetProps,buildingGroups}=Function(worker.replace('self.onmessage=', 'return {palette,roadLights,riverEdges,streetProps,buildingGroups};self.onmessage=')+';return cityWorker()')();
+{
+  // Straight 9 m road with a driveway crossing between its two vertices.
+  // Bright alpha samples lie on the right, poles just behind that kerb.
+  const road={kind:'secondary',path:[[0,.5],[1,.5]],width:9};
+  const crossing={kind:'service',path:[[.5,0],[.5,1]],width:4};
+  const box=x=>({rings:[[[x-.02,.47],[x+.02,.47],[x+.02,.53],[x-.02,.53]]]});
+  const data={roads:[road,crossing],buildings:[box(.2)],areas:[{...box(.4),kind:'water'}],
+    rivers:[{width:4,path:[[.72,0],[.72,1]]}]};
+  const size=512,pixels=new Uint8ClampedArray(size*size*4).fill(255),lamps=[];
+  roadLights(pixels,data.roads,1000,size,data,lamps);
+  const scatter=()=>streetProps(data,pixels,1000,size,1,1,lamps);
+  const props=scatter();
+  assert(props instanceof Float32Array);
+  assert.deepEqual(scatter(),props,'repeatable positions and paint seeds');
+  let cars=0,poles=0;
+  for(let i=0;i<props.length;i+=4){
+    const x=props[i]*1000,y=props[i+1]*1000,a=props[i+2],seed=props[i+3];
+    assert(x>=3&&x<=997&&Math.abs(x-500)>6&&Math.abs(x-720)>6);
+    assert(Math.abs(x-200)>20.6&&Math.abs(x-400)>20.6);
+    if(seed>=2){
+      poles++;
+      assert(seed<=3&&Math.abs(y-505)<.001&&a===0);
+      assert(lamps.some(p=>p.road===road&&Math.abs(p.x-x)<.001));
+      const pixel=Math.floor(y*size/1000)*size+Math.floor(x*size/1000);
+      assert(pixels[4*pixel+3]>128,'pole is inside its baked light pool');
+    }else{
+      cars++;
+      assert(seed>=0&&seed<=1&&Math.abs(Math.abs(y-500)-3.34)<.001);
+      assert(Math.cos(a)*(y-500)>3,'cars follow their side of the road');
+    }
+    for(let j=0;j<i;j+=4){
+      const d=Math.hypot(x-props[j]*1000,y-props[j+1]*1000);
+      assert(d>(seed>=2||props[j+3]>=2?3.19:5.1),'clearance between props');
+    }
+  }
+  assert(cars>0&&poles>0&&poles<lamps.length);
+  // Roads on a dry island inside a body of water remain accessible.
+  data.areas.push({kind:'water',rings:[[[0,0],[1,0],[1,1],[0,1]],
+    [[.001,.25],[.001,.75],[.999,.75],[.999,.25]]]});
+  assert.deepEqual(scatter(),props);
+  data.areas.pop();
+  data.roads.push({...road,path:[[0,.5],[1e6,.5]]});
+  assert.equal(scatter().length,0,'bound the search outside the visible tile');
+  data.roads.pop();
+  road.bridge=true;assert.equal(scatter().length,0);
+  road.bridge=false;pixels.fill(0);assert.equal(scatter().length,0);
+}
+
+const inland=Buffer.from(palette.water.slice(1),'hex');
+const shore=new Uint8ClampedArray([0,0,0,0,82,125,130,127,...inland,255,100,102,105,255]);
+roadLights(shore,[],100,2);
+assert.deepEqual([...shore],[24,69,99,0,82,125,130,64,57,103,121,128,100,102,105,128]);
+assert.equal(riverEdges(shore,2),9,'only the lower left pixel contains opaque river water');
+// A change of tile at the same physical point adds whole cycles only.
+for(const key of ['kx','ky','bend']){
+  const line=source.split('\n').find(s=>s.includes(' '+key+'='));
+  const cycles=line.match(/(?:vec4|mat2)\(([^)]+)\)/)[1].split(',').map(Number);
+  assert.equal(cycles.length,4);assert(cycles.every(Number.isInteger));
+}
 const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';return THREE')();
 const triangle=new THREE.BufferGeometry(),materials=new Map(),draws=new Map();
-let accept,discard;
-let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,weather,compiles=0,updates=0;
+let accept,discard,terrain,ranges;
+let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
-const chunks=new Set(),neighbors=new Map(),diagonals=new Map();
-let chunk;
+const chunks=new Set(),neighbors=new Map(),diagonals=new Map(),banks=new Map();
+let chunk,waterTap,chunkAlpha,casterAlpha,focus,windowTop,shelter,foundation,aerial;
 function resource(){allocated++;return {}}
 function remove(){allocated--}
 const gl=new Proxy({
   createTexture:resource,createFramebuffer:resource,
   deleteTexture:remove,deleteFramebuffer:remove,
   isContextLost:()=>false,getUniformLocation:(_,key)=>key,
+  uniform1f:(key,v)=>{if(key==='shelter')shelter=v;if(key==='aerial')aerial=v;if(key==='insetScale')insetScale=v},
+  uniform3f:(key,...v)=>{if(key==='focus')focus=v},
   uniform4f:(key,...v)=>{
-    if(key==='chunk'){chunk=v[0]+'/'+v[1];chunks.add(chunk)}
+    if(key==='chunk'){chunk=v[0]+'/'+v[1];chunks.add(chunk);chunkAlpha=v[3]}
+    if(key==='tile')casterAlpha=v[3];
     if(key==='neighbors')neighbors.set(chunk,v);
+    if(key==='banks')banks.set(chunk,v);
     if(key==='diagonals')diagonals.set(chunk,v);
     if(key==='eye')eye=v;
     if(key==='solar')solar=v;
@@ -26,8 +93,12 @@ const gl=new Proxy({
     if(key==='shadowMap')shade=v;
     if(key==='inset')inset=v;
     if(key==='weather')weather=v;
+    if(key==='waterTap')waterTap=v;
   },
-  texSubImage3D:(...args)=>{if(args[5]===193)upload=args.at(-1)}
+  texSubImage3D:(...args)=>{
+    if(args[5]===193)upload=args.at(-1);
+    if(args[5]===320)foundation=args.at(-1);
+  }
 },{get:(obj,key)=>obj[key]??(()=>{})});
 const pixels=new Uint8Array(192*192*4);
 const sample=(x,y)=>((clamp(x,0,191)**2+clamp(y,0,191)*11)%513)-120.25;
@@ -42,7 +113,7 @@ function reference(u,v){
   const a=vertex(x,y),b=vertex(x+1,y),c=vertex(x,y+1),d=vertex(x+1,y+1);
   return dx>=dy?a+(b-a)*dx+(d-b)*dy:a+(c-a)*dy+(d-c)*dx;
 }
-const options={districts:true,terrain:100,brightness:100,cityOnline:true,buildings:true,shading:true,
+const options={districts:true,terrain:100,brightness:100,buildings:true,shading:true,
   lights:100,waves:80,glint:100,foam:60,waveTime:15,clouds:45};
 const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
   x:1.5,y:1.5,left:0,top:0,ox:1.5,oy:1.5,m:[1000,0,0,1000],span:1000}};
@@ -57,18 +128,24 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
       return {program:name,shader(){}};
     },ready:async()=>{}};
   },
+  renderMapBatch(_,g,material,starts,counts,n){
+    assert.equal(material.name,'districts');
+    ranges=Array.from({length:n},(_,i)=>[starts[i],counts[i]]);
+  },
   renderMapMesh(_,g,material){
     assert(g.isBufferGeometry);
     if(!draws.has(material.name))draws.set(material.name,new Set());
     draws.get(material.name).add(g);
   },
-  ...Function(fs.readFileSync(__dirname+'/../waves.js','utf8')+';return {setWater,setWaterOrigin,waterGLSL}')(),
+  ...Function(['waves','marine'].map(n=>fs.readFileSync(__dirname+'/../'+n+'.js','utf8')).join('\n')+
+    ';return {setWater,setWaterOrigin,setWaterTap,waterGLSL,wakeGLSL}')(),
   navigator:{deviceMemory:4},performance:{now:()=>now},innerWidth:800,innerHeight:600,
-  CityGeo:{frame:f=>f,seeds,geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
-  dirty:false,requestAnimationFrame:()=>{},ease01:t=>clamp(t,0,1),RAD:Math.PI/180,clamp,
+  createSkyline:()=>({sample:()=>null,dispose(){}}),
+  CityGeo:{frame:f=>f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
+  dirty:false,requestAnimationFrame:()=>{},ease01:t=>{t=clamp(t,0,1);return t*t*(3-2*t)},RAD:Math.PI/180,clamp,
   cityStream:(_accept,_discard,heights,detail)=>({
     tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
-    update(){accept=_accept;discard=_discard;updates++;if(!upload)heights(pixels)},
+    update(f){windowTop=f.top;accept=_accept;discard=_discard;terrain=heights;updates++;if(!upload)heights(pixels)},
     refine(x,y,width){
       stale=()=>detail({x,y,span:1000,width},pixels,null);
       return true;
@@ -79,27 +156,121 @@ const draw=(lon=0)=>creation.draw(pose,options,{sun:{lat:0,lon}},2600);
 async function test(){
   const covers=()=>creation.covers(pose,options,2600);
   // Outside all offline windows, don't pay for an empty city.
-  options.cityOnline=false;draw();
-  assert.equal(creation.stats().issue,'offline');assert.equal(creation.stats().errors,9);
+  draw();
+  const outside=creation.stats();
+  assert(outside.offline);assert.equal(outside.issue,'');
+  assert.equal(outside.errors,0);assert.equal(outside.ready,0);assert.equal(outside.demError,false);
   assert.equal(allocated+updates+compiles,0);assert(!covers());
   creation.stop();assert.equal(creation.current(),null);
   // Only an approaching local destination may start the worker this early.
-  seeds.add('14/1/1');pose.flight.D=180000/2e7;options.moving=true;
-  options.approach={...pose.flight,D:1100/2e7};options.cityOnline=true;
+  pose.flight.D=180000/2e7;options.moving=true;
+  options.approach={...pose.flight,D:1100/2e7};
   draw();assert.equal(allocated+updates+compiles,0);
-  options.cityOnline=false;creation.draw(pose,options,{sun:{lat:0,lon:0}},.1);
+  seeds.add('14/1/1');creation.draw(pose,options,{sun:{lat:0,lon:0}},.1);
   assert.equal(compiles,1);assert.equal(updates,1);assert(allocated>0);
   assert.equal(creation.current(),null,'a prefetched city is still invisible');
+  await new Promise(resolve=>setImmediate(resolve));
+  // Two temporary rows must not evict the destination during descent.
+  const approach=(top,y,distance)=>creation.draw({...pose,flight:{...pose.flight,
+    top,y,oy:y-top,D:distance/2e7}},options,{sun:{lat:0,lon:0}},2600);
+  for(const [top,y,d] of [[-2,-.12,21100],[-1,.7,15500],[0,1.14,9600]]){
+    approach(top,y,d);
+    assert.equal(creation.current().top,0);
+    assert(Math.abs(eye[1]-y)<1e-8,'the prefetched origin must preserve the eye');
+    assert.equal(focus[1],y);
+  }
+  // The target traverses a tile boundary at sea, with mapped land
+  // still in frame. Only the integer window origin may jump.
+  for(const d of [5000,9700]){
+    approach(0,1.9999,d);
+    const opacity=creation.current().amount;
+    approach(1,2.0001,d);
+    const next=creation.current();
+    assert(next&&!next.offline&&next.top===1);
+    assert.equal(next.amount,opacity);
+    assert(Math.abs(next.top+focus[1]-2.0001)<1e-8);
+  }
+  // Wide-screen travel can stay wholly within the regional range.
+  // Start loading the final row even next to an empty foreground tile.
+  creation.stop();
+  Object.assign(options.approach,{tx:0,ty:0});
+  const wideHop={...pose,flight:{...pose.flight,D:18000/2e7,tx:0,ty:-.003,top:-36}};
+  creation.draw(wideHop,options,{sun:{lat:0,lon:0}},1200);
+  assert.equal(windowTop,0);
+  assert.equal(creation.current(),null);
+  // Loading time behind a distant camera must not consume the fade.
+  // A single large frame step can carry the eye directly into the city.
+  creation.tiles.set('14/1/1',{x:1,y:1,slot:0,born:now,counts:{roads:1}});
+  now+=1000;
+  for(const alpha of [0,.5,1]){
+    chunkAlpha=undefined;
+    approach(0,1.5,1500);
+    assert.equal(chunkAlpha,alpha,'reveal begins with the first visible frame');
+    now+=165;
+  }
+  chunkAlpha=undefined;
+  approach(1,2.01,1500);
+  assert.equal(chunkAlpha,1,'scrolling must keep a shared tile opaque');
+  creation.stop();
+  creation.draw(wideHop,options,{sun:{lat:0,lon:0}},1200);
+  // A new destination must cancel the old origin lock.
+  options.approach.ty=-.003;
+  creation.draw(wideHop,options,{sun:{lat:0,lon:0}},1200);
+  assert.equal(creation.stats().ready,0);assert.equal(upload,null);
   delete options.approach;creation.stop();
-  seeds.clear();pose.flight.D=140/2e7;options.moving=false;
-  options.cityOnline=true;
+  seeds.clear();seeds.add('14/1/2');pose.flight.D=140/2e7;options.moving=false;
+
   draw();await new Promise(resolve=>setImmediate(resolve));now+=120;draw();
+  options.waterTap={layer:'city',x:1.75,y:1.25,at:14.75,radius:8};
+  draw();assert.deepEqual(waterTap,[1750,1250,.25,8]);
+  pose.flight.left++;draw();assert.deepEqual(waterTap,[750,1250,.25,8]);
+  pose.flight.left--;delete options.waterTap;draw();assert.deepEqual(waterTap,[0,0,0,0]);
   assert.equal(eye[3],0);stale();assert(creation.stats().street);
   now+=500;
   pose.flight.ox+=.05;draw();stale();draw();
   assert.equal(inset[3],1,'50 m recenter must retain street sharpness');
   pose.flight.ox+=.15;draw();stale();draw();
   assert.equal(inset[3],0,'a non-overlapping patch must fade in');
+  // The tighter pavement patch reuses the allocation, rejects a stale
+  // response and stays sharp during short walks across the zoom boundary.
+  const districtPatch=stale;
+  pose.flight.D=44/2e7;draw();stale();districtPatch();draw();
+  assert.equal(inset[2],1000/88);
+  const walkPatch=stale;
+  pose.flight.D=64/2e7;draw();assert.equal(stale,walkPatch);
+  now+=500;pose.flight.ox+=.023;draw();assert.notEqual(stale,walkPatch);
+  stale();draw();assert.equal(inset[3],1);
+  const texel=(inset[0]-Math.floor(inset[0]))*inset[2]*1024;
+  assert(Math.abs(texel-Math.round(texel))<1e-6);
+  // Street shots keep a short orbit even when the eye rises above a
+  // crossroad. Hold the same sharp extent as the raster size switches.
+  const lensHeight=height=>{
+    pose.flight.street={height,weight:1,tilt:.1,focal:600};
+    now+=40;draw();
+  };
+  pose.flight.D=25/2e7;
+  const small=stale;
+  for(const height of [3,4.99,5.01,6.2]){lensHeight(height);assert.equal(stale,small)}
+  lensHeight(6.26);assert.notEqual(stale,small);
+  stale();draw();assert.equal(inset[2],1000/194);assert.equal(inset[3],1);
+  assert(Math.abs(inset[2]*insetScale-1000/88)<1e-6);
+  const broad=stale;
+  for(const height of [7,8,9,13])lensHeight(height);
+  assert.equal(insetScale,1);
+  for(const height of [5.01,4.99,4.2]){lensHeight(height);assert.equal(stale,broad)}
+  assert(Math.abs(inset[2]*insetScale-1000/88)<1e-6);
+  lensHeight(3);assert.notEqual(stale,broad);
+  stale();draw();assert.equal(inset[2],1000/88);assert.equal(inset[3],1);
+  delete pose.flight.street;
+  // Two metres across a tile border is inside the normal dead band,
+  // but the new street patch must come from the other source now.
+  pose.flight.D=44/2e7;pose.flight.span=1000.05;pose.flight.ox=1.9999999;draw();stale();now+=500;draw();
+  assert.equal(Math.floor(Math.fround(inset[0])),1,'float32 must preserve the owning tile');
+  pose.flight.span=1000;
+  const across=stale;
+  pose.flight.ox=2.001;draw();assert.notEqual(stale,across);
+  stale();draw();assert.equal(inset[3],0,'fade in the new source across the seam');
+  pose.flight.D=140/2e7;draw();stale();draw();assert.equal(inset[2],1000/194);
   const points=[-.01,0,.001,.6125,.999,1,1.001,1.5,1.67,2.1,2.999,3,3.015];
   for(const x of points)for(const y of points){
     Object.assign(pose.flight,{ox:x,oy:y});draw();
@@ -109,12 +280,18 @@ async function test(){
   }
   const centre={slot:0,x:1,y:1,born:1,counts:{tallest:20,roads:1,buildings:1}};
   const mesh=new Float32Array(6*8);
-  accept(centre,{pixels,mesh,trees:new Float32Array()});
+  const contact=new Uint8Array(320*320);
+  accept(centre,{pixels,mesh,trees:new Float32Array(),contact});
+  assert.equal(foundation,contact);
   creation.tiles.set('centre',centre);
+  creation.tiles.set('damaged',{error:true});
+  assert.equal(creation.stats().errors,1);assert.equal(creation.stats().ready,1);
+  creation.tiles.delete('damaged');
   const {pos,extra}=centre.blocks.attributes;
   assert.equal(pos.data.array,mesh);assert.equal(extra.data,pos.data);
   assert.deepEqual([pos.data.stride,pos.offset,extra.offset,centre.blocks.drawRange.count],[8,0,4,6]);
   draw(45);assert(solar[0]>0&&drift[0]<0&&shade[3]>0);assert.equal(casts,1);
+  assert.equal(shelter,1);
   assert(draws.get('district-shadow').has(centre.blocks));
   pos.data.onUploadCallback();assert.equal(pos.data.array,null);assert.equal(extra.count,6);
   assert.equal(materials.get('district-shadow').blendEquation,THREE.MaxEquation);
@@ -127,12 +304,14 @@ async function test(){
   draw(45);assert.equal(casts,1); // unchanged sun reuses the mask
   draw(-45);assert(solar[0]<0&&drift[0]>0);assert.equal(casts,2);
   options.buildings=false;draw(-45);assert.equal(shade[3],0);
+  assert.equal(shelter,0);
   options.buildings=true;draw(180);assert.equal(shade[3],0);assert.equal(solar[3],1);
+  assert.equal(shelter,1);
   options.lights=0;draw(180);assert.equal(solar[3],0);
   options.brightness=150;options.lights=100;draw(0);assert.equal(solar[3],0);
   patched=stale;
   seeds.add('14/1/1');
-  options.cityOnline=false;pose.flight.D=900/2e7;draw();
+  pose.flight.D=900/2e7;draw();
   patched();assert(!creation.stats().street);
   // Both positions have the same snapped shadow bounds. Only the tree
   // draw distance changes, so the cached caster mask must be invalidated.
@@ -155,15 +334,34 @@ async function test(){
   draw();assert.equal(drift[3],0);assert.equal(casts,withTrees+1);
   pose.flight.x=pose.flight.ox=1.69;
   draw();assert.equal(drift[3],1);assert.equal(casts,withTrees+3);
+  // Both the billboard and its shadow reach zero before the slot drops.
+  for(const [distance,low,high] of [[1050,.999,1.001],[1225,.49,.51],[1399.98,0,.001]]){
+    pose.flight.x=pose.flight.ox=1+distance/2000;
+    draw();assert.equal(chunk,'0/1');
+    assert(chunkAlpha>low&&chunkAlpha<high);
+    assert(Math.abs(casterAlpha-.74*chunkAlpha)<.001);
+  }
+  pose.flight.x=pose.flight.ox=1+1400.02/2000;
+  draws.clear();draw();assert(!draws.get('districts').has(edge.trees));
   // The standalone sky must cover every pixel before the world is skipped.
   let released=0;
   for(const g of [centre.blocks,edge.trees])g.addEventListener('dispose',()=>released++);
   creation.tiles.forEach(discard);creation.tiles.clear();assert.equal(released,2);
   Object.assign(pose.flight,{D:25/2e7,street:{weight:1,tilt:.1,focal:600,height:1.75}});
   draw();assert(!covers());assert.equal(weather[3],0);
+  // An incomplete coastal sky still uses the world pass. Taking the
+  // first step into the street lens must not reveal every distant roof.
+  assert.equal(focus[2],0);
+  const lens=pose.flight.street;
+  delete pose.flight.street;draw();
+  const orbit=focus[2];
+  assert(orbit>0);
+  pose.flight.street={...lens,weight:.0001,tilt:Math.atan2(pose.s,pose.c)};
+  draw();assert(Math.abs(focus[2]/orbit-.9999)<1e-6);
+  pose.flight.street=lens;
   for(let x=0;x<3;x++)for(let y=0;y<3;y++){
     const key='14/'+x+'/'+y;
-    creation.tiles.set(key,{x,y,born:now,counts:{roads:1,buildings:1}});
+    creation.tiles.set(key,{x,y,born:now,counts:{roads:1,buildings:1},occupied:new Uint16Array(16).fill(65535)});
   }
   now+=165;draw();assert(!covers());assert.equal(weather[3],.5);assert.equal(weather[0],.325);
   now+=165;draw();assert(covers());assert.equal(weather[3],1);assert.equal(weather[0],.2);
@@ -178,10 +376,31 @@ async function test(){
   Object.assign(pose.flight.street,{height:500,tilt:75*rad,focal:400/Math.tan(62.5*rad)});
   chunks.clear();draw();assert(chunks.has('0/1')&&chunks.has('2/1'),'wide camera must draw both adjacent tiles');
   assert.deepEqual(neighbors.get('1/1'),[1,1,1,1]);
+  // Only continue measured riverbanks into unpainted generated tiles
+  // supported by a local DEM. Ignore neighbors still being decoded.
+  const river=creation.tiles.get('14/1/1');
+  for(const t of creation.tiles.values())t.slot=t.x+3*t.y;
+  Object.assign(river,{districts:[],water:true});
+  draw();assert.equal(banks.get('1/1')[0],-1,'open sea should keep the global waves');
+  for(const [key,edge] of [['0/1',4],['1/0',8],['2/1',1],['1/2',2]])
+    creation.tiles.get('14/'+key).counts.riverEdges=edge;
+  draw();assert.deepEqual(banks.get('1/1'),[4,2,6,8]);
+  const northBank=creation.tiles.get('14/1/0');
+  northBank.born=0;draw();assert.deepEqual(banks.get('1/1'),[4,0,6,8]);
+  northBank.born=1;river.relief=true;draw();assert.equal(banks.get('1/1')[0],-1);
+  delete river.relief;delete river.districts;delete river.water;
   creation.tiles.get('14/0/0').born=0;draw();
   assert.deepEqual(diagonals.get('1/1'),[0,1,1,1],'feather the missing northwest corner');
   assert.deepEqual(neighbors.get('1/1'),[1,1,1,1]);
   creation.tiles.get('14/0/0').born=1;
+  // The wide lens sees a tile 0.9 spans away. Losing that tile cannot
+  // leave the district sky opaque over the exposed ground.
+  Object.assign(pose.flight,{ox:1.9,x:1.9,span:1000,m:[1000,0,0,1000]});
+  chunks.clear();draw();assert(chunks.has('0/1')&&covers());
+  creation.tiles.get('14/0/1').born=0;
+  draw();assert(!covers());assert.equal(weather[3],0);
+  creation.tiles.get('14/0/1').born=1;
+  Object.assign(pose.flight,{ox:1.5,x:1.5,span:1600,m:[1600,0,0,1600]});
   // The nine ground-only tiles previously sent 40 grids for this turn.
   Object.assign(pose.flight.street,{height:150,tilt:75*rad,focal:900});
   let triangles=0;
@@ -216,16 +435,165 @@ async function test(){
   draws.clear();chunks.clear();draw(45);
   assert(!chunks.has('0/1')&&draws.get('district-shadow').has(west.blocks));
   discard(west);delete west.blocks;delete west.trees;delete west.counts.tallest;
+  // Detail is shared across the full window. At the western seam, both
+  // objects must fade with their road until the adjacent tile arrives.
+  const tile=creation.tiles.get('14/1/1');
+  // Alternate a hidden row with the region directly below the lens.
+  // The final three vertices form a partial group. Keep order, skip the
+  // hidden vertices, and draw the original mesh in the shadow pass.
+  const {step}=buildingGroups(new Float32Array());
+  const groupedTile={...tile,counts:{...tile.counts,tallest:8}};
+  creation.tiles.set('14/1/1',groupedTile);
+  function grouped(n){
+    const mesh=new Float32Array((n*step+3)*8);
+    for(let i=0;i<mesh.length;i+=8){
+      mesh[i]=Math.floor(i/(step*8))%2?.87:.1;
+      mesh[i+1]=pose.flight.oy-1;
+      mesh[i+2]=i%24===0?8:3;
+    }
+    const groups=buildingGroups(mesh);
+    assert.equal(groups.bounds.at(-1),8);
+    accept(groupedTile,{mesh,pixels,contact,groups,trees:new Float32Array()});
+    ranges=null;draws.clear();draw(45);
+    assert(draws.get('district-shadow').has(groupedTile.blocks));
+  }
+  grouped(4);
+  assert.deepEqual(ranges,[[0,step],[step*2,step],[step*4,3]]);
+  grouped(16);
+  assert.equal(ranges,null,'limit separate draws on drivers without multi-draw');
+  assert(draws.get('districts').has(groupedTile.blocks));
+  discard(groupedTile);creation.tiles.set('14/1/1',tile);
+  pose.flight.ox=pose.flight.x=1.003;
+  tile.props=new Float32Array([.003,.5,0,.4,.004,.499,0,2.1]);
+  draws.clear();draw();
+  const props=draws.get('street-objects');
+  assert.equal(props?.size,2);
+  assert.equal(creation.stats().cars,1);assert.equal(creation.stats().lamps,1);
+  let freed=0;
+  for(const g of props){
+    g.addEventListener('dispose',()=>freed++);
+    assert(g.isInstancedBufferGeometry&&g.instanceCount===1);
+    const data=g.attributes.base.data;
+    assert.equal(data.usage,THREE.DynamicDrawUsage);
+    assert.equal(data.array[2],-15);assert.equal(data.array[3],1);
+  }
+  draws.clear();west.born=0;draw();
+  assert(!draws.has('street-objects'));west.born=1;
+  // The closest car is inserted last in a saturated batch.
+  tile.props=new Float32Array(97*4);
+  for(let i=0;i<96;i++)tile.props.set([.008,.5,0,.2],i*4);
+  tile.props.set([.003,.5,0,.7],96*4);
+  draws.clear();draw();
+  assert.equal(creation.stats().cars,96);
+  const cars=[...draws.get('street-objects')][0];
+  assert(props.has(cars));
+  assert(cars.attributes.base.data.array.some((v,i)=>i%8===7&&Math.abs(v-.7)<1e-5));
+  draws.clear();options.buildings=false;draw();assert(!draws.has('street-objects'));
+  options.buildings=true;pose.flight.street.height=260;draw();assert(!draws.has('street-objects'));
+  delete tile.props;
   options.terrain=100;pose.flight.ox=pose.flight.x=1.5;
   delete pose.flight.street;draw();assert(covers());assert.equal(weather[3],1);
   pose.flight.D=74/2e7;draw();assert(!covers());assert.equal(weather[3],.5);
+  const district=creation.tiles.get('14/1/1').counts,original={...district};
+  Object.assign(district,{buildings:70,roads:80});
+  for(const d of [65,145]){
+    pose.flight.D=d/2e7;draw();assert(covers(),'fully loaded close city should skip the terrain');
+  }
+  pose.flight.D=246/2e7;draw();assert(covers(),'fully built district still traces hidden terrain');
+  pose.flight.D=360/2e7;draw();assert(!covers());assert(weather[3]>0&&weather[3]<1);
+  pose.flight.D=520/2e7;draw();assert.equal(weather[3],0);
+  // Keep the horizon and the sea while culling rows under fully painted
+  // streets. This camera is still above the opaque district sky.
+  const overhead={...pose,a:0,s:1,c:0,flight:{...pose.flight,x:1.5,y:1.5,ox:1.5,oy:1.5,
+    D:360/2e7,scale:53000,alt:220/2e7}};
+  const hidden=()=>creation.coveredRows(overhead,options,53000,540);
+  terrain(new Uint8Array(pixels.length).fill(128));
+  assert.equal(hidden(),0,'no coverage proof from an older worker');
+  for(const t of creation.tiles.values())t.counts.cutouts=new Uint16Array(16);
+  assert.equal(hidden(),540);
+  // The same opaque streets on a plateau still fully obscure the world.
+  const plateau=new Uint8Array(pixels.length);
+  for(let i=0;i<plateau.length;i+=4)plateau[i]=144; // +4096 m
+  terrain(plateau);
+  const above=alt=>creation.draw({...overhead,flight:{...overhead.flight,alt:alt/2e7}},options,{sun:{lat:0,lon:0}},53000);
+  above(220);
+  assert.equal(eye[2],4316);assert.equal(aerial,0);assert.equal(hidden(),540);
+  above(1875);assert(Math.abs(aerial-.5)<1e-8);
+  above(3200);assert.equal(aerial,1);
+  terrain(new Uint8Array(pixels.length).fill(128));above(220);
+  const turn=.49;
+  overhead.c=Math.cos(turn);overhead.s=Math.sin(turn);
+  const rows=hidden();
+  assert(rows>0&&rows<540,'grazing rays still need the world');
+  overhead.a=2.3;assert.equal(hidden(),rows);
+  district.cutouts[8]=1<<8;assert.equal(hidden(),0,'one transparent cell at the eye');
+  district.cutouts[8]=0;
+  overhead.flight.ox=1.99;
+  const adjoining=creation.tiles.get('14/2/1'),born=adjoining.born;
+  adjoining.born=now-300;assert.equal(hidden(),0,'neighbour still fading in');
+  adjoining.born=born;overhead.flight.ox=1.5;
+  overhead.flight.left++;assert.equal(hidden(),0,'stale tile window');
+  overhead.flight.left--;overhead.flight.D=701/2e7;
+  assert.equal(hidden(),0,'projection still changing');
+  overhead.flight.D=360/2e7;terrain(pixels);
+  assert.equal(hidden(),0,'rugged terrain could clip the near plane');
+  for(const t of creation.tiles.values())delete t.counts.cutouts;
+  Object.assign(district,original);
   pose.flight.D=25/2e7;pose.flight.ox=1.94;
   creation.tiles.get('14/2/1').born=0;draw();
   assert.deepEqual(neighbors.get('1/1'),[1,1,0,1],'feather only the missing east neighbor');
   assert(!covers());assert.equal(weather[3],0,'do not skip world over missing streets');
   pose.flight.left++;assert(!covers(),'a previous window cannot cover the new position');
+  // Odesa, latitude 46.42. These offshore eyes are only 34 cm apart
+  // but their centre tiles hold 1197 buildings and zero, respectively.
+  creation.tiles.clear();
+  for(const x of [9592.9999,9593.0001]){
+    const left=Math.floor(x)-1;
+    Object.assign(pose.flight,{left,top:5800,x,y:5801.17908253,ox:x-left,oy:1.17908253,
+      D:245/2e7,span:1686.18,m:[1686.18,0,0,1686.18]});
+    creation.tiles.clear();
+    for(let i=left;i<left+3;i++)for(let j=5800;j<5803;j++){
+      const key='14/'+i+'/'+j,land=i===9592;
+      const dry=Uint8Array.from({length:169},(_,p)=>land&&p%13<8?1:0);
+      seeds.add(key);
+      creation.tiles.set(key,{x:i,y:j,born:1,dry,occupied:new Uint16Array(16).fill(land?0x7ff:0),
+        counts:{roads:land?603:0,buildings:land?1197:0}});
+    }
+    draw();assert(!covers());assert.equal(weather[3],0);
+    // Removing only the coast mask must still respect the occupied cells.
+    for(const t of creation.tiles.values())delete t.dry;
+    draw();assert(!covers());assert.equal(weather[3],0);
+  }
+  // A diagonal turn just west of that seam put the eye on the last dry
+  // sample while part of the footprint was already over open water.
+  const opacity=(x,shore=10)=>{
+    const left=Math.floor(x)-1;
+    creation.tiles.clear();
+    for(let i=left;i<left+3;i++)for(let j=5800;j<5803;j++){
+      const key='14/'+i+'/'+j;
+      const dry=Uint8Array.from({length:169},(_,p)=>Number((i-9592)*8+p%13<shore));
+      seeds.add(key);
+      creation.tiles.set(key,{x:i,y:j,born:1,dry,occupied:new Uint16Array(16).fill(0xffff),
+        counts:{roads:603,buildings:1197}});
+    }
+    Object.assign(pose.flight,{left,x,ox:x-left,D:245/2e7});
+    draw();return weather[3];
+  };
+  assert.equal(opacity(9592.86781268),0,'keep the water pass during a coastal turn');
+  assert(!covers());
+  assert.equal(opacity(9593.001),0);
+  assert.equal(opacity(9592.9999,11),0);
+  assert.equal(opacity(9593.0001,11),0);
+  assert.equal(opacity(9592.5),1);
+  let last=0;
+  for(let i=0;i<=40;i++){
+    const weight=opacity(9592.875-i/256);
+    assert(weight>=last&&weight-last<.15,'coast must fade continuously');
+    last=weight;
+  }
+  assert.equal(last,1);
   creation.dispose();assert.equal(allocated,0);assert.equal(creation.rise(1,1),0);
-  assert.equal(released,3);assert.equal(materials.size,0);
+  assert.equal(released,3);assert.equal(freed,2);assert.equal(materials.size,0);
   console.log('OK —',points.length**2,'camera heights, shadows, lamps, street continuity, offline coverage, GL release');
 }
 test().catch(error=>{console.error(error);process.exitCode=1});

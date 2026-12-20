@@ -3,19 +3,27 @@
 // renderer submissions during travel, not the display refresh or video FPS.
 // --tour runs the Kyiv and hive circuit. HIVE_TOUR_VIDEO=1 records a
 // separate visual check in the OS temp directory, outside the checkout.
+// --movement measures turns, drags and stops on each layer. Add --short
+// for one reversal on a smaller sample at 960 x 540 instead of 1280 x 720.
+// --gestures drives trusted mouse and touch input from the default Earth
+// view. --short rotates the gesture mix across layers at 960 x 540.
+// --touch exercises the portrait layout, including parallel two-finger tilt.
+// --pan crosses district seams and tests a shallow drag over terrain.
+// Add --touch for one finger in portrait mode.
 const {chromium}=require('playwright'),path=require('node:path');
 const root=path.resolve(__dirname,'..');
-async function fly(tour){
+async function fly({tour,movement,short,gestures,portrait,panRoute}){
   const gl=sceneCanvas.getContext('webgl2');
   if(!gpu||!gl||reduced)throw Error('Requires WebGL2 and motion enabled');
-  const ext=gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  const ext=!movement&&gl.getExtension('EXT_disjoint_timer_query_webgl2');
   const dev=gl.getExtension('WEBGL_debug_renderer_info');
   const frames=[],passes={},pending=[];
-  let active,previous=0,phase,stageStart=0,peakBytes=0,pass;
+  let active,previous=0,phase,stageStart=0,peakBytes=0,pass,measure,trackedTile;
   const radius=MODEL_RADIUS_KM*1000;
   const checks={};
   const probe={
     poll(){
+      if(movement)return;
       if((tour||activeDraw)&&phase){
         const t=performance.now();
         const area=cam.zoom<.84?'hive':v.flight.scale<120?'map':v.flight.D*2e7>6000?'land':'city';
@@ -40,6 +48,10 @@ async function fly(tour){
       }
     },
     begin(name){
+      if(movement){
+        if(phase&&name==='cavern')phase.cavern=true;
+        pass=name;return;
+      }
       if(!phase||!tour&&!activeDraw)return;
       pass=name;
       if(tour&&name==='cavern'){
@@ -57,6 +69,33 @@ async function fly(tour){
       if(q){active=[q,frames.at(-1).area+'/'+name];gl.beginQuery(ext.TIME_ELAPSED_EXT,q)}
     },
     end(){
+      if(movement){
+        if(!phase||pass!=='antialias')return;
+        // Timestamp the completed submission, including the first one
+        // after an input. An idle clock tick is not a slow motion frame.
+        const at=performance.now(),district=renderer.cityStats(),bytes=district.bytes+renderer.groundStats().bytes;
+        if(phase.destination){
+          const tiles=renderer.districts.tiles,tile=tiles.get(phase.destination);
+          if(trackedTile&&trackedTile!==tile){
+            if(trackedTile.born)phase.evictions++;
+            else phase.cancelled++;
+          }
+          trackedTile=tile;
+          phase.loaded=phase.keys.reduce((n,k)=>n+Number(!!tiles.get(k)?.born),0);
+          if(phase.loaded!==9)phase.resident=null;
+          else if(!phase.resident)phase.resident={ms:at-phase.start,alt:v.flight.alt*radius};
+        }
+        peakBytes=Math.max(peakBytes,bytes);
+        const axis=measure?.();
+        const prior=frames.at(-1);
+        const moving=axis?phase.input>0&&axis.some((v,i)=>v!==(prior?.area===phase.name?prior.axis[i]:0)):activeDraw;
+        frames.push({area:phase.name,at,ms:at-previous,w:earth.width,h:earth.height,
+          bytes,yaw:cam.yaw,moving,axis});
+        // A pointer held still can keep activeDraw set. Keep the entire
+        // gap until a new pose actually reaches the renderer.
+        if(!axis||moving)previous=at;
+        return;
+      }
       if(tour&&phase&&pass==='city'){
         const {seconds,alt}=frames.at(-1);
         const stats=renderer.cityStats();
@@ -72,18 +111,18 @@ async function fly(tour){
       if(active){gl.endQuery(ext.TIME_ELAPSED_EXT);pending.push(active);active=null}
     }
   };
-  const wait=async test=>{
-    const limit=performance.now()+24000;
+  const wait=async (test,timeout=24000)=>{
+    const limit=performance.now()+timeout;
     while(!test()){
       if(performance.now()>limit)throw Error('Flight stalled at zoom '+cam.zoom+' '+JSON.stringify(renderer.cityStats()));
       await new Promise(requestAnimationFrame);
     }
   };
   const stop=()=>!cameraMoving()&&!activeDraw&&!settling;
-  play(false);o.live=false;
+  play(false);
   renderer.probe=probe;
   try{
-    if(tour)return await circuit();
+    if(tour||movement)return await circuit();
     setTime(Date.UTC(2026,8,26,10));
     goal.zoom=minZoom();cam={...goal};dirty=true;
     await new Promise(r=>setTimeout(r,1400));
@@ -122,6 +161,7 @@ async function fly(tour){
       const [tx,ty]=Carto.xy(lat,lon);
       return {at,tx,ty,zoom,tilt,yaw};
     }
+    if(movement)return manoeuvres(city,map,steer);
     const path=[
       city(0,50.4501,30.5234,80,70,32),
       city(1.7,50.4505,30.5246,80,48,32),
@@ -159,7 +199,7 @@ async function fly(tour){
     // Invert the normal drag projection and let the app ease the camera.
     function steer(p,q,u){
       const mix=(a,b)=>a+(b-a)*u;
-      zoom(p.zoom*(q.zoom/p.zoom)**u/goal.zoom);
+      zoom(p.zoom*(q.zoom/p.zoom)**u/goal.zoom,null,null,true);
       turn(mix(p.yaw,q.yaw),mix(p.tilt,q.tilt));
       const {r,a,s}=centralView(goal),c=Math.cos(a),b=Math.sin(a);
       const x=goal.tx-mix(p.tx,q.tx),y=goal.ty-mix(p.ty,q.ty);
@@ -190,11 +230,266 @@ async function fly(tour){
     await wait(stop);probe.poll();
     return {device:dev&&gl.getParameter(dev.UNMASKED_RENDERER_WEBGL),frames,passes,peakBytes,stats,checks};
   }
+
+  async function manoeuvres(city,map,steer){
+    const lat=50.44718881,lon=30.53636760;
+    // Face north just west of each tile edge. Even a narrow portrait
+    // viewport crosses it, first in the Kyiv pack, then in procedural London.
+    const layers=panRoute?[
+      ['kyiv',city(0,lat,CityGeo.geo(9582-.007,0)[1],145,0,38)],
+      ['london',city(0,51.515,CityGeo.geo(8187-.007,0)[1],145,0,38)],
+      ['shallow',map(0,8192,5,37,45.83,6.86)]
+    ]:[
+      ['hive',map(0,.067,39,12)],
+      ['cells',map(0,.224,36,68)],
+      ['map',map(0,1.8,53,-15,51,21)],
+      ...(gestures||!short?[['top',map(0,10,90,0,50,24)]]:[]),
+      ...(!short?[
+        ['pole',map(0,18,77,32)],
+        ['side',map(0,1,7,10)],
+        ['clouds',city(0,45.83,6.86,23000,35,27)],
+        ['mountains',city(0,45.83,6.86,1850,58,43)]
+      ]:[]),
+      ['land',city(0,47.02,30.43,650,126,37)],
+      ...(!short?[
+        ['coast',city(0,46.42,30.758,220,75,37)],
+        // Cross the seam between a shore tile and a tile of open water.
+        ['seam',city(0,46.42,30.78369140625,145,0,38)]
+      ]:[]),
+      ['water',city(0,46.42,30.8,22,121,18)],
+      ['district',city(0,lat,lon,145,112,38)],
+      ['street',city(0,lat,lon,1.8,130,5)],
+      ['sky',null]
+    ];
+    const segments=[],start=performance.now(),leg=short?650:1100;
+    const settled=()=>stop()&&!Lookout.adjusting()&&!dirty;
+    const districtReady=()=>{
+      const s=renderer.cityStats();
+      return s.ready===9&&s.dem&&s.buildings&&s.roads&&!s.errors&&!s.demError&&!s.failed;
+    };
+    const begin=name=>{
+      trackedTile=null;
+      previous=performance.now();
+      phase={name,start:previous,turns:[]};
+      segments.push(phase);
+    };
+    const check=()=>{
+      if(!gpu||gl.isContextLost())throw Error('WebGL lost during '+phase.name);
+    };
+    async function gesture(name,kind){
+      begin(name+'/'+kind);
+      const start={...cam},sky=name==='sky',field=streetLens?.field;
+      const {r,a,s,flight}=centralView(start),pitch=start.tilt===90?-1:1;
+      const shallow=name==='shallow',district=panRoute&&!shallow;
+      let crossed=false,returned=false,lifted=false,shared;
+      const scale=()=>100*Math.log(sky?streetLens.field/field:start.zoom/cam.zoom);
+      // Positive on the outbound leg. Project the eye onto the original
+      // drag direction, then check drift independently on both axes.
+      if(shallow)measure=()=>{
+        const f=v.flight;
+        lifted||=cam.zoom!==start.zoom;
+        return [r*s*((f.ex-flight.ex)*Math.sin(a)+(f.ey-flight.ey)*Math.cos(a))];
+      };
+      else if(district){
+        const {tiles,current}=renderer.districts,{left,top}=current();
+        const overlap=[...tiles.values()].filter(t=>t.x>left).map(t=>[t,t.slot,t.born]);
+        shared=()=>overlap.filter(([t,slot,born])=>tiles.get(t.key)===t&&slot===t.slot&&born===t.born).length;
+        measure=()=>{
+          const grid=current(),f=v.flight;
+          // At district range ox is the geographic eye relative to left.
+          if(grid?.top===top){
+            if(!phase.reverse&&grid.left===left+1&&grid.ox>=1)crossed=true;
+            if(phase.reverse&&grid.left===left&&grid.ox<2)returned=true;
+          }
+          lifted||=cam.zoom!==start.zoom;
+          return [r*((f.ex-flight.ex)*Math.cos(a)-(f.ey-flight.ey)*Math.sin(a))];
+        };
+      }else if(kind==='wheel'||sky&&kind==='pinch')measure=()=>[scale()];
+      else if(kind==='pinch')measure=()=>[scale(),cam.yaw-start.yaw];
+      else if(kind==='tilt')measure=()=>[pitch*(cam.tilt-start.tilt)];
+      else if(kind==='right')measure=()=>[start.yaw-cam.yaw,pitch*(cam.tilt-start.tilt)];
+      else if(sky)measure=()=>[cam.yaw-start.yaw];
+      else measure=()=>[r*((start.tx-cam.tx)*Math.cos(a)-(start.ty-cam.ty)*Math.sin(a))];
+      const element=sky?$('#localSky'):stage,event=kind==='wheel'?'wheel':'pointermove';
+      const touch=kind==='finger'||kind==='pinch'||kind==='tilt';
+      let back=false;
+      function input(e){
+        if(!e.isTrusted||event!=='wheel'&&(!e.buttons||e.pointerType!==(touch?'touch':'mouse')))return;
+        if(!phase.input)previous=phase.input=performance.now();
+        if(back&&!phase.reverse)phase.reverse=performance.now();
+      }
+      element.addEventListener(event,input,{passive:true});
+      const first=frames.length;
+      try{
+        await window.driveGesture(kind,false,pitch,shallow);
+        const deadline=performance.now()+2400;
+        const outward=()=>phase.input&&frames.length>first&&frames.at(-1).axis.every(x=>x>1)&&
+          (!panRoute||(shallow||crossed)&&frames.at(-1).axis[0]>(shallow?innerHeight:innerWidth)*.24);
+        await wait(()=>performance.now()>deadline||outward());
+        if(!outward())
+          throw Error('Missing input or outward movement in '+phase.name);
+        back=true;
+        await window.driveGesture(kind,true,pitch,shallow);
+        phase.release=performance.now();
+        const limit=performance.now()+(panRoute?12000:3600);
+        const done=()=>phase.reverse&&settled()&&!pointers.size&&(!district||districtReady());
+        await wait(()=>performance.now()>limit||done());
+        if(!done())throw Error('Gesture did not settle in '+phase.name);
+        check();
+        phase.rest=phase.end=performance.now();
+        const samples=frames.slice(first);
+        if(panRoute){
+          const peak=Math.max(...samples.map(f=>f.axis[0]));
+          const drift=r*Math.hypot(v.flight.ex-flight.ex,v.flight.ey-flight.ey);
+          const out=samples.filter(f=>f.moving&&f.at<phase.reverse).length;
+          const inbound=samples.filter((f,j)=>j&&f.at>=phase.reverse&&f.at<phase.release&&
+            f.axis[0]<samples[j-1].axis[0]-.001).length;
+          phase.pan={peak,drift,lifted,out,inbound};
+          if(district)Object.assign(phase.pan,{shared:shared(),returned});
+          if(district&&(!returned||phase.pan.shared!==6)||lifted||!(drift<=1)||Math.min(out,inbound)<4)
+            throw Error('Invalid pan in '+phase.name+' '+JSON.stringify(phase.pan));
+        }
+        phase.delay=measure().map((_,k)=>{
+          const hit=samples.find((f,j)=>j&&f.at>=phase.reverse&&f.axis[k]<samples[j-1].axis[k]-.001);
+          const peak=Math.max(...samples.map(f=>f.axis[k]));
+          if(!hit||Math.abs(samples.at(-1).axis[k])>peak*.4)
+            throw Error('Missing reverse movement in '+phase.name+' axis '+k);
+          return hit.at-phase.reverse;
+        });
+      }finally{
+        measure=null;element.removeEventListener(event,input);
+      }
+    }
+    play(true);
+    for(const [i,[name,p]] of layers.entries()){
+      begin('to-'+name);
+      const district=panRoute&&name!=='shallow';
+      if(p&&(district||['coast','district','street'].includes(name))){
+        const [x,y]=CityGeo.tile(...CityGeo.fromDisk(p.tx,p.ty)).map(Math.floor);
+        phase.keys=[];
+        for(let i=x-1;i<=x+1;i++)for(let j=y-1;j<=y+1;j++)
+          phase.keys.push('14/'+((i+16384)%16384)+'/'+j);
+        phase.destination=phase.keys[4];
+        phase.evictions=phase.cancelled=0;
+      }
+      if(p)steer(p,p,0);
+      else{
+        setTime(Date.UTC(2026,11,17,21));
+        Lookout.open('ground',true);
+        // The default night pitch sits below the roofs on this street.
+        // Exercise the sky in the camera tour, while keeping the trusted
+        // input benchmark at its original, reproducible starting pose.
+        if(!gestures)for(let k=0;k<14;k++)Lookout.key({key:'ArrowUp',preventDefault(){}});
+      }
+      await wait(()=>settled()&&(!district||districtReady())&&(!p||p.zoom>=.84||!renderer.hivePending?.())&&
+        (name!=='street'||renderer.cityStats().street&&renderer.cityStats().roads),name==='hive'?36000:24000);
+      check();
+      if(name==='hive'||name==='cells'){
+        if(!phase.cavern||Math.abs(cam.zoom-p.zoom)>.00001)
+          throw Error('Basin geometry missing or camera held at rim in '+name);
+      }
+      if(name==='street'&&(!renderer.cityStats().buildings||!renderer.cityStats().roads))
+        throw Error('Missing Kyiv street geometry');
+      if(!p&&!v.flight.street?.weight)throw Error('Missing observer lens');
+      if(!p&&!gestures&&!(streetLens?.pitch>70))throw Error('Sky camera still below the rooftops');
+      phase.end=performance.now();
+      if(gestures){
+        const mix=panRoute?[portrait?'finger':'left']:portrait?(p?['finger','pinch','tilt']:['finger','pinch']):
+          short?(i%2?['finger','right','wheel']:['left','pinch']):
+          ['left','finger','right','pinch','wheel'];
+        for(const kind of mix)if(p||kind!=='right')await gesture(name,kind);
+        continue;
+      }
+
+      begin(name);
+      // Reconstruct absolute targets each RAF. A slow frame may skip
+      // samples but cannot change the path or skip a turn entirely.
+      const direction=i%2?-1:1,span=p?Math.min(150/centralView(p).r,.8):0;
+      const aim=u=>({...p,tx:p.tx+u*span,ty:p.ty+u*span*(i%3-1)*.52,
+        yaw:p.yaw+u*(24+i*2),tilt:p.tilt+Math.abs(u)*(p.tilt===90?-5:i%2?7:-5),
+        zoom:Math.min(maxZoom(),p.zoom*2**(u*.46))});
+      let u=0,steps=0;
+      const key=key=>Lookout.key({key,preventDefault(){}});
+      for(let j=0;j<(short?2:3);j++){
+        const from=u,to=direction*(j%2?-1:1),sign=Math.sign(to-from);
+        const at=performance.now();
+        let reversed=false;
+        if(!p)key(j%2?'-':'+');
+        do{
+          const progress=Math.min(1,(performance.now()-at)/leg);
+          u=from+(to-from)*progress;
+          const next=Math.round(u*6);
+          if(j&&!reversed&&(p?u!==from:steps!==next)){
+            phase.turns.push({at:performance.now(),sign});
+            reversed=true;
+          }
+          if(p){
+            const q=aim(u);
+            steer(q,q,0);
+          }else{
+            while(steps!==next){
+              const d=Math.sign(next-steps);
+              key(d>0?'ArrowLeft':'ArrowRight');
+              key(d>0?'ArrowUp':'ArrowDown');
+              steps+=d;
+            }
+          }
+          check();
+          if(progress===1)break;
+          await new Promise(requestAnimationFrame);
+        }while(true);
+      }
+      phase.release=performance.now();
+      await wait(settled);
+      phase.rest=performance.now();
+      await new Promise(r=>setTimeout(r,short?220:600));
+      check();
+      phase.end=performance.now();
+    }
+    phase=false;play(false);
+    return {device:dev&&gl.getParameter(dev.UNMASKED_RENDERER_WEBGL),frames,segments,peakBytes,
+      seconds:(performance.now()-start)/1000};
+  }
 }
-function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs}){
+function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs,segments,seconds}){
   const round=v=>Math.round(v*10)/10;
   const quantile=(values,p)=>values.slice().sort((a,b)=>a-b)[Math.ceil(values.length*p)-1];
   console.log(device,'ready ms',round(readyMs),'peak tracked ground + city MiB',round(peakBytes/1048576));
+  if(segments){
+    console.log('Movement',round(seconds),'s. Times in ms, renderer submissions only. Memory tracks ground + city.');
+    for(const s of segments){
+      const all=frames.filter(f=>f.area===s.name),part=all.filter(f=>f.moving);
+      if(!part.length)throw Error('Missing motion samples for '+s.name);
+      const dt=part.map(f=>f.ms),sum=dt.reduce((a,b)=>a+b,0);
+      const sizes=part.slice().sort((a,b)=>a.w*a.h-b.w*b.h);
+      const dims=[sizes[0],sizes[Math.floor(sizes.length/2)],sizes.at(-1)].map(f=>f.w+'x'+f.h);
+      const peak=round(Math.max(...all.map(f=>f.bytes))/1048576);
+      console.log(s.name,round(s.end-s.start),'ms',part.length,'frames',round(1000*part.length/sum),'fps',
+        'p50/p95/peak',[quantile(dt,.5),quantile(dt,.95),Math.max(...dt)].map(round).join('/'),
+        'gaps >50/>100',dt.filter(t=>t>50).length+'/'+dt.filter(t=>t>100).length,
+        'min/median/max',dims.join('/'),'peak MiB',peak);
+      if(s.destination)console.log('  Destination tile evictions',s.evictions,'cancellations',s.cancelled,
+        'window',s.loaded+'/9',s.resident?'at '+round(s.resident.ms)+' ms, '+round(s.resident.alt)+' m':'');
+      if(s.delay)console.log('  gesture reversal',s.delay.map(round).join('/'),'release to rest',round(s.rest-s.release));
+      if(s.pan)console.log('  eye peak/drift px',round(s.pan.peak)+'/'+round(s.pan.drift),
+        'reverse frames',s.pan.inbound,s.pan.shared?'shared tiles '+s.pan.shared+'/6, returned with 9 tiles and DEM':'');
+      if(!s.turns.length)continue;
+      const delays=s.turns.map(({at,sign},i)=>{
+        // Require motion in the outgoing direction before measuring
+        // reversal. Report dropped legs instead of a fictitious zero.
+        const from=s.turns[i-1]?.at??s.start,until=s.turns[i+1]?.at??s.rest;
+        const moving=(f,j)=>j>0&&Math.sign(f.yaw-all[j-1].yaw)===sign;
+        if(!all.some((f,j)=>f.at>=from&&f.at<at&&j>0&&Math.sign(f.yaw-all[j-1].yaw)===-sign))return 'miss';
+        const hit=all.find((f,j)=>f.at>=at&&f.at<until&&moving(f,j));
+        return hit?round(hit.at-at):'miss';
+      });
+      const held=all.filter(f=>f.at>=s.rest);
+      console.log('  yaw reversal',delays.join('/'),'release to rest',round(s.rest-s.release),
+        'idle frames',held.length,'idle peak gap',held.length?round(Math.max(...held.map(f=>f.ms))):'n/a');
+      if(delays.includes('miss'))throw Error('Missing reversal in '+s.name);
+    }
+    return;
+  }
   console.log(checks?'Initial district':'Destination',stats.ready,'tiles',stats.roads,'roads',stats.buildings,'buildings');
   for(const area of ['hive','map','land','city','total']){
     const part=frames.filter(f=>area==='total'||f.area===area);
@@ -216,18 +511,64 @@ function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs}){
       if(!checks[key])throw Error('Missing tour checkpoint '+key);
   }
 }
+// Dispatch through Chromium so hit testing, capture, pointer IDs, scroll
+// prevention and touch coalescing go through the normal application path.
+async function bindGestures(page,short,panRoute){
+  const cdp=await page.context().newCDPSession(page);
+  const {width,height}=page.viewportSize(),x=width/2,y=height/2;
+  const touch=(type,touchPoints)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints});
+  await page.exposeFunction('driveGesture',async(kind,back,pitch,shallow)=>{
+    const n=shallow?24:panRoute?(short?32:64):short?8:16;
+    const dx=shallow?0:panRoute?-Math.round(width*.32):84,dy=shallow?-Math.round(height*.32):0;
+    const finger=kind==='finger',pair=kind==='pinch'||kind==='tilt',wheel=kind==='wheel';
+    const button=kind==='right'?'right':'left';
+    const points=u=>{
+      if(finger)return [{id:1,x:x+dx*u,y:y+dy*u}];
+      if(kind==='tilt')return [-1,1].map((s,id)=>({id:id+1,x:x+s*78,y:y+pitch*32*u}));
+      const a=u*.27,r=78*(1-.23*u);
+      return [-1,1].map((s,id)=>({id:id+1,x:x+s*r*Math.cos(a),y:y+s*r*Math.sin(a)}));
+    };
+    if(!back){
+      if(finger||pair)await touch('touchStart',points(0));
+      else{
+        await page.mouse.move(x,y);
+        if(!wheel)await page.mouse.down({button});
+      }
+    }
+    for(let i=1;i<=n;i++){
+      // At 5° the first upward burst projects beyond two viewport heights.
+      // A local drag must keep its zoom even at that travel distance.
+      const u=back?1-i/n:shallow?.65+.35*i/n:i/n;
+      if(finger||pair)await touch('touchMove',points(u));
+      else if(wheel)await page.mouse.wheel(0,(back?-1:1)*144/n);
+      else await page.mouse.move(x+dx*u,y+(button==='right'?pitch*32:dy)*u);
+      await new Promise(resolve=>setTimeout(resolve,16));
+    }
+    if(back){
+      if(finger||pair)await touch('touchEnd',[]);
+      else if(!wheel)await page.mouse.up({button});
+    }
+  });
+}
 async function run(){
   const tour=process.argv.includes('--tour');
+  const portrait=process.argv.includes('--touch');
+  const panRoute=process.argv.includes('--pan');
+  const gestures=panRoute||portrait||process.argv.includes('--gestures');
+  const movement=gestures||process.argv.includes('--movement'),short=movement&&process.argv.includes('--short');
+  if(tour&&movement)throw Error('Use --tour separately from --movement, --gestures, --pan or --touch');
+  const viewport=portrait?{width:391,height:802}:short?{width:960,height:540}:{width:1280,height:720};
   let recordVideo;
   if(tour&&process.env.HIVE_TOUR_VIDEO==='1'){
     const fs=require('node:fs'),tmp=fs.realpathSync(require('node:os').tmpdir());
     const repo=path.dirname(root);
     if(tmp===repo||tmp.startsWith(repo+path.sep))throw Error('Use a temp directory outside the repository');
-    recordVideo={dir:fs.mkdtempSync(path.join(tmp,'hive-tour-')),size:{width:1280,height:720}};
+    recordVideo={dir:fs.mkdtempSync(path.join(tmp,'hive-tour-')),size:viewport};
   }
   const browser=await chromium.launch({executablePath:process.env.CHROME,args:['--enable-gpu','--use-angle=gl']});
   try{
-    const page=await browser.newPage({viewport:{width:1280,height:720},reducedMotion:'no-preference',serviceWorkers:'block',recordVideo});
+    const page=await browser.newPage({viewport,hasTouch:gestures,isMobile:portrait,reducedMotion:'no-preference',serviceWorkers:'block',recordVideo});
+    if(gestures)await bindGestures(page,short,panRoute);
     let cpu,start;
     if(tour){
       const cdp=await page.context().newCDPSession(page);
@@ -243,10 +584,14 @@ async function run(){
       if(url.origin!=='http://127.0.0.1'||!file.startsWith(root+path.sep))return route.abort();
       return route.fulfill({path:file}).catch(()=>route.abort());
     });
-    await page.goto('http://127.0.0.1/index.html?demo=1&lang=en#'+(tour?'city-kyiv':'hive'));
+    await page.addInitScript(()=>{
+      localStorage.setItem('hivemap.onlineCities','off');
+      localStorage.setItem('hivemap.onlineWeather','off');
+    });
+    await page.goto('http://127.0.0.1/index.html?demo=1&lang=en#'+(tour?'city-kyiv':gestures?'':'hive'));
     await page.waitForFunction(()=>typeof ready!=='undefined'&&ready,null,{timeout:60000});
     const readyMs=await page.evaluate(()=>performance.now());
-    const result=await page.evaluate(fly,tour);
+    const result=await page.evaluate(fly,{tour,movement,short,gestures,portrait,panRoute});
     if(tour)result.cpuMs=1000*((await cpu())-start);
     result.readyMs=readyMs;
     if(recordVideo){

@@ -2,6 +2,7 @@
 // Keep one transparent bitmap in CSS-pixel coordinates. An animation of
 // the lighting, clock or clouds never invalidates the vector cartography.
 function drawCountries(ctx,v,o,highlight){
+  if(v.adjusted&&v.flight.scale>=32&&(o.borders||o.cities))drawUrbanAreas(ctx,v,o);
   if(!(o.borders||o.names)||(!v.adjusted||v.r<=1000&&!highlight||v.flight.scale>150)){
     const old=drawCountries.cache;
     if(old){old.ctx.canvas.width=1;drawCountries.cache=null}
@@ -109,16 +110,56 @@ function prepareCountryPaths(){
   }
   return countryRequest||Promise.resolve(false);
 }
+// The map is drawn at the same scale while panning or rotating. Cache
+// paths per scale range and keep the original coordinates and endpoints.
+function borderPath(values,first,last,error){
+  const path=new Path2D();
+  path.moveTo(values[first],values[first+1]);
+  if(!error||last-first<=6){
+    for(let i=first+2;i<=last;i+=2)path.lineTo(values[i],values[i+1]);
+    return path;
+  }
+  // Bound the deviation from every chord, including reflex bends and
+  // closed islands. Iterating avoids recursion on long shorelines.
+  const ends=[last];
+  if(values[first]===values[last]&&values[first+1]===values[last+1]){
+    ends.push(first+2*((last-first)>>2));
+  }
+  while(ends.length){
+    const end=ends[ends.length-1],x=values[first],y=values[first+1];
+    const u=values[end]-x,v=values[end+1]-y,d=u*u+v*v;
+    let far=error*error,cut=0;
+    for(let i=first+2;i<end;i+=2){
+      const dx=values[i]-x,dy=values[i+1]-y;
+      const t=d?Math.min(1,Math.max(0,(dx*u+dy*v)/d)):0;
+      const a=dx-t*u,b=dy-t*v,s=a*a+b*b;
+      if(s>far){far=s;cut=i}
+    }
+    if(cut)ends.push(cut);
+    else{
+      path.lineTo(values[end],values[end+1]);
+      first=ends.pop();
+    }
+  }
+  return path;
+}
 countryLines.version=0;
-function countryLines(g,v,width,height){
+function countryLines(g,v,width,height,region){
   if(!countryData){prepareCountryPaths();return}
   const {ints,values,offset,borders,count,paths}=countryData;
+  // Seven levels per source path at most. Bound deviation in backing
+  // pixels (including high-DPI overlays), then use exact data at street zoom.
+  const transform=g.getTransform();
+  const density=Math.max(1,Math.hypot(transform.a,transform.b||0),Math.hypot(transform.c||0,transform.d||0));
+  const level=Math.min(16,Math.max(10,Math.ceil(Math.log2(v.r*density))));
+  const tolerance=level<16?.25/2**level:0;
   // Transform the viewport into map coordinates for a conservative bounds
   // check, including the rotated 2D view. Pad by the widest stroke.
   const cos=Math.cos(v.a),sin=Math.sin(v.a),sy=Math.max(v.s,1e-6);
-  const x=(width*.5-v.x)/v.r,y=(height*.5-v.y)/(v.r*sy);
+  const hw=(region?.w??width)*.5,hh=(region?.h??height)*.5;
+  const x=((region?.x??0)+hw-v.x)/v.r,y=((region?.y??0)+hh-v.y)/(v.r*sy);
   const cx=x*cos+y*sin,cy=y*cos-x*sin;
-  const dx=(width*.5+2)/v.r,dy=(height*.5+2)/(v.r*sy);
+  const dx=(hw+2)/v.r,dy=(hh+2)/(v.r*sy);
   const rx=Math.abs(cos)*dx+Math.abs(sin)*dy,ry=Math.abs(sin)*dx+Math.abs(cos)*dy;
   g.save();g.translate(v.x,v.y);g.scale(v.r,v.r*v.s);g.rotate(v.a);
   g.lineJoin='round';g.lineCap='round';
@@ -129,12 +170,12 @@ function countryLines(g,v,width,height){
       const l=values[i+2],t=values[i+3],r=values[i+4],b=values[i+5];
       if(r<cx-rx||l>cx+rx||b<cy-ry||t>cy+ry)continue;
       if(b<-.83||(l+r)**2+(t+b)**2>4*.84*.84)continue;
-      let path=paths[k];
+      const cache=paths[k]??=[];
+      let path=cache[level-10];
       if(!path){
-        path=paths[k]=new Path2D();
-        const first=offset+2*ints[i],last=first+2*ints[i+1];
-        path.moveTo(values[first],values[first+1]);
-        for(let p=first+2;p<last;p+=2)path.lineTo(values[p],values[p+1]);
+        const first=offset+2*ints[i],last=first+2*ints[i+1]-2;
+        path=borderPath(values,first,last,tolerance);
+        cache[level-10]=path;
       }
       visible.push(path);
     }
@@ -145,9 +186,18 @@ function countryLines(g,v,width,height){
   g.restore();
 }
 
-function countryLabels(g,v,width,height,o,highlight){
+function labelArea(width,height){
   const mobile=width<=770&&height>550,short=height<=550;
-  const top=short?54:mobile?136:84,bottom=height-(short?65:mobile?215:116);
+  const top=short?(width<=540?114:74):mobile?138:96;
+  const bottom=height-(short?94:mobile?222:134);
+  return (x,y,half=0)=>{
+    if(x<half||x>width-half||y<top||y>bottom)return false;
+    if(mobile)return y>=202||(x-half>78&&x+half<width-168);
+    return Math.abs(y-height*.48)>190||(x-half>110&&x+half<width-110);
+  };
+}
+function countryLabels(g,v,width,height,o,highlight){
+  const visible=labelArea(width,height);
   const skipPolar=o.polarNames&&v.r>1800;
   const boxes=[];
   g.textAlign='center';g.textBaseline='middle';
@@ -158,7 +208,7 @@ function countryLabels(g,v,width,height,o,highlight){
     const p=mapAnchor(v,n.lat,n.lon);
     if(!p||!Number.isFinite(p[0]+p[1]))return;
     const x=p[0],y=p[1];
-    if(x<0||x>width||y<top||y>bottom)return;
+    if(!visible(x,y))return;
     const q=project(v,n.lat+.05,n.lon);
     if(!q||!Number.isFinite(q[0]+q[1]))return;
     const span=n.span*Math.hypot(q[0]-x,q[1]-y)*20;
@@ -166,10 +216,7 @@ function countryLabels(g,v,width,height,o,highlight){
     const size=selected?16:span>220?15:span>90?13:12;
     g.font=(selected?'720 ':'590 ')+size+'px Inter, sans-serif';
     const half=g.measureText(n.name).width*.5+7;
-    if(x<half||x>width-half||(!selected&&span<half*1.1))return;
-    if(!mobile&&y>height*.48-183&&y<height*.48+183&&(x-half<92||x+half>width-98))return;
-
-    if(mobile&&y<194&&(x-half<77||x+half>width-165))return;
+    if(!visible(x,y,half)||(!selected&&span<half*1.1))return;
     if(boxes.some(b=>Math.abs(x-b[0])<half+b[2]&&Math.abs(y-b[1])<24))return;
     boxes.push([x,y,half]);
     g.fillStyle=selected?'#8af3ff':'#f5fbff';
@@ -187,3 +234,155 @@ function countryLabels(g,v,width,height,o,highlight){
   if(chosen)draw(chosen,true);
   for(const n of NATIONS)if(n!==chosen)draw(n,false);
 }
+
+// The foreground canvas sits above the terrain and atmosphere. Fade ink
+// towards the horizon using the actual lens, including a shifted centre.
+// One gradient per ink keeps both paths batched and the dash pattern intact.
+function urbanInk(ctx,v,rgb,opacity){
+  const f=v.flight;
+  const tint=k=>'rgba('+rgb+','+opacity*k+')';
+  if(!(f.D>0)||v.s>=.999)return tint(1);
+  const focal=v.r*f.D,gradient=ctx.createLinearGradient(0,0,0,innerHeight);
+  const tilt=.35+.65*ease01((v.s-.43)/.48),top=ease01((v.s-.95)/.049);
+  for(let i=0;i<=8;i++){
+    const slope=(innerHeight*i/8-f.y0)/focal;
+    const down=(v.s+v.c*slope)/Math.sqrt(1+slope*slope);
+    gradient.addColorStop(i/8,tint(top+(1-top)*tilt*ease01((down-.28)/.56)));
+  }
+  return gradient;
+}
+
+// Use the same outlines as the street builder. Natural Earth describes built
+// areas, not municipal jurisdiction. Estimated extents are deliberately dashed.
+function drawUrbanAreas(ctx,v,o){
+  const f=v.flight,scale=f.scale;
+  if(scale<32||scale>2200||v.s<.13||Math.hypot(f.tx,f.ty)>.99)return;
+  const group=urbanGroup(f);
+  if(!group)return;
+  ctx.save();
+  ctx.globalAlpha*=ease01((scale-32)/26)*(1-ease01((scale-950)/1250))*ease01((v.s-.13)/.24);
+  ctx.font='600 12px Inter, sans-serif';ctx.lineJoin='round';ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  const labels=[],measured=new Path2D(),estimated=new Path2D();
+  const visible=labelArea(innerWidth,innerHeight);
+  let budget=2200;
+  for(const place of group.candidates){
+    const center=mapAnchor(v,place.lat,place.lon);
+    if(!center)continue;
+    const [x,y]=center,w=innerWidth,h=innerHeight;
+    const margin=Math.min(w,Math.max(14,scale*1.35));
+    if(x<-margin||y<-margin||x>w+margin||y>h+margin)continue;
+    if(o.borders&&budget>0&&!place.interior){
+      const shape=place.geometry;
+      const path=place.measured?measured:estimated;
+      let first=true;
+      for(const [u,z,b,a] of shape){
+        const p=projectXY(v,u,z,0,b,a,true);
+        if(!p){first=true;continue}
+        if(first)path.moveTo(...p);else path.lineTo(...p);
+        first=false;
+      }
+      if(!first){
+        const [u,z,b,a]=shape[0],p=projectXY(v,u,z,0,b,a,true);
+        if(p)path.lineTo(...p);
+      }
+      budget-=shape.length;
+    }
+    if(!o.cities||labels.length>15||!visible(x,y))continue;
+    const half=ctx.measureText(place.name).width*.5+9;
+    if(!visible(x,y,half))continue;
+    if(!labels.some(p=>Math.abs(p.y-y)<24&&Math.abs(p.x-x)<half+p.half))
+      labels.push({name:place.name,x,y,half});
+  }
+  if(o.borders){
+    const edge=urbanInk(ctx,v,'6,23,37',.58);
+    for(const path of [measured,estimated]){
+      if(path===estimated)ctx.setLineDash([4,4]);
+      ctx.strokeStyle=edge;ctx.lineWidth=2.55;ctx.stroke(path);
+      ctx.strokeStyle=path===measured?urbanInk(ctx,v,'184,237,255',1):urbanInk(ctx,v,'211,237,251',.84);
+      ctx.lineWidth=1.05;ctx.stroke(path);
+    }
+    ctx.setLineDash([]);
+  }
+  ctx.lineWidth=3;ctx.strokeStyle='#142333';ctx.fillStyle='#f0f9ff';
+  for(const {name,x,y} of labels){ctx.strokeText(name,x,y);ctx.fillText(name,x,y)}
+  ctx.restore();
+}
+
+function urbanGroup(f){
+  if(CityCatalog.pending)return null;
+  const level=Math.min(8,Math.floor(Math.log2(f.scale)));
+  const radius=Math.min(540,48000/2**level);
+  let group=urbanGroup.cache;
+  if(group&&group.level===level&&Math.hypot(group.x-f.tx,group.y-f.ty)*MODEL_RADIUS_KM<radius*.19)return group;
+  const [lat,lon]=CityGeo.fromDisk(f.tx,f.ty);
+  if(!Number.isFinite(lat+lon)||Math.abs(lat)>84)return null;
+  const limit=level<=5?260000:level===6?65000:level===7?18000:4500;
+  const points=CityCatalog.near(lat,lon,radius*1.35+40,limit,false,180);
+  const candidates=points.sort((a,b)=>b.population-a.population);
+  // Keep only the last window. Neighbouring groups share most outlines,
+  // while a long flight must not retain an ever-growing path catalogue.
+  const previous=group?.shapes,shapes=new Map();
+  const surveyed=[];
+  for(const place of candidates){
+    let shape=previous?.get(place.id);
+    if(!shape){
+      const path=new Path2D(),geometry=[];
+      let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+      for(const [a,b] of CityGeo.outline(place)){
+        const [x,y]=Carto.xy(b,a);
+        geometry.push([x,y,b,a]);path.lineTo(x,y);
+        left=Math.min(left,x);right=Math.max(right,x);
+        top=Math.min(top,y);bottom=Math.max(bottom,y);
+      }
+      path.closePath();
+      shape={geometry,path,left,top,right,bottom};
+    }
+    shapes.set(place.id,shape);
+    place.geometry=shape.geometry;
+    if(place.measured)surveyed.push(shape);
+  }
+  // Point-only suburbs inside a surveyed agglomeration still have names.
+  // Never draw an invented boundary over a known one.
+  if(surveyed.length){
+    const test=urbanGroup.hit??=layer(1,1);
+    for(const place of candidates)if(!place.measured){
+      const [x,y]=Carto.xy(place.lat,place.lon);
+      place.interior=surveyed.some(s=>x>=s.left&&x<=s.right&&y>=s.top&&y<=s.bottom&&
+        test.isPointInPath(s.path,x,y));
+    }
+  }
+  return urbanGroup.cache={level,x:f.tx,y:f.ty,radius:radius/MODEL_RADIUS_KM,candidates,shapes};
+}
+
+// Use the former observation image slot. The same small red-channel texture
+// survives camera movement within the coverage margin, including nightfall.
+const urbanCoverage=(()=>{
+  let paint,last,texture;
+  const frame=new Float32Array(4),size=768;
+  return function(gl,map,f,o){
+    frame[3]=0;
+    if(!o.districts||f.scale<32||f.scale>36000||Math.hypot(f.tx,f.ty)>.99)return frame;
+    const group=urbanGroup(f);
+    if(!group?.candidates.length)return frame;
+    const span=.5/group.radius;
+    if(group!==last||map!==texture){
+      const g=paint??=layer(size,size);
+      g.resetTransform();g.fillStyle='black';g.fillRect(0,0,size,size);
+      g.setTransform(size*span,0,0,size*span,size*(.5-group.x*span),size*(.5-group.y*span));
+      for(const place of group.candidates){
+        if(place.interior)continue;
+        g.fillStyle=place.measured?'white':'#aaa';g.fill(group.shapes.get(place.id).path);
+      }
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D,map);
+      if(map!==texture)gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,gl.RED,gl.UNSIGNED_BYTE,g.canvas);
+      else gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RED,gl.UNSIGNED_BYTE,g.canvas);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      last=group;texture=map;
+    }
+    frame[0]=group.x;frame[1]=group.y;frame[2]=span;
+    frame[3]=ease01((f.scale-32)/52)*(1-ease01((f.scale-23000)/13000));
+    return frame;
+  };
+})();

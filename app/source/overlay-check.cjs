@@ -42,6 +42,26 @@ for(const [w,h,dpr] of [[1508,738,2.5],[390,844,3],[1921,1081,1.25],[3770,1844,1
   }
 }
 assert.equal(clears,15);
+// Only the moving halo may use a smaller surface. Reuse its allocation
+// across motion and rotation, and keep the original context on loss.
+const scene=fs.readFileSync(__dirname+'/../scene.js','utf8');
+const glow=Function('layer','beginOverlay',`
+  const innerWidth=1280,innerHeight=720;
+  ${scene.slice(scene.indexOf('let glowLayer;'),scene.indexOf('function atmosphere('))}
+  return skyGlow;
+`)((width,height)=>({...ctx,canvas:{width,height}}),frame);
+assert.equal(glow(ctx,false),ctx);
+const reduced=glow(ctx,true);
+assert.notEqual(reduced,ctx);
+for(const [width,height] of [[1280,720],[720,1280],[3400,1820],[2240,3150]]){
+  ctx.canvas={width,height};
+  assert.equal(glow(ctx,true),reduced);
+  const c=reduced.canvas;
+  assert(c.width*c.height<=235000&&Math.abs(c.width-c.height*width/height)<3);
+  assert.equal(glow(ctx,false),ctx);
+}
+reduced.isContextLost=()=>true;
+assert.equal(glow(ctx,true),ctx);
 // WebGL -> Canvas at the same camera pose must regenerate the outlines,
 // as must a restored offscreen bitmap, even with no clock updates.
 const names=fs.readFileSync(__dirname+'/../names.js','utf8');
@@ -70,4 +90,49 @@ assert.deepEqual(cacheTest.draw(false),[1,2]);
 assert.deepEqual(cacheTest.draw(false),[1,2]);
 assert.equal(cacheTest.restore(),true);
 assert.deepEqual(cacheTest.draw(false),[2,3]);
-console.log('OK: 15 overlay frames, CSS alignment, WebGL fallback and restored borders');
+// Pan from one surveyed rectangle to the next. The same two suburbs swap
+// visibility without rebuilding their paths or retaining the old survey.
+let queries=0,hits=0,uploads=0;
+const fills=[],texture={};
+class Outline {
+  points=[];
+  lineTo(x,y){this.points.push([x,y])}
+  closePath(){this.closed=true}
+}
+const layer=()=>({resetTransform(){},fillRect(){},setTransform(){},fill(path){fills.push(path)},
+  isPointInPath(path,x,y){
+    hits++;
+    const [[l,t],,[r,b]]=path.points;
+    return x>l&&x<r&&y>t&&y<b;
+  }});
+const catalog={near(lat,lon){
+  queries++;
+  const place=(id,x,measured=false)=>({id,lon:x,lat:1,population:10000-id,measured});
+  return [lon<2?place(1,2,true):place(2,8,true),place(3,2),place(4,8)];
+}};
+const geo={fromDisk:x=>[0,x*1000],outline:({lon:x})=>[[x-2,0],[x+2,0],[x+2,2],[x-2,2]]};
+const coverage=Function('Path2D','layer','CityCatalog','CityGeo',`
+  const MODEL_RADIUS_KM=20000,Carto={xy:(lat,lon)=>[lon/1000,lat/1000]},ease01=x=>Math.min(x,1);
+  ${names.slice(names.indexOf('function urbanGroup('))}
+  return {urbanCoverage,urbanGroup};
+`)(Outline,layer,catalog,geo);
+const gl={activeTexture(){},bindTexture(){},texImage2D(){},texSubImage2D(){},generateMipmap(){uploads++}};
+function pan(tx){
+  coverage.urbanCoverage(gl,texture,{tx,ty:0,scale:512},{districts:true});
+  return coverage.urbanGroup.cache;
+}
+const first=pan(0),survey=first.shapes.get(1);
+assert(survey.path.closed);
+assert.deepEqual(survey.path.points,[[0,0],[.004,0],[.004,.002],[0,.002]]);
+assert.deepEqual([survey.left,survey.top,survey.right,survey.bottom],[0,0,.004,.002]);
+assert.equal(fills[0],survey.path);
+assert.equal(fills[1],first.shapes.get(4).path);
+assert.equal(pan(.001),first);
+assert.deepEqual([queries,hits,uploads,fills.length],[1,1,1,2]);
+const second=pan(.003);
+assert(!second.shapes.has(1));
+for(const id of [3,4])assert.equal(second.shapes.get(id),first.shapes.get(id));
+assert.deepEqual([queries,hits,uploads,fills.length],[2,2,2,4]);
+assert.equal(fills[2],second.shapes.get(2).path);
+assert.equal(fills[3],first.shapes.get(3).path);
+console.log('OK: 15 overlay frames, CSS alignment, WebGL fallback, restored borders and cached urban paths');
