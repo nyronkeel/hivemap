@@ -1254,7 +1254,6 @@ async function loadScene(id,recover){
     };
     const hiveButton=$('[data-mode="hive"]');
     hiveButton.onpointerenter=hiveButton.onfocus=prewarm;
-    if(o.hive&&gpu&&!small)setTimeout(()=>schedule(prewarm),450);
   }
   renderer.setWeather?.(meteo);
   pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);

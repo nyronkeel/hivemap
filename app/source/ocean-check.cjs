@@ -148,6 +148,19 @@ for(const device of [.65,1,1.5])for(const a of [0,.43,2.6,4.7])for(const tilt of
 }
 console.log('OK —',rays,'perspective glass and water depth round trips');
 
+// Reflected horizontal rays must find the forward wall through the
+// centre, at the rim, and while turning across a tangent.
+const wallTravel=Function('r','along','max','sqrt','return '+expression(sea,/float travel=([^;]+);/));
+for(const r of [0,.001,4.6,8.35,9.54,9.55,9.67]){
+  for(let i=0;i<64;i++){
+    const theta=i*Math.PI/32,dx=Math.cos(theta),dy=Math.sin(theta);
+    const distance=wallTravel(r,dx*r,Math.max,Math.sqrt);
+    assert(distance>=0&&Number.isFinite(distance));
+    if(r<=9.55)near(Math.hypot(r+dx*distance,dy*distance),9.55);
+  }
+}
+console.log('OK — reflected rays across the cavern');
+
 // Check the local sea mip footprint against projected neighbouring rays,
 // including the corners of a wide frame and both sides of the screen.
 const ground=read('ground'),shore=read('shore');
@@ -232,6 +245,26 @@ const water=Function('Hive','Carto',[read('scene'),read('flight'),read('ocean'),
   'return {seaSpectrum,seaBands,waterContact,setWaterTap,chartBounds}'].join('\n'))(Hive,Carto);
 const simulate=water.seaSpectrum(),first=simulate(15).slice();
 assert.equal(first.length,64*64*2*4);
+// The two bands share the same slopes but use different height scales.
+// Check the shader's unpacking coefficients against the packed FFT data.
+const waves=read('waves'),district=read('city-draw');
+const unpack=Function('band','vec4','mix','return '+expression(waves,/return \(texel\*255\.-128\.\)\*([^;]+);/));
+for(const layer of [0,1]){
+  const scale=unpack(layer,(...values)=>values,(a,b,t)=>a*(1-t)+b*t);
+  assert.deepEqual(scale,[layer?1/800:1/80,1/320,1/320,1/128]);
+}
+const cycles=Number(expression(district,/vec3\(pos\*([\d.]+)\+bend,0\.\)/));
+const shortCycles=Number(expression(district,/vec2 chop=pos\*([\d.]+)\+/));
+assert(Number.isInteger(cycles)&&cycles>0&&shortCycles===cycles*8);
+const parallax=Function('lift','band','ray','max','return '+expression(district,/float shift=([^;]+);/));
+for(const z of [-1,-.28,-.04,0]){
+  const h={x:.8},ray={z};
+  const shift=parallax(.64,h,ray,Math.max);
+  assert(shift<0&&shift>=-4,'crest must move toward the eye with bounded parallax');
+  near(parallax(.64,{x:-h.x},ray,Math.max),-shift);
+  near(parallax(0,h,ray,Math.max),0);
+}
+console.log('OK — city wave periods, height decoding and grazing parallax');
 let changed=0;
 const next=simulate(15+1/30);
 for(let layer=0;layer<2;layer++){

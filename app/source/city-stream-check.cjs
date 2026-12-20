@@ -135,6 +135,34 @@ async function test(){
   assert.equal(workers,1);
   stream.reset();assert.equal(workers,0);assert.equal(stream.tiles.size,0);
 
+  // Priority follows the lens within the same 3×3 window. The eye job
+  // has already been submitted when a 180° reversal reorders the rest.
+  const place=at(...centres.kyiv);
+  const facing=direction=>({...place,lens:{x:place.x,y:place.y,dx:0,dy:direction/place.span,vc:1,close:1,
+    outside:t=>-direction*(t.y+.5-place.y)-.5}});
+  const base=jobs.length;
+  stream.update(facing(-1));
+  for(let n=0;n<10&&jobs.length===base;n++)await Promise.resolve();
+  assert.equal(jobs.length,base+1);
+  stream.update(facing(1));
+  await next();
+  checkGrid(place);
+  assert.equal(jobs.length-base,9,'no extra worker jobs after changing heading');
+  assert.equal(jobs[base].key,'14/9581/5524');
+  near(jobs[base].focus.y,.5-90/place.span);
+  const order=jobs.slice(base).map(j=>j.key);
+  assert(order.indexOf('14/9581/5525')<=3,'south must be next after the three prefetched tiles');
+  stream.reset();
+  stream.update(facing(1));await next();
+  assert.equal(jobs.at(-8).key,'14/9581/5525');
+  near(jobs.at(-9).focus.y,.5+90/place.span);
+  stream.reset();
+  const approach=facing(1);approach.lens.close=0;
+  stream.update(approach);await next();
+  checkOrder(place,accepted.slice(-9));
+  near(jobs.at(-9).focus.y,.5);
+  stream.reset();
+
   // The 3×3 window straddles four parent tiles. Up to three MVT requests
   // can overlap, but the worker must still receive one job at a time.
   delete ctx.atlasAsset;

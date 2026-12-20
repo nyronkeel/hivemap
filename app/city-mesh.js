@@ -211,12 +211,34 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     part.roof=shape;
     part.cost+=cost;reserved+=cost;detail-=cost;
   }
+  // Spend only spare triangles, after every ordinary roof has its place.
+  // Keep the baked module inside the function transferred to Blob workers.
+  const [plantPoints,plantFaces]=cityMesh.penthouse??=/* glTF penthouse */[[[0,0,0],[1000,0,0],[1000,1000,0],[0,1000,0],[0,0,640],[1000,0,640],[1000,1000,640],[0,1000,640],[560,190,640],[902,190,640],[902,810,640],[560,810,640],[560,190,880],[902,190,880],[902,810,880],[560,810,880],[55,85,1000],[445,85,1000],[445,915,1000],[55,915,1000],[55,85,640],[445,85,640],[445,915,640],[55,915,640]],[[3,0,4,-4.5],[3,4,7,-4.5],[0,1,5,-4.5],[0,5,4,-4.5],[1,2,6,-4.5],[1,6,5,-4.5],[2,3,7,-4.5],[2,7,6,-4.5],[11,8,12,-4.5],[11,12,15,-4.5],[8,9,13,-4.5],[8,13,12,-4.5],[9,10,14,-4.5],[9,14,13,-4.5],[10,11,15,-4.5],[10,15,14,-4.5],[4,5,6,-4.25],[4,6,7,-4.25],[16,17,18,-4.25],[16,18,19,-4.25],[12,13,14,-4.25],[12,14,15,-4.25],[23,20,16,-3.25],[23,16,19,-3.25],[20,21,17,-3.25],[20,17,16,-3.25],[21,22,18,-3.25],[21,18,17,-3.25],[22,23,19,-3.25],[22,19,18,-3.25]]]/* end penthouse */;
+  const extra=plantFaces.length-10;
+  for(const {part} of roofs){
+    if(extra>detail||reserved+extra>budget)break;
+    if(!part.roof?.tower)continue;
+    part.roof.stepped=true;
+    part.cost+=extra;reserved+=extra;detail-=extra;
+  }
   if(reserved>budget)parts.sort((a,b)=>b.priority-a.priority);
   const data=new Float32Array(Math.min(reserved,budget)*3*stride);
   let k=0,roofTag=0;
   function vertex(x,y,z,nx,ny,u,seed,height){
     data[k++]=x;data[k++]=y;data[k++]=z;data[k++]=nx;
     data[k++]=ny;data[k++]=u;data[k++]=seed;data[k++]=height+roofTag;
+  }
+  function mount(model,faces,span,anchor){
+    for(const [i,j,l,finish] of faces){
+      const p=model[i],q=model[j],r=model[l],h=Math.max(p[2],q[2],r[2]);
+      // Recompute normals after scaling. Z is in metres, XY in tile units.
+      const x=(q[1]-p[1])*(r[2]-p[2])-(r[1]-p[1])*(q[2]-p[2]);
+      const y=(r[0]-p[0])*(q[2]-p[2])-(q[0]-p[0])*(r[2]-p[2]);
+      const z=span*((q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]));
+      const n=Math.hypot(x,y,z);
+      for(const t of [p,q,r])
+        vertex(t[0],t[1],t[2],x/n,y/n,h,finish,anchor);
+    }
   }
   const walls=new Map();
   for(const {b,top,base,area,cost,salt,dome,stone,solid,slate,gable,spire,roof,corner,metric:span} of parts){
@@ -278,6 +300,15 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
       if(shape<.43)hip=Math.min(.46,(.27+.54*shape)*(turn?width/depth:depth/width));
     }
     const crown=roof?.plant?(top>39?.37+.24*variation:.13+.12*variation):0;
+    // Rigid roof assemblies share a single DEM sample. Only fully interior
+    // lots are eligible, so the two 12-bit centre coordinates fit exactly
+    // in the otherwise redundant eave height (negative marks an anchor).
+    // The equipment faces carry their own height in the unused bay field.
+    let anchor=0;
+    if(crown){
+      const centre=i=>Math.floor(1024*(quad[0][i]+quad[1][i]+quad[2][i]+quad[3][i]));
+      anchor=-1-centre(0)-4096*centre(1);
+    }
     function pitch(a,b,c,d,material){
       const x=b[0]-a[0],y=b[1]-a[1],length=Math.hypot(x,y);
       const run=Math.abs((c[0]-a[0])*y-(c[1]-a[1])*x)*span/length;
@@ -377,10 +408,27 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
             d=Math.min(4095,twice/Math.sqrt(dx*dx+dy*dy));
           }
           const x=points[i]-ox,y=points[i+1]-oy;
-          vertex(points[i],points[i+1],eaves,x*ux+y*uy,y*ux-x*uy,-1-mask*4096-d,slab,eaves);
+          vertex(points[i],points[i+1],eaves,x*ux+y*uy,y*ux-x*uy,-1-mask*4096-d,slab,anchor||eaves);
         }
       }
-      if(crown){
+      if(roof?.stepped){
+        // Align the unit square to the same axis as the slab. The winding
+        // and starting corner of a footprint may vary between sources.
+        let start=0,best=-Infinity;
+        for(let i=0;i<4;i++){
+          const a=quad[i],b=quad[(i+1)%4],dot=(b[0]-a[0])*ux+(b[1]-a[1])*uy;
+          if(dot>best){best=dot;start=i}
+        }
+        // Bilinear placement keeps the feet strictly on the supporting
+        // convex roof, including slightly skewed surveyed rectangles.
+        const [a,b,c,d]=quad.slice(start).concat(quad.slice(0,start));
+        const model=plantPoints.map(([x,y,z])=>{
+          const u=.5+roof.scale*(x*.001-.5),v=.5+roof.scale*(y*.001-.5);
+          const axis=i=>((1-u)*a[i]+u*b[i])*(1-v)+((1-u)*d[i]+u*c[i])*v;
+          return [axis(0),axis(1),eaves+(top-eaves)*z*.001];
+        });
+        mount(model,plantFaces,span,anchor);
+      }else if(crown){
         // A utility enclosure or recessed upper storey sits on the roof slab.
         // Both use the building's existing height as their upper bound.
         // A convex combination keeps even an off-centre service enclosure
@@ -391,9 +439,9 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         for(let j=0;j<4;j++){
           const a=inset[j],e=inset[(j+1)%4],x=e[0]-a[0],y=e[1]-a[1],n=Math.hypot(x,y);
           for(const [p,z] of [[a,eaves],[e,eaves],[e,top],[a,eaves],[e,top],[a,top]])
-            vertex(p[0],p[1],z,y/n,-x/n,p===a?0:n*span,-4.5,top);
+            vertex(p[0],p[1],z,y/n,-x/n,top,-4.5,anchor);
         }
-        for(const i of [0,1,2,2,3,0])vertex(inset[i][0],inset[i][1],top,0,0,0,-4.5,top);
+        for(const i of [0,1,2,2,3,0])vertex(inset[i][0],inset[i][1],top,0,0,top,-4.5,anchor);
       }
     }
     if(base>0)for(let i=indices.length-1;i>=0;i--){
@@ -422,10 +470,10 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         const wallHeight=gable||roof?eaves:top;
         vertex(x,y,base,nx,ny,0,seed,wallHeight);
         vertex(u,v,base,nx,ny,width,seed,wallHeight);
-        vertex(u,v,eaves,nx,ny,width,seed,wallHeight);
+        vertex(u,v,eaves,nx,ny,width,seed,anchor||wallHeight);
         vertex(x,y,base,nx,ny,0,seed,wallHeight);
-        vertex(u,v,eaves,nx,ny,width,seed,wallHeight);
-        vertex(x,y,eaves,nx,ny,0,seed,wallHeight);
+        vertex(u,v,eaves,nx,ny,width,seed,anchor||wallHeight);
+        vertex(x,y,eaves,nx,ny,0,seed,anchor||wallHeight);
         if(previous!==undefined)k=endVertex;
       }
     }
@@ -467,7 +515,8 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
       if(direction<0)quad.reverse();
       if(first<second)quad.push(quad.shift());
       if(top>=27||(top>=16&&short>15&&rank<.19))
-        return {quad,plant:true,cost:10,rise:top>39?Math.min(3,(top-base)*.1):.85};
+        return {quad,plant:true,tower:top>39&&short>=12,scale:.37+.24*rank,
+          cost:10,rise:top>39?Math.min(3,(top-base)*.1):.85};
       return {quad,hip:Math.min(.46,.5*short/long),cost:4,rise:Math.min(4.5,.32*short,.26*(top-base))};
     }
     // A compact irregular roof needs n faces instead of an n-2 cap.

@@ -213,13 +213,24 @@ function cityStream(accept,discard,heights,detail){
   const ofm='https://tiles.openfreemap.org/planet';
   const versa='https://tiles.versatiles.org/tiles/';
   const aws='https://s3.amazonaws.com/elevation-tiles-prod/terrarium/';
+  // A driver link can stall the entire JS task queue. If the deadline
+  // itself ran late, let already queued network completions drain once.
+  // Keep the extension bounded even if the device remains busy.
+  function networkDeadline(cancel,ms){
+    const due=performance.now()+ms;
+    let timer=setTimeout(()=>{
+      if(performance.now()-due>100)timer=setTimeout(cancel,500);
+      else cancel();
+    },ms);
+    return ()=>clearTimeout(timer);
+  }
   async function remote(url,parent,max=3*1024*1024){
     parent.throwIfAborted();
     const host=new URL(url).origin;
     if(performance.now()<cooldown.get(host))fail('limited');
     const ctrl=new AbortController(),cancel=()=>ctrl.abort();
     parent.addEventListener('abort',cancel,{once:true});
-    const timer=setTimeout(cancel,2400);
+    const stopTimer=networkDeadline(cancel,2400);
     try{
       const r=await fetch(url,{signal:ctrl.signal,credentials:'omit',mode:'cors',
         redirect:'error',referrerPolicy:'strict-origin'});
@@ -253,7 +264,7 @@ function cityStream(accept,discard,heights,detail){
       }
       throw error;
     }finally{
-      clearTimeout(timer);
+      stopTimer();
       parent.removeEventListener('abort',cancel);
     }
   }
@@ -382,7 +393,13 @@ function cityStream(accept,discard,heights,detail){
       // Only the active transfer may need a copy. Cached buffers are
       // shared by the prefetch queue, revisit path and street rasterizer.
       const buffer=cache.get(t.key)===t.buffer?t.buffer.slice(0):t.buffer;
+      const l=anchor.lens;
       const focus=close?.focus||{x:anchor.x-x,y:anchor.y-y};
+      if(!close&&l?.close){
+        // Keep the eye inside the 220 m high-detail building radius.
+        focus.x+=(l.x+90*l.vc*l.dx-anchor.x)*l.close;
+        focus.y+=(l.y+90*l.vc*l.dy-anchor.y)*l.close;
+      }
       const refine=!!close&&t.blocks?.drawRange?.count>188000&&t.lastFocus&&Math.hypot(focus.x-t.lastFocus.x,focus.y-t.lastFocus.y)*anchor.span>145;
       if(!close||refine)t.lastFocus=focus;
       // Revisit a street from either side with the same metre grid. A scale
@@ -511,20 +528,26 @@ function cityStream(accept,discard,heights,detail){
       return large?pixels.slice():pixels;
     }finally{bitmap.close()}
   }
-  async function elevation(key,signal){
+  async function elevation(key,signal,received){
+    // Once the bytes have arrived, a busy bitmap decoder is no longer
+    // a network failure. The parent signal still cancels obsolete tiles.
+    function unpack(data,large=false){
+      received();
+      return unpackDem(data,signal,large);
+    }
     if(CityGeo.seeds.has(key)){
-      try{return await unpackDem(await bytes(key,signal),signal)}
+      try{return await unpack(await bytes(key,signal))}
       catch(error){if(!anchor.online||signal.aborted)throw error}
     }
-    try{return await unpackDem(await remote(aws+key+'.png',signal,512*1024),signal)}
+    try{return await unpack(await remote(aws+key+'.png',signal,512*1024))}
     catch{
       signal.throwIfAborted();
-      return unpackDem(await remote(versa+'elevation-raster/'+key,signal,1536*1024),signal,true);
+      return unpack(await remote(versa+'elevation-raster/'+key,signal,1536*1024),true);
     }
   }
   async function load(t,vector){
     const ctrl=t.ctrl=new AbortController(),signal=ctrl.signal;
-    const timer=setTimeout(()=>ctrl.abort('timeout'),vector?10500:9500);
+    const stopTimer=networkDeadline(()=>ctrl.abort('timeout'),vector?10500:9500);
     const current=()=>t.ctrl===ctrl&&(vector?tiles:dem).get(t.key)===t;
     try{
       // The camera needs the same shore mask on either side of a pack
@@ -544,7 +567,7 @@ function cityStream(accept,discard,heights,detail){
         t.buffer=data||new ArrayBuffer(0);
       }else{
         if(!data){
-          data=await elevation(t.key,signal);
+          data=await elevation(t.key,signal,stopTimer);
           signal.throwIfAborted();
           if(!current())return;
           keep(t.key,data);
@@ -572,7 +595,7 @@ function cityStream(accept,discard,heights,detail){
       if(closeRequest?.t===t)closeRequest=null;
       dirty=true;
     }finally{
-      clearTimeout(timer);
+      stopTimer();
       if(current()){
         t.ctrl=null;
         // A cache hit is synchronous. Drain these in a microtask so that
@@ -581,11 +604,31 @@ function cityStream(accept,discard,heights,detail){
       }
     }
   }
+  // Keep the 3×3 resident window and the network budget unchanged. Within
+  // it prefer the eye, the visible road ahead, then the sides of the lens.
+  // A turn only reorders waiting work: never restart a download or worker.
+  function prioritize(f){
+    const l=f.lens;
+    for(const t of queue){
+      let priority=(t.x+.5-f.x)**2+(t.y+.5-f.y)**2;
+      if(l?.close&&l.vc>.01){
+        const x=t.x+.5-l.x,y=t.y+.5-l.y;
+        const lead=.88*f.span*l.vc;
+        const forward=(x-l.dx*lead)**2+(y-l.dy*lead)**2;
+        const behind=Math.max(0,l.outside?.(t)??0);
+        const eye=Math.abs(x)<=.5&&Math.abs(y)<=.5;
+        priority+=l.close*Math.min(1,l.vc*2)*((eye?-1:forward+behind*6)-priority);
+      }
+      t.priority=priority;
+    }
+    queue.sort((a,b)=>a.priority-b.priority);
+  }
   function update(f){
     if(grid&&!!anchor.online!==!!f.online)reset();
     anchor=f;
     const key=[f.left,f.top].join(':');
     if(grid===key){
+      if(queue.length>1&&f.lens)prioritize(f);
       // Spread an invisible approach over the existing camera frames.
       // Finish synchronously if the lens reaches it sooner than expected.
       if(pendingHeights.length){
@@ -610,6 +653,8 @@ function cityStream(accept,discard,heights,detail){
     for(let x=f.left;x<f.left+3;x++)for(let y=f.top;y<f.top+3;y++){
       const i=(x+16384)%16384,k='14/'+i+'/'+y,parent='12/'+(i>>2)+'/'+(y>>2);
       if(f.online||CityGeo.seeds.has(parent))parents.add(parent);
+      // stitch() needs the centre parent before it can expose any heights.
+      if(x===f.left+1&&y===f.top+1&&parents.has(parent)&&!dem.has(parent))dem.set(parent,{key:parent});
       let t=tiles.get(k);
       if(!t){
         const slot=slots.values().next().value;slots.delete(slot);
@@ -618,8 +663,9 @@ function cityStream(accept,discard,heights,detail){
       if(!t.relief&&(!parents.has(parent)||dem.get(parent)?.error))pendingHeights.push(t);
       if(!t.born&&!t.error&&t!==active)wanted.push(t);
     }
-    queue=wanted.sort((a,b)=>Math.hypot(a.x+.5-f.x,a.y+.5-f.y)-Math.hypot(b.x+.5-f.x,b.y+.5-f.y));
+    queue=wanted;prioritize(f);
     for(const [k,t] of dem)if(!parents.has(k)){t.ctrl?.abort();dem.delete(k)}
+    for(const t of queue)if(parents.has(t.parent)&&!dem.has(t.parent))dem.set(t.parent,{key:t.parent});
     for(const k of parents)if(!dem.has(k))dem.set(k,{key:k});
     // Panning across a cached parent must not briefly flatten the terrain.
     // Publish a carried-over window before returning to the WebGL pass.

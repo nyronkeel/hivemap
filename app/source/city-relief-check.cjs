@@ -68,7 +68,7 @@ for(const key of ['kx','ky','bend']){
 }
 const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';return THREE')();
 const triangle=new THREE.BufferGeometry(),materials=new Map(),draws=new Map();
-let accept,discard,terrain,ranges;
+let accept,discard,terrain,ranges,viewLens;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
 const chunks=new Set(),neighbors=new Map(),diagonals=new Map(),banks=new Map();
@@ -145,7 +145,7 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   dirty:false,requestAnimationFrame:()=>{},ease01:t=>{t=clamp(t,0,1);return t*t*(3-2*t)},RAD:Math.PI/180,clamp,
   cityStream:(_accept,_discard,heights,detail)=>({
     tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
-    update(f){windowTop=f.top;accept=_accept;discard=_discard;terrain=heights;updates++;if(!upload)heights(pixels)},
+    update(f){windowTop=f.top;viewLens=f.lens;accept=_accept;discard=_discard;terrain=heights;updates++;if(!upload)heights(pixels)},
     refine(x,y,width){
       stale=()=>detail({x,y,span:1000,width},pixels,null);
       return true;
@@ -249,8 +249,12 @@ async function test(){
     now+=40;draw();
   };
   pose.flight.D=25/2e7;
+  const overheadPatch=stale;
+  lensHeight(3);assert.notEqual(stale,overheadPatch);
   const small=stale;
-  for(const height of [3,4.99,5.01,6.2]){lensHeight(height);assert.equal(stale,small)}
+  stale();draw();
+  assert(Math.abs(inset[1]-pose.flight.oy+.02156)<.00008,'street patch must face north');
+  for(const height of [4.99,5.01,6.2]){lensHeight(height);assert.equal(stale,small)}
   lensHeight(6.26);assert.notEqual(stale,small);
   stale();draw();assert.equal(inset[2],1000/194);assert.equal(inset[3],1);
   assert(Math.abs(inset[2]*insetScale-1000/88)<1e-6);
@@ -261,7 +265,31 @@ async function test(){
   assert(Math.abs(inset[2]*insetScale-1000/88)<1e-6);
   lensHeight(3);assert.notEqual(stale,broad);
   stale();draw();assert.equal(inset[2],1000/88);assert.equal(inset[3],1);
+  // A 32 m camera looking along the streets needs sharp paint ahead.
+  // Test a half-turn, a rotated local projection and a return to nadir.
+  lensHeight(32);stale();draw();now+=500;draw();
+  const forward=(x,y)=>{
+    assert(Math.abs((inset[0]-pose.flight.ox)*1000-x)<.2);
+    assert(Math.abs((inset[1]-pose.flight.oy)*1000-y)<.2);
+  };
+  forward(0,-84.39);
+  const held=stale;
+  pose.a=.03;draw();assert.equal(stale,held,'a small turn should not trigger a raster job');
+  pose.a=Math.PI;draw();stale();draw();forward(0,84.39);
+  pose.flight.m=[0,-1000,1000,0];draw();stale();draw();forward(-84.39,0);
+  pose.flight.street.tilt=Math.PI/2;draw();stale();draw();forward(0,0);
+  pose.a=0;pose.flight.m=[1000,0,0,1000];
   delete pose.flight.street;
+  const saved={...pose.flight};
+  pose.s=Math.sin(4*Math.PI/180);pose.c=Math.cos(4*Math.PI/180);
+  Object.assign(pose.flight,{D:32/pose.s/2e7,alt:32/2e7,scale:42000});
+  draw();stale();now+=500;draw();forward(0,-84.39);
+  assert.equal(inset[3],1,'a long horizontal orbit must retain sharp street paint');
+  const acrossRow=stale;
+  pose.flight.top++;pose.flight.oy--;draw();
+  assert.equal(stale,acrossRow,'rebase the inset when the eye remains on a retained tile');
+  assert.equal(inset[3],1);forward(0,-84.39);
+  pose.s=1;pose.c=0;Object.assign(pose.flight,saved);
   // Two metres across a tile border is inside the normal dead band,
   // but the new street patch must come from the other source now.
   pose.flight.D=44/2e7;pose.flight.span=1000.05;pose.flight.ox=1.9999999;draw();stale();now+=500;draw();
@@ -366,6 +394,14 @@ async function test(){
   now+=165;draw();assert(!covers());assert.equal(weather[3],.5);assert.equal(weather[0],.325);
   now+=165;draw();assert(covers());assert.equal(weather[3],1);assert.equal(weather[0],.2);
   assert(draws.get('district-sky').has(triangle));
+  // A missing tile behind a horizontal camera cannot contribute even
+  // through the .32 tile feather. Turning around must reveal the world.
+  const rear=creation.tiles.get('14/1/2');
+  rear.born=0;draw();
+  assert(viewLens.outside(rear)>.48&&covers());
+  pose.a=Math.PI;draw();
+  assert(viewLens.outside(rear)<0&&!covers());
+  pose.a=0;rear.born=1;
   const grid=[...draws.get('districts')].find(g=>g.attributes.pos.itemSize===2);
   assert.equal(grid.index.count,64*64*6);
   grid.addEventListener('dispose',()=>released++);
@@ -460,8 +496,10 @@ async function test(){
   grouped(4);
   assert.deepEqual(ranges,[[0,step],[step*2,step],[step*4,3]]);
   grouped(16);
-  assert.equal(ranges,null,'limit separate draws on drivers without multi-draw');
-  assert(draws.get('districts').has(groupedTile.blocks));
+  assert.equal(ranges.length,8,'limit separate draws on drivers without multi-draw');
+  assert(!draws.get('districts').has(groupedTile.blocks));
+  assert.equal(ranges.reduce((n,r)=>n+r[1],0),9*step+3,'keep seven gaps without losing the partial group');
+  for(let i=0;i<=16;i+=2)assert(ranges.some(([a,n])=>a<=i*step&&a+n>=i*step+(i===16?3:step)));
   discard(groupedTile);creation.tiles.set('14/1/1',tile);
   pose.flight.ox=pose.flight.x=1.003;
   tile.props=new Float32Array([.003,.5,0,.4,.004,.499,0,2.1]);

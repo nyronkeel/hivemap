@@ -7,7 +7,7 @@ const check={
   begin(name){
     return {shader(stage,input){
       const variants=[input];
-      if(['earth','flight','ground'].includes(name))
+      if(['earth','flight','detail','ground'].includes(name))
         variants.push(input.replace('#version 300 es','#version 300 es\n#define LINEAR_GRID'));
       for(const source of variants){
         const r=spawnSync('glslangValidator',['--stdin','-S',stage],{input:source,encoding:'utf8'});
@@ -21,7 +21,10 @@ const check={
 const gl={getExtension:()=>null,getParameter:()=>2048,VERTEX_SHADER:'vert',FRAGMENT_SHADER:'frag'};
 Function('gl','batch',read('antialias')+';antialiasProgram(gl,batch)')(gl,check);
 Function('gl','batch',read('optics')+';const o=batch.begin("optics");o.shader(gl.VERTEX_SHADER,opticsVertex);o.shader(gl.FRAGMENT_SHADER,opticsFragment)')(gl,check);
-const earth=read('surface').split('  function readHive()')[0]+'}';
+const earth=read('surface').split('  function readHive()')[0]+`
+  for(const name of ['flight','detail','ground'])terrainProgram(shaders,name);
+  vesselProgram(gl,shaders);
+}`;
 const run=Function('Hive','gl','batch',[
   'const OUTER_RATIO=123/448,createShaderBatch=()=>batch,THREE={},mapContext=()=>gl;',
   ...['scene','glacier','atmosphere','skyvolume','cavern','waves','marine','materials','shore','ground','meadow','street-props','city-draw','optics','ocean','basins','shells','mist'].map(read),

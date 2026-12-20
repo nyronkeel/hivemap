@@ -43,8 +43,9 @@ class OffscreenCanvas{
   drawImage(){}
   getImageData(){return {data:new Uint8Array(256*256*4)}}
 }
+let delayMs=0;
 const ctx=vm.createContext({
-  fetch,Worker,OffscreenCanvas,performance,AbortController,AbortSignal,URL,Blob,atob,dirty:false,
+  fetch,Worker,OffscreenCanvas,performance:{now:()=>performance.now()+delayMs},AbortController,AbortSignal,URL,Blob,atob,dirty:false,
   setTimeout:fakeClock,clearTimeout:t=>timers.delete(t),console,location:{protocol:'https:'},
   decodeCity(){},cityWorker(){},cityMesh(){},
   async createImageBitmap(){return {width:256,height:256,close(){}}}
@@ -103,6 +104,15 @@ async function test(){
   await load(c);
   assert.equal(network.length-first,13);assert.equal(stream.issue(),'missing');
   assert([...stream.tiles.values()].every(t=>t.born));assert(stream.demReady());assert(stream.demFailed());
+  stream.reset();idle();
+  // Emulate a blocking driver with elevation responses already queued.
+  stream.update(c);await settle();
+  const late=[...timers].find(t=>t.delay===9500);assert(late);
+  delayMs+=12000;
+  timers.delete(late);late.fn();
+  assert([...timers].some(t=>t.delay===500));
+  await round();await load(c);
+  assert(!stream.issue()&&!stream.demFailed());
   stream.reset();idle();
   // Timeouts must not block the rest of the queue.
   stream.update(c);await settle();

@@ -4,7 +4,7 @@
 const shoreGLSL=`
   uniform highp sampler2DArray seaMap;
   vec4 seaBand(vec2 uv,float band){
-    return (textureLod(seaMap,vec3(uv,band),0.)*255.-128.)*vec4(.0125,.003125,.003125,.0078125);
+    return decodeSea(textureLod(seaMap,vec3(uv,band),0.),band);
   }
   // Signed metres from the shore, positive offshore. Carry the breaker
   // toward the same contour that cuts the water, regardless of camera yaw.
@@ -47,7 +47,10 @@ const shoreGLSL=`
     float lace=textureLod(ridgeMap,uv*116.+flow+.031*bar,max(0.,log2(15.*pixel))).r;
     float spray=textureLod(ridgeMap,uv.yx*527.-flow*4.,max(0.,log2(66.*pixel))).r;
     float froth=.62*lace+.38*spray;
-    float front=lip*smoothstep(.09,.48,froth+.16)+trail*smoothstep(.34,.72,froth);
+    // Break the leading edge into tongues and leave perforated lace
+    // behind it, using the same two filtered samples as the rock spray.
+    float tongue=1.-smoothstep(.006,.045+blur,abs(phase+.12*(froth-.48)));
+    float front=(.56*lip+.72*tongue)*smoothstep(.10,.51,froth+.13)+trail*smoothstep(.32,.68,froth);
     float runup=1.-smoothstep(0.,aa+2.7+lace*3.,abs(waterline));
     float foam=(front+.92*runup*smoothstep(.12,.58,froth))*
       smoothstep(-aa,aa,waterline)/(1.+4.*blur);
@@ -157,24 +160,27 @@ const shoreGLSL=`
     vec4 tap=waterImpact(ray.xy*distanceM,pixel);
     float incidence=smoothstep(.018,.19,-ray.z);
     float compression=sat(fold*.74+.39*crest);
-    vec2 tilt=slope*strength*mix(.19,1.,incidence)-tap.xy*.45;
+    vec2 tilt=slope*strength*mix(.45,1.,incidence)-tap.xy*.45;
     vec3 n=normalize(vec3(-tilt,1.-.38*compression*strength));
     vec3 reflection=reflect(ray,n);
-    float fresnel=.026+.91*pow(1.-sat(dot(-ray,n)),5.);
-    fresnel=mix(fresnel,.035+.58*pow(1.-sat(-ray.z),4.),.52*rough);
-    vec3 sky=mix(vec3(.79,.89,.95),vec3(.066,.25,.49),1.-exp(-3.9*abs(reflection.z)));
-    float beam=sat(dot(reflection,sunDir));
-    float facets=smoothstep(.035,2.,pixel);
-    float flash=mix(2.8,.33,facets)*pow(beam,mix(780.,92.,facets));
-    sky+=swell.z*smoothstep(-.01,.1,sunDir.z)*vec3(1.,.86,.64)*(.32*pow(beam,32.)+flash);
     vec3 bed=mix(vec3(.008,.127,.195),vec3(.028,.434,.45),shallow);
     bed=mix(bed,base,.27)+vec3(.024,.121,.133)*(crest*.55+.21*fold+.19*grain)*strength;
     bed+=vec3(.043,.21,.19)*shallow*(compression*compression*strength+tap.w);
-    float breaking=smoothstep(.61,.97,(compression+.35*shallow+.82*grain)*strength);
+    float breaking=smoothstep(.44,.84,(compression+.28*shallow+.71*grain)*strength);
     float through=sat(dot(ray,sunDir))*(1.-sat(dot(n,-ray)));
-    bed+=vec3(.008,.175,.139)*through*compression*strength;
+    bed+=vec3(.013,.23,.184)*(.14+.86*through)*compression*strength;
     float foam=sat(breaking*swell.w*(.76+.22*shallow)+tap.z);
-    vec3 surface=mix(mix(bed,sky,fresnel),vec3(.81,.93,.95),foam);
+    vec3 surface=seaReflection(bed,ray,n,reflection,sunDir,material.x,rough);
+    surface=mix(surface,vec3(.81,.93,.95),foam);
+    // At boat height the last water pixel can be only a few kilometres
+    // away. Meet the sky's horizon colour before atmospheric fog sets in.
+    // Leave nearby facets, boat reflections and wakes at full contrast.
+    if(pixel>25.&&abs(ray.z)<.017){
+      float edge=(1.-smoothstep(.0,.017,abs(ray.z)))*smoothstep(25.,210.,pixel);
+      float beam=max(0.,dot(ray,eyeSun));
+      vec3 horizon=vec3(.76,.863,.92)+vec3(.21,.125,.061)*pow(beam,6.);
+      surface=mix(surface,horizon,edge*smoothstep(-.19,.25,sunDir.z));
+    }
     return vesselWake(surface,ray.xy*(distanceM+offsetM),pixel,reflection);
   }
 `;

@@ -224,7 +224,61 @@
   </dialog>
   <div id="tip" role="tooltip" hidden></div>
   <div id="message" role="status" hidden></div>
-  <div id="loading" role="status"><div class="spinner"></div><span>Loading map…</span></div>
+  <div id="loading" role="status" aria-atomic="true">
+    <div class="loadingWorld" aria-hidden="true">
+      <svg viewBox="0 0 440 300" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="hmRim" x1="0" x2=".82" y1=".15" y2="1">
+            <stop stop-color="#f0ffff"/><stop offset=".45" stop-color="#63d6ff"/>
+            <stop offset=".8" stop-color="#278fc9"/><stop offset="1" stop-color="#9ceaff"/>
+          </linearGradient>
+          <linearGradient id="hmIce" x1="0" x2="1" y1="0" y2="0">
+            <stop stop-color="#24759c"/><stop offset=".28" stop-color="#13557f"/>
+            <stop offset=".5" stop-color="#319aca"/><stop offset=".501" stop-color="#164469"/>
+            <stop offset=".85" stop-color="#092b50"/><stop offset="1" stop-color="#176082"/>
+          </linearGradient>
+          <radialGradient id="hmSea" cy=".35" r=".73">
+            <stop stop-color="#248fab"/><stop offset=".66" stop-color="#09527e"/><stop offset="1" stop-color="#0b2d53"/>
+          </radialGradient>
+          <radialGradient id="hmGlass" gradientUnits="userSpaceOnUse" cx="220" cy="192" r="151">
+            <stop stop-color="#158aaa" stop-opacity=".14"/><stop offset=".69" stop-color="#148bcd" stop-opacity=".08"/>
+            <stop offset=".95" stop-color="#44bdfe" stop-opacity=".26"/><stop offset="1" stop-color="#97ecff" stop-opacity=".57"/>
+          </radialGradient>
+          <pattern id="hmCells" patternUnits="userSpaceOnUse" width="32" height="21" x="12" y="3">
+            <path d="M0 3.5 16 0l16 3.5v7L16 14 0 10.5Zm16 10.5v7" stroke="#9fefff" stroke-width=".8" opacity=".56"/>
+          </pattern>
+          <path id="hmStar" d="M0-5 1-1 5 0 1 1 0 5-1 1-5 0-1-1Z" fill="#c6f5ff"/>
+          <path id="hmBase" d="m220 134 151 29v58l-151 29-151-29v-58Z"/>
+        </defs>
+        <g stroke="#bfeeff" stroke-linecap="round">
+          <path d="M26 148h.1M38 207h.1M76 90h.1M94 41h.1M114 53h.1M168 22h.1M248 17h.1M284 40h.1M320 27h.1M368 85h.1M390 78h.1M421 174h.1M387 227h.1M54 248h.1M336 265h.1M124 277h.1" opacity=".52" stroke-width="1.7"/>
+          <path d="M39 98h.1M145 39h.1M206 14h.1M310 59h.1M391 144h.1M404 102h.1M45 181h.1M383 252h.1M111 254h.1" stroke-width="2.4"/>
+        </g>
+        <use href="#hmStar" x="64" y="124"/><use href="#hmStar" x="347" y="58"/><use href="#hmStar" x="406" y="201" opacity=".72"/>
+        <g stroke-linejoin="round">
+          <path d="m69 221 151 29 151-29v22l-151 31-151-31Z" fill="url(#hmIce)" stroke="#389fc6"/>
+          <path d="m69 228 151 29 151-29M69 238l151 30 151-30M220 250v24" stroke="#91eaff" opacity=".41"/>
+          <use href="#hmBase" fill="#0b3557" stroke="url(#hmRim)" stroke-width="1.5"/>
+          <use href="#hmBase" fill="url(#hmCells)"/>
+        </g>
+        <path d="M70 192a150 150 0 0 1 300 0" fill="url(#hmGlass)" stroke="url(#hmRim)" stroke-width="1.7"/>
+        <g stroke="#86d8ff" stroke-width=".9" opacity=".26">
+          <path d="M102 164C116 37 324 37 338 164M70 192C89 80 351 80 370 192M143 153C150 5 290 5 297 153"/>
+          <path d="M92 114c40-47 216-47 256 0M78 144c46-50 237-50 284 0" stroke-dasharray="2 5"/>
+        </g>
+        <path d="M92 134q25-58 91-78q-55 23-76 74Z" fill="#aff7ff" opacity=".12"/>
+        <path d="M113 100q18-24 47-36m9-4 9-3" stroke="#d7faff" stroke-width="3" stroke-linecap="round" opacity=".82"/>
+        <ellipse cx="220" cy="192" rx="150" ry="46" fill="url(#hmSea)" stroke="#7ee5ff" stroke-width="1.2"/>
+        <path fill="url(#hmRim)" d="M89 190l13-11 20-3 15-8 23-1 7 4 17 2 9 6-7 6-16 2-7 5-12-2-4 5 7 4-9 1-8-7-17-1-9-5-9 4ZM157 199l22 1 12 5 13 4-4 5-15 2-14 9-9-2 2-9-12-6ZM180 161l19-4 18 2-5 5-17 4-10-2ZM214 183l8-7 12 1 7-5 32-2 5-4 18 4 20 1 22 10-19 2-7 9-14 2 3 6-9 1-9-10-10 4-5 5-8-10-16-2-6-5-14 2ZM205 192l12-5 18 1 9 5 13 2-11 9-3 8-12 5-5-3-3-10-16-3-6-5ZM292 207l16-4 13 5 2 6-15-1-10 4-11-3ZM202 174l10-3 3 5-10 2ZM280 202l8 1 7 3-13-1Z"/>
+        <ellipse cx="220" cy="192" rx="150" ry="46" fill="url(#hmCells)" opacity=".74"/>
+        <path d="M70 192a150 46 0 0 0 300 0" stroke="#bafcff" stroke-width="2"/>
+        <ellipse cx="220" cy="132" rx="112" ry="28" stroke="#ffdda0" opacity=".55" stroke-dasharray="2 4"/>
+      </svg>
+      <div class="loadingSun"></div><div class="loadingMoon"></div>
+    </div>
+    <strong aria-hidden="true">HIVE MAP</strong>
+    <span>Loading map…</span>
+  </div>
   <div id="cityCredit" hidden>
     <span id="cityState" role="status"></span><button id="cityRetry" hidden>Retry</button>
     <a target="_blank" rel="noopener" href="https://openfreemap.org/">OpenFreeMap</a> ·
