@@ -213,13 +213,24 @@ function cityStream(accept,discard,heights,detail){
   const ofm='https://tiles.openfreemap.org/planet';
   const versa='https://tiles.versatiles.org/tiles/';
   const aws='https://s3.amazonaws.com/elevation-tiles-prod/terrarium/';
+  // A driver link can stall the entire JS task queue. If the deadline
+  // itself ran late, let already queued network completions drain once.
+  // Keep the extension bounded even if the device remains busy.
+  function networkDeadline(cancel,ms){
+    const due=performance.now()+ms;
+    let timer=setTimeout(()=>{
+      if(performance.now()-due>100)timer=setTimeout(cancel,500);
+      else cancel();
+    },ms);
+    return ()=>clearTimeout(timer);
+  }
   async function remote(url,parent,max=3*1024*1024){
     parent.throwIfAborted();
     const host=new URL(url).origin;
     if(performance.now()<cooldown.get(host))fail('limited');
     const ctrl=new AbortController(),cancel=()=>ctrl.abort();
     parent.addEventListener('abort',cancel,{once:true});
-    const timer=setTimeout(cancel,2400);
+    const stopTimer=networkDeadline(cancel,2400);
     try{
       const r=await fetch(url,{signal:ctrl.signal,credentials:'omit',mode:'cors',
         redirect:'error',referrerPolicy:'strict-origin'});
@@ -253,7 +264,7 @@ function cityStream(accept,discard,heights,detail){
       }
       throw error;
     }finally{
-      clearTimeout(timer);
+      stopTimer();
       parent.removeEventListener('abort',cancel);
     }
   }
@@ -517,20 +528,26 @@ function cityStream(accept,discard,heights,detail){
       return large?pixels.slice():pixels;
     }finally{bitmap.close()}
   }
-  async function elevation(key,signal){
+  async function elevation(key,signal,received){
+    // Once the bytes have arrived, a busy bitmap decoder is no longer
+    // a network failure. The parent signal still cancels obsolete tiles.
+    function unpack(data,large=false){
+      received();
+      return unpackDem(data,signal,large);
+    }
     if(CityGeo.seeds.has(key)){
-      try{return await unpackDem(await bytes(key,signal),signal)}
+      try{return await unpack(await bytes(key,signal))}
       catch(error){if(!anchor.online||signal.aborted)throw error}
     }
-    try{return await unpackDem(await remote(aws+key+'.png',signal,512*1024),signal)}
+    try{return await unpack(await remote(aws+key+'.png',signal,512*1024))}
     catch{
       signal.throwIfAborted();
-      return unpackDem(await remote(versa+'elevation-raster/'+key,signal,1536*1024),signal,true);
+      return unpack(await remote(versa+'elevation-raster/'+key,signal,1536*1024),true);
     }
   }
   async function load(t,vector){
     const ctrl=t.ctrl=new AbortController(),signal=ctrl.signal;
-    const timer=setTimeout(()=>ctrl.abort('timeout'),vector?10500:9500);
+    const stopTimer=networkDeadline(()=>ctrl.abort('timeout'),vector?10500:9500);
     const current=()=>t.ctrl===ctrl&&(vector?tiles:dem).get(t.key)===t;
     try{
       // The camera needs the same shore mask on either side of a pack
@@ -550,7 +567,7 @@ function cityStream(accept,discard,heights,detail){
         t.buffer=data||new ArrayBuffer(0);
       }else{
         if(!data){
-          data=await elevation(t.key,signal);
+          data=await elevation(t.key,signal,stopTimer);
           signal.throwIfAborted();
           if(!current())return;
           keep(t.key,data);
@@ -578,7 +595,7 @@ function cityStream(accept,discard,heights,detail){
       if(closeRequest?.t===t)closeRequest=null;
       dirty=true;
     }finally{
-      clearTimeout(timer);
+      stopTimer();
       if(current()){
         t.ctrl=null;
         // A cache hit is synchronous. Drain these in a microtask so that
