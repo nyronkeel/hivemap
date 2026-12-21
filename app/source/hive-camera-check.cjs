@@ -71,34 +71,29 @@ for(const [w,h] of [[960,600],[375,667]]){
     Object.assign(gate.cam,{zoom:1,tx:0,ty:0});
     Object.assign(gate.goal,gate.cam,{zoom:.067});
     for(let i=0;i<100&&gate.cameraMoving();i++)gate.advanceCamera(1/60);
-    assert.equal(gate.cam.zoom,.84);
-    assert(!gate.cameraMoving(),'waiting on rock must not animate a stationary camera');
-    pending=false;assert(gate.cameraMoving(),'loaded rock should wake the camera');
-    pending=true;gate.zoom(.10/gate.goal.zoom,null,null,true);near(gate.goal.zoom,.10);
-    gate.zoom(1.05);assert(gate.goal.zoom>.84,'reverse input was swallowed');
-    gate.goal.zoom=.067;
+    near(gate.cam.zoom,.067);
+    assert(!gate.cameraMoving(),'zoom must finish while the hive is loading');
+    gate.zoom(.10/gate.goal.zoom,null,null,true);near(gate.goal.zoom,.10);
+    gate.zoom(1.05);near(gate.goal.zoom,.105);
     gate.stage.onpointerdown({pointerId:1,clientX:12,clientY:120});
     gate.stage.onpointermove({pointerId:1,clientX:60,clientY:120});
-    near(gate.goal.zoom,.84);
-    // Context recovery while visiting a distant cell parks at the home rim.
+    near(gate.goal.zoom,.105);
     const side=create(w,h,reduced,{hivePending:()=>pending});
     Object.assign(side.cam,{tx:0,ty:0,zoom:.84});
     Object.assign(side.goal,{tx:7,ty:-6,zoom:.26});
     side.advanceCamera(1/60);
-    near(offset(side.cam),0);
-    assert(!side.cameraMoving(),'a deferred lateral destination cannot keep drawing');
+    assert(offset(side.cam)>0&&side.cam.zoom<.84,'lateral travel must not wait on rock');
+    for(let i=0;i<180&&side.cameraMoving();i++)side.advanceCamera(1/60);
+    near(side.cam.tx,7);near(side.cam.ty,-6);near(side.cam.zoom,.26);
     pending=false;
-    assert(side.cameraMoving());
-    side.advanceCamera(1/60);
-    assert(offset(side.cam)>0&&side.cam.zoom<.84,'resume lateral travel after loading');
+    assert(!side.cameraMoving(),'the arriving rock must not change the pose');
     pending=true;
-    Object.assign(side.cam,{tx:0,ty:0,zoom:.84});
     side.moveByKey(1,0);
-    near(side.goal.zoom,.84);
-    assert(offset(side.goal)>0&&offset(side.goal)<2,'keyboard pan starts at the displayed pose');
+    near(side.goal.zoom,.26);
+    assert(side.goal.tx!==side.cam.tx||side.goal.ty!==side.cam.ty);
     const fingers=create(w,h,reduced,{hivePending:()=>pending});
     Object.assign(fingers.cam,{tx:0,ty:0,zoom:.84,yaw:0,tilt:40});
-    Object.assign(fingers.goal,fingers.cam,{zoom:.067});
+    Object.assign(fingers.goal,fingers.cam);
     const touch=(pointerId,clientX,clientY)=>({pointerId,clientX,clientY});
     fingers.stage.onpointerdown(touch(1,60,130));
     fingers.stage.onpointerdown(touch(2,260,130));
@@ -179,6 +174,38 @@ for(const [w,h] of [[960,600],[375,667]]){
     if(burst.cam.zoom>=.84)assert(Math.abs(burst.cam.yaw-burst.goal.yaw)<24);
   }
   assert(!burst.cameraMoving());
+  // The compass and absolute presets must not replay old rotations.
+  for(const turns of [-300,300])for(const zoom of [.067,1,18,limit]){
+    const trip=create(w,h,false);
+    const start={tx:.323,ty:-.136,zoom:limit,tilt:4,yaw:turns*360+21};
+    Object.assign(trip.cam,start);
+    Object.assign(trip.goal,{zoom,tx:zoom===limit?-.22:0,ty:0,tilt:zoom===limit?4:54,yaw:0});
+    let swept=0;
+    for(let i=0;i<800&&trip.cameraMoving();i++){
+      const previous={...trip.cam};
+      trip.advanceCamera(1/60);
+      swept+=Math.abs(previous.yaw-trip.cam.yaw);
+      if(previous.zoom>(zoom<=1?3:100)&&previous.tx===start.tx){
+        near(trip.cam.tx,start.tx);near(trip.cam.ty,start.ty);
+        near(trip.cam.yaw,start.yaw);
+        assert(trip.cam.zoom<previous.zoom);
+      }
+    }
+    assert(!trip.cameraMoving(),'flight did not settle');
+    near(swept,21);near(trip.cam.yaw,turns*360);
+    near(trip.cam.zoom,zoom);
+  }
+  const pole=create(w,h,false);
+  Object.assign(pole.cam,{tx:0,ty:0,zoom:limit,yaw:-360*300+110,tilt:4});
+  Object.assign(pole.goal,{tx:0,ty:0,zoom:.067,yaw:0,tilt:54});
+  pole.advanceCamera(1/30);
+  assert(pole.cam.zoom<limit);
+  near(pole.cam.tilt,4);near(pole.cam.yaw,-360*300+110);
+  const mid={...pole.cam};
+  pole.stage.onpointerdown({button:0,pointerId:1,clientX:40,clientY:120});
+  pole.stage.onpointermove({pointerId:1,clientX:90,clientY:120});
+  assert.equal(pole.goal.zoom,mid.zoom,'grab the visible map during lift-off');
+  near(pole.goal.yaw,mid.yaw);
   const cross=create(w,h,false);
   Object.assign(cross.cam,{tx:0,ty:0,tilt:5,yaw:0,zoom:33554432});
   Object.assign(cross.goal,cross.cam,{tx:1,yaw:150});

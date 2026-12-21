@@ -21,7 +21,7 @@ const check={
 const gl={getExtension:()=>null,getParameter:()=>2048,VERTEX_SHADER:'vert',FRAGMENT_SHADER:'frag'};
 Function('gl','batch',read('antialias')+';antialiasProgram(gl,batch)')(gl,check);
 Function('gl','batch',read('optics')+';const o=batch.begin("optics");o.shader(gl.VERTEX_SHADER,opticsVertex);o.shader(gl.FRAGMENT_SHADER,opticsFragment)')(gl,check);
-const earth=read('surface').split('  function readHive()')[0]+`
+const earth=read('surface').split('  const small=compact||')[0]+`
   for(const name of ['flight','detail','ground'])terrainProgram(shaders,name);
   vesselProgram(gl,shaders);
 }`;

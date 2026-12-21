@@ -161,6 +161,63 @@ function oval(ctx,x,y,r,s,style,line=1,start=0,end=TAU){
 // on a unit sphere. Its lower boundary also includes the near icy shore.
 // Apply the same depth divide to the sky grid, orbital paths and bases.
 const arcSamples=Array.from({length:128},(_,i)=>[Math.cos(TAU*i/128),Math.sin(TAU*i/128)]);
+// Render the pending neighbours in the same camera as the glass. The
+// geometry uses the actual shared divides, even at a three-way junction.
+// Clip in homogeneous coordinates before projecting a face past the eye.
+function drawLoadingCells(ctx,v,alpha,phase){
+  if(alpha<=0)return;
+  const [ox,oy,k,target]=Hive.lens(v),r=v.r;
+  const ca=Math.cos(v.a),sa=Math.sin(v.a);
+  const visible=Hive.frustum(v,innerWidth,innerHeight,[ox,oy,k,target]);
+  const depth=cell=>sa*cell.x+ca*cell.y;
+  const cells=Hive.cells.filter(c=>c.id&&visible(ca*c.x-sa*c.y,depth(c),2,2,0,2.4));
+  cells.sort((a,b)=>depth(a)-depth(b));
+  ctx.save();
+  ctx.lineJoin='round';
+  function ring(cell,scale,z){
+    const path=new Path2D(),rim=cell.edge;
+    let u,w,d;
+    for(let i=-3;i<rim.length;i+=3){
+      const p=rim[i<0?rim.length-3:i],x=cell.x+(p[0]-cell.x)*scale,y=cell.y+(p[1]-cell.y)*scale;
+      const along=sa*x+ca*y,h=Hive.lift(x,y)+z;
+      const a=v.x-ox+(ca*x-sa*y)*r,b=v.y-oy+(v.s*along-v.c*h)*r;
+      const q=1-(along*v.c+h*v.s-target)*r*k;
+      if(i>=0){
+        if((q<.04)!==(d<.04)){
+          const t=(.04-d)/(q-d);
+          path.lineTo(ox+(u+(a-u)*t)/.04,oy+(w+(b-w)*t)/.04);
+        }
+        if(q>=.04)path.lineTo(ox+a/q,oy+b/q);
+      }
+      u=a;w=b;d=q;
+    }
+    path.closePath();
+    return path;
+  }
+  for(const cell of cells){
+    const t=(phase+.16*cell.ring+.031*cell.id)%1;
+    const pulse=.5-.5*Math.cos(t*2*Math.PI);
+    const floor=ring(cell,1,.02),rim=ring(cell,.95,.18);
+    ctx.globalAlpha=alpha;
+    ctx.fillStyle='#153854';ctx.fill(floor);
+    ctx.strokeStyle='#5188a2';ctx.lineWidth=1;ctx.stroke(floor);
+    ctx.fillStyle='#0a223a';ctx.fill(rim);
+    ctx.strokeStyle='#9ceeff';ctx.stroke(rim);
+    // A wave of light travels up each glass profile. It does not claim
+    // to measure download progress and stays still with reduced motion.
+    for(let j=1;j<=4;j++){
+      const u=j/5;
+      ctx.globalAlpha=alpha*(.11+.22*pulse);
+      ctx.stroke(ring(cell,.95*Math.sqrt(1-u*u),.18+.86*u));
+    }
+    ctx.globalAlpha=alpha*(.3+.7*pulse);
+    ctx.lineWidth=Math.min(2.4,.75+r*.012);
+    ctx.strokeStyle='#75e6ff';
+    ctx.stroke(ring(cell,.95*Math.sqrt(1-t*t),.18+.86*t));
+  }
+  ctx.restore();
+}
+
 function ringPath(ctx,v,radius,z=0){
   const {tx,ty,D,x0,y0}=v.flight;
   const ca=Math.cos(v.a),sa=Math.sin(v.a),h=z-v.flight.z;
@@ -628,6 +685,80 @@ function cityNames(ctx,v){
     boxes.push([x,y,width]);
     ctx.beginPath();ctx.arc(x,y,2,0,TAU);ctx.stroke();ctx.fill();
     ctx.strokeText(name,x+6,y);ctx.fillText(name,x+6,y);
+  }
+  ctx.restore();
+}
+
+// Project the real shelf before its material and full mesh arrive. Keep
+// the central opening clear, even when a face crosses the near plane.
+function drawLoadingRim(ctx,v,alpha,phase){
+  const [ox,oy,k,target]=Hive.lens(v),{x,y,r}=v;
+  const project=rockProjector(v,{width:innerWidth,height:innerHeight},1024,(x-ox)/r,(y-oy)/r,k*r,target);
+  const rows=hiveContours();
+  let [lower,upper]=drawLoadingRim.edges??=rows.slice(0,2).map(row=>new Float64Array(row.length/3*4));
+  project(rows[0],lower);
+  ctx.save();
+  ctx.translate(x,y);ctx.scale(r,r);
+  ctx.lineWidth=.85/r;
+  for(let j=1;j<rows.length;j++){
+    project(rows[j],upper);
+    const band=new Path2D();
+    if(rockStrip(band,lower,upper)){
+      const sweep=Math.pow(.5+.5*Math.cos(TAU*(phase-j/rows.length)),5);
+      ctx.globalAlpha=alpha*(.8+.16*sweep);
+      ctx.fillStyle=j%2?'#10304a':'#143a57';
+      ctx.fill(band);
+      ctx.beginPath();
+      for(let i=0,p=upper.length-4;i<upper.length;p=i,i+=4){
+        if(upper[p+2]<.04||upper[i+2]<.04||upper[p+3]&upper[i+3])continue;
+        ctx.moveTo(upper[p]/upper[p+2],upper[p+1]/upper[p+2]);
+        ctx.lineTo(upper[i]/upper[i+2],upper[i+1]/upper[i+2]);
+      }
+      ctx.globalAlpha=alpha*(.16+.75*sweep);
+      ctx.strokeStyle='#89e9ff';ctx.stroke();
+    }
+    const tmp=lower;lower=upper;upper=tmp;
+  }
+  // Beyond the crest, outline the same staggered colonies as the stone
+  // shader. Clip to the actual lip so none can cover the inner worlds.
+  const extent=alpha*(1-ease01((v.zoom-.11)/.055));
+  if(extent>0){
+    const outside=new Path2D();
+    outside.rect(-x/r,-y/r,innerWidth/r,innerHeight/r);
+    for(let i=0;i<lower.length;i+=4){
+      if(lower[i+2]<.04){ctx.restore();return}
+      const u=lower[i]/lower[i+2],w=lower[i+1]/lower[i+2];
+      if(i)outside.lineTo(u,w);else outside.moveTo(u,w);
+    }
+    outside.closePath();ctx.clip(outside,'evenodd');
+    ctx.globalAlpha=extent*.95;ctx.fillStyle='#091e33';ctx.fill(outside,'evenodd');
+    const row=new Float32Array(18),corners=new Float64Array(24);
+    const visible=Hive.frustum(v,innerWidth,innerHeight,[ox,oy,k,target]);
+    const ca=Math.cos(v.a),sa=Math.sin(v.a);
+    for(let j=-5;j<=5;j++)for(let i=-6;i<=6;i++){
+      const u=23*(i+.5*j),w=23*.8660254*j,d=Math.hypot(u,w);
+      if(!d||d>101||!visible(ca*u-sa*w,sa*u+ca*w,11,11,2,4.4))continue;
+      const pulse=.5+.5*Math.cos(TAU*(phase-d/69));
+      for(let n=0;n<3;n++){
+        const radius=10.6-n*(1.15+.24*pulse);
+        for(let l=0;l<6;l++){
+          const a=TAU*(l+.5)/6;
+          row[3*l]=u+radius*Math.cos(a);
+          row[3*l+1]=w+radius*Math.sin(a);
+          row[3*l+2]=4.2-n*.85;
+        }
+        project(row,corners);
+        ctx.beginPath();
+        for(let l=0;l<24;l+=4){
+          if(corners[l+2]<.04)break;
+          ctx.lineTo(corners[l]/corners[l+2],corners[l+1]/corners[l+2]);
+          if(l===20){
+            ctx.closePath();ctx.globalAlpha=extent*(.16+.2*pulse)/(n+1);
+            ctx.stroke();
+          }
+        }
+      }
+    }
   }
   ctx.restore();
 }

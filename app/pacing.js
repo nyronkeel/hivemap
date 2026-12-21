@@ -55,6 +55,9 @@ function framePacer(){
       // the average to 36.7 ms. Keep detail through that single hiccup.
       const change=cost>60&&count>=3&&busy?2:
         cost>39&&count>=5&&msSince>=260&&(busy||level<lowest)?1:
+        // A persistent queue just over budget also misses 30 Hz. Give
+        // isolated slow frames at least half a second to recover.
+        cost>34&&busy&&count>=12&&msSince>=500&&msSince>count*budget*1.05?1:
         streetRecovery||cost<24&&count>=16&&msSince>=260&&pressure*6<count?-1:0;
       if(!change){
         if(count>30){pressure>>=1;count>>=1}

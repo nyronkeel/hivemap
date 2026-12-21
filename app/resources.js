@@ -138,7 +138,7 @@ async function loadImage(src,w,aspect=.5,cache,signal){
 // payload. HTTP uses the raw WebP files, file: gets one deferred local script.
 let hiveArchive;
 // Keep just the three compressed responses for the life of this tab.
-// The decoded images and the large GPU textures are still released on exit.
+// A restored context can reuse these even if the device has gone offline.
 const hiveFiles=new Map();
 async function hiveImage(key,size){
   const request=new AbortController();
@@ -147,7 +147,7 @@ async function hiveImage(key,size){
     timer=setTimeout(()=>{
       request.abort();
       reject(Error('Hive image timed out'));
-    },12000);
+    },30000);
   });
   const image=decodeHive(key,size,request.signal).then(result=>{
     // createImageBitmap itself cannot be aborted.
@@ -170,6 +170,77 @@ async function decodeHive(key,size,signal){
     }));
   }
   return loadImage(globalThis.hiveImages[key],size,1,null,signal);
+}
+
+// All presentations share the same two milestones. As soon as the real
+// basin plate arrives it replaces the wireframe, independently of the
+// worker, shader links and rock material. No milestone owns the camera.
+function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
+  let visible=false,enabled=false,loading=false,complete=false,failed=false;
+  let timer=0,releaseTimer=0,attempt=0,plateAt=null;
+  const current=()=>renderer===draw&&alive();
+  // The last frame of the fade also needs to clear the shared overlay
+  // when the simulation is paused or the browser missed a frame.
+  let cellAlpha=1;
+  draw.loadingCells=()=>{
+    cellAlpha=plateAt===null?1:reduced?0:1-ease01((performance.now()-plateAt)/300);
+    return cellAlpha;
+  };
+  draw.animateHive=()=>visible&&!failed&&(!complete||cellAlpha>0);
+  draw.hivePending=()=>!complete&&current();
+  async function arrive(){
+    timer=0;
+    if(!current()||!enabled||loading||complete)return;
+    loading=true;
+    const plate=async()=>{
+      if(plateAt!==null)return;
+      const image=await hiveImage('hive',compact?1024:2048);
+      try{
+        if(!current())return;
+        preview(image);
+        plateAt=performance.now();
+        if(visible)dirty=true;
+      }finally{image.close?.()}
+    };
+    // Initiate network reads before the first driver call. An async link
+    // can still serialize subsequent GL calls on some mobile drivers.
+    const results=await Promise.allSettled([plate(),hiveImage('ledge',compact?512:1024),
+      ...(prepare?[hiveImage('basin',2048),prepare()]:[])]);
+    const rock=results[1].value,bed=results[2]?.value;
+    try{
+      if(!current())return;
+      const error=results.find(r=>r.status==='rejected');
+      if(error)throw error.reason;
+      finish(rock,bed);
+      complete=true;
+      if(visible)dirty=true;
+    }catch(error){
+      if(++attempt<2)timer=setTimeout(arrive,3000);
+      else{
+        failed=true;
+        if(visible)notice(tr("Couldn’t load the hive"));
+      }
+    }finally{
+      rock?.close?.();bed?.close?.();loading=false;
+    }
+  }
+  draw.prepareHive=(show,allow=true)=>{
+    enabled=allow;
+    if(show!==visible){
+      visible=show;
+      if(show){
+        clearTimeout(releaseTimer);
+        if(failed){failed=false;attempt=0}
+        if(!attempt){clearTimeout(timer);timer=0}
+      }else if(complete&&release){
+        // Keep the meshes and textures resident, reclaim view-sized targets.
+        releaseTimer=setTimeout(()=>{if(current()&&!visible)release()},2200);
+      }
+    }
+    if(!enabled||timer||loading||complete||failed)return;
+    // Leave the first Earth frame alone. Prefetch without hover or input.
+    timer=setTimeout(arrive,show?0:450);
+  };
 }
 
 // Retain the compressed base responses within this document only. A

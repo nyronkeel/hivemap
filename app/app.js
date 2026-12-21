@@ -135,7 +135,7 @@ let tickFrame=0;
 function nextTick(){
   if(!tickFrame)tickFrame=requestAnimationFrame(tick);
 }
-let activeDraw=false,playbackDraw=false,firstReady=0;
+let activeDraw=false,playbackDraw=false,firstReady=0,lastHiveFrame=0;
 const pacing=framePacer(),fadeDetail=detailFade();
 let fenceBlocked=false,emptyFront=false,refining=false;
 // Only a paused scene needs a final still. While the clock runs, let the
@@ -234,7 +234,9 @@ function render(){
   if(stars.chart!==!o.outer)starfield(stars);
   const opacity=String(o.stars/100);
   if(stars.style.opacity!==opacity)stars.style.opacity=opacity;
-  const clearOnly=gpu&&o.outer&&o.hive&&cam.zoom<=Hive.passage.overlay&&!Lookout.flat();
+  const placeholder=o.outer&&o.hive&&renderer.loadingCells?.();
+  const pendingRim=o.outer&&o.hive&&renderer.hivePending?.();
+  const clearOnly=!pendingRim&&!placeholder&&gpu&&o.outer&&o.hive&&cam.zoom<=Hive.passage.overlay&&!Lookout.flat();
   if(!clearOnly||!emptyFront)beginOverlay(ctx,innerWidth,innerHeight);
   emptyFront=clearOnly;
   const zoomApproach=activeDraw&&goal.zoom>cam.zoom&&goal.zoom>128;
@@ -263,7 +265,7 @@ function render(){
     scene.playbackPreview=o.playbackPreview;
   }
   const d=earth.width/innerWidth;
-  renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&Math.min(cam.zoom,goal.zoom)<.96);
+  renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&Math.min(cam.zoom,goal.zoom)<.96,o.hive&&o.outer);
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
   // The resident plate covers four radii in 1536–2048 texels.
   // Skip redundant uploads while the current render size cannot resolve
@@ -277,6 +279,12 @@ function render(){
   displayDetail();
   displayHive();
   paintScene({...wide,x:wide.x*d,y:wide.y*d,r:wide.r*d,zoom:cam.zoom},scene,sky,mosaic);
+  if((placeholder||pendingRim)&&scene.hive){
+    lastHiveFrame=performance.now();
+    const phase=reduced?0:lastHiveFrame*.00033;
+    if(placeholder)drawLoadingCells(ctx,wide,hiveFade*placeholder,phase);
+    if(pendingRim)drawLoadingRim(ctx,wide,hiveFade,phase);
+  }
   if(clearOnly||scene.catalog&&Lookout.active()){
     bodies={};
     cityHud(v);
@@ -369,6 +377,8 @@ function tick(t){
     if(document.hidden||!playing)last=t;
     nextTick();return;
   }
+  // Loading follows wall time, even when the simulation clock is paused.
+  if(!document.hidden&&!reduced&&t-lastHiveFrame>=32&&renderer.animateHive?.())dirty=true;
   const aiming=Lookout.adjusting?.();
   if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!aiming&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
   // Do not queue expensive uploads behind an unfinished GPU frame.
@@ -452,7 +462,7 @@ function selectMode(name,reset=false){
     Object.assign(o,o.beltSky);
     delete o.beltSky;
   }
-  if(reset){goal={...initialCamera,yaw:nearestYaw(initialCamera.yaw,cam.yaw)};o.spin=0}
+  if(reset){goal={...initialCamera,yaw:nearestYaw(0,cam.yaw)};o.spin=0}
   if(name==='hive'){
     if(!o.outer&&!o.dome&&!o.sun&&!o.moon&&tiled()){
       for(const k of ['dome','sun','moon','labels','orbits','shading'])o[k]=defaults[k];
@@ -544,11 +554,21 @@ stage.onpointerdown=e=>{
   moved=pointers.size>0;
   if(!moved)rotateDrag=e.button===2||e.shiftKey||e.altKey;
   pointers.set(e.pointerId,point(e));$('#tip').hidden=true;
-  if(pointers.size===2)beginPinch(false);
+  if(pointers.size===2)beginPinch();
 };
-function beginPinch(rim){
+function takeControl(){
+  // Interrupt a long preset flight at the visible pose, before choosing
+  // the pinch anchor or converting screen motion into map distance.
+  if(Math.abs(Math.log(goal.zoom/cam.zoom))>.65||
+     !followingPan()&&Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty)*cam.zoom>2){
+    Object.assign(goal,cam);
+    matchMode();
+  }
+}
+function beginPinch(){
+  takeControl();
   const [a,b]=pointers.values();
-  gesture={...pinch(),pose:{...goal},twist:0,ay:a.y,by:b.y,rim};
+  gesture={...pinch(),pose:{...goal},twist:0,ay:a.y,by:b.y};
 }
 function pinch(){
   const [a,b]=pointers.values();
@@ -558,10 +578,7 @@ stage.onpointermove=e=>{
   if(!pointers.has(e.pointerId)||!v)return;
   const old=pointers.get(e.pointerId),dx=e.clientX-old.x,dy=e.clientY-old.y;
   if(!moved&&Math.hypot(dx,dy)<3)return;
-  if(waitingAtRim()&&!gesture?.rim){
-    Object.assign(goal,cam);
-    if(gesture)beginPinch(true);
-  }
+  if(!moved)takeControl();
   moved=true;
   const previous=gesture&&pinch();
   pointers.set(e.pointerId,point(e));
@@ -1188,11 +1205,6 @@ async function loadScene(id,recover){
     sceneCanvas.removeEventListener('webglcontextlost',lostScene);
     const c=earth.cloneNode(false);earth.replaceWith(c);earth=c;
     presentation=null;sceneCanvas=earth;
-    const compact=innerWidth<700||navigator.deviceMemory<=4;
-    [images.hive,images.ledge]=await Promise.all([
-      hiveImage('hive',1024).catch(()=>null),hiveImage('ledge',compact?512:1024).catch(()=>null)
-    ]);
-    if(id!==startupId){for(const image of Object.values(images))image?.close?.();return}
     renderer=createFallback(earth,images);
     earth.addEventListener('contextrestored',()=>{dirty=true});
   }
@@ -1208,9 +1220,6 @@ async function loadScene(id,recover){
   playbackDraw=gpu&&playing&&!activeDraw;
   if(recover&&atlasBoot.readyMs!=null){
     cam.zoom=Math.min(cam.zoom,maxZoom());goal.zoom=Math.min(goal.zoom,maxZoom());
-    if(cam.zoom<.84&&renderer.hivePending?.()){
-      Object.assign(cam,{tx:0,ty:0,zoom:.84});
-    }
     pacing.begin(true);
     resize();Lookout.recover();renderer.setWeather?.(meteo);dirty=true;render();
     if(id!==startupId)return;
@@ -1232,7 +1241,7 @@ async function loadScene(id,recover){
   if(location.hash==='#outer'){visitBelt();cam={...goal}}
   if(location.hash==='#hive'){
     visitHive();
-    if(!renderer.hivePending?.())cam={...goal};
+    cam={...goal};
   }
   if(location.hash==='#north'||location.hash==='#arctic'){
     selectMode('north');if(location.hash==='#arctic')goal.zoom*=.42;cam={...goal};
@@ -1240,6 +1249,9 @@ async function loadScene(id,recover){
   const restoredView=restoreSurfaceView();
   // Distribute costly first-use work over idle slices before the first flight.
   const tasks=rareIslands.filter(i=>i.shape).map(i=>()=>{i.image??=makeLostIsland(i)});
+  // A direct street link can skip the regional program on arrival.
+  // Compile it between frames before the first long climb out.
+  if(cam.zoom>descentZoom)tasks.unshift(()=>renderer.warmFlight?.());
   const schedule=window.requestIdleCallback||((cb)=>setTimeout(cb,45));
   function warm(){
     if(!ready||document.hidden||activeDraw){setTimeout(warm,220);return}
@@ -1247,14 +1259,7 @@ async function loadScene(id,recover){
     else return;
     schedule(warm);
   }
-  {
-    schedule(warm);
-    const prewarm=()=>{
-      if(ready&&gpu&&o.hive&&!document.hidden&&!activeDraw)renderer.warmHive?.();
-    };
-    const hiveButton=$('[data-mode="hive"]');
-    hiveButton.onpointerenter=hiveButton.onfocus=prewarm;
-  }
+  schedule(warm);
   renderer.setWeather?.(meteo);
   pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
   settleResolution();resolution();

@@ -9,6 +9,32 @@ for(const bad of ['','0,0,0,0,1.8,151','84.9,0,0,0,1,25','0,180.2,0,0,1,25',
   '0,0,NaN,10,1,25','0,0,,10,1,25','0,0,0,89,1,25','0,0,0,0,0,21',
   text.replace('01-26','02-31'),text.replace('Z',''),text+',more'])assert.equal(parse(bad),undefined);
 const rad=Math.PI/180;
+// Exercise the real departure, handover and lens-only motion without a GPU.
+Function('Carto','assert','Starlight','StarCatalog',
+  ['scene','flight','street','city-ui','observer'].map(read).join('\n')+`
+  const innerWidth=900,innerHeight=600,maxZoom=()=>33554432,minZoom=()=>1,tiled=()=>true;
+  const gpu=true,reduced=false,closePanel=()=>{},stage={focus:()=>{}},matchMode=()=>{},renderer=null;
+  let ready=false,dirty=false,v,cam={tx:0,ty:0,zoom:1,tilt:54,yaw:0},goal={...cam},o={terrain:100};
+  function getView(p){return viewFrame(p,350,1,450,300,Math.sin(p.tilt*RAD),Math.cos(p.tilt*RAD))}
+  function frame(){
+    Lookout.step(1/30);advanceCamera(1/30);v=getView(cam);streetFrame(v);
+    return v.flight.street;
+  }
+  streetPose('43.734,7.42,204,-41,205,64');cam={...goal};ready=true;
+  assert(Math.abs(frame().height-205)<1e-6);
+  cityVisit(51.5,0);
+  assert(frame().height>=205-1e-6,'leaving an elevated shot must not dive through the rooftops');
+  streetPose('51.5,0,45,24,1.8,87');
+  assert(frame().height>=205-1e-6);
+  for(let i=0;i<600&&(cameraMoving()||Lookout.adjusting());i++)frame();
+  assert(!cameraMoving()&&!Lookout.adjusting());
+  assert.equal(streetLens.pitch,24);
+  streetPose('51.5,0,45,-12,32,55');
+  const next=frame();
+  assert(next.height>1.8&&next.height<32&&streetLens.field>55&&streetLens.field<87);
+  for(let i=0;i<20;i++)frame();
+  assert(Math.abs(frame().height-32)<1e-6);
+`)(Carto,assert,{points:[]},{lines:[]});
 for(const [,,lat,lon] of geo.samples){
   assert(geo.bundled(lat,lon));
   const [x,y]=geo.tile(lat,lon).map(Math.floor);

@@ -3,6 +3,31 @@
 // non-planar height field. No WebGL context, worker or network required.
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=['street-props','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
+{
+  const {cityRiverCells,levelCityRivers}=Function(source+';return {cityRiverCells,levelCityRivers}')();
+  const size=640,image=new Uint8Array(size*size*4);
+  const water=(x,y,rgb)=>{
+    for(let j=0;j<10;j++)for(let i=0;i<10;i++)
+      image.set(rgb,4*((y*10+j)*size+x*10+i));
+  };
+  water(1,1,[24,69,99,0]); // transparent sea
+  water(2,1,[51,58,67,128]); // bridge
+  water(63,1,[57,103,121,128]);
+  assert.deepEqual([...cityRiverCells(image,size)],[127]);
+  // The river crosses a tile border. The last two samples on the east
+  // bank mix water and terrain, while a second pond is much higher.
+  const samples=new Float32Array(192*192).fill(201),nodes=new Float32Array(193*193).fill(200);
+  const tiles=[{x:8,y:5,riverCells:cityRiverCells(image,size)},{x:9,y:5,riverCells:[64,65,66,68,69]}];
+  samples.set([187,187,190,195,201,197,197],192+63);
+  const work={a:new Float32Array(194*194),b:new Float32Array(194*194),indices:new Uint16Array(192*192)};
+  levelCityRivers(nodes,samples,tiles,8,5,work);
+  for(const row of [193,386]){
+    assert.deepEqual([...nodes.slice(row+62,row+72)],[200,187,187,187,187,187,197,197,197,200]);
+  }
+  nodes.fill(200);
+  levelCityRivers(nodes,samples,tiles.slice(1),8,5,work);
+  assert.equal(nodes[193+63],200,'no stale water after tile eviction');
+}
 // Test the actual worker packing with sea, bank, inland water and road.
 // Transparent RGB must survive bilinear filtering without a black fringe.
 const worker=fs.readFileSync(__dirname+'/../city-worker.js','utf8');
@@ -16,7 +41,7 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups}=Function(worker
   const data={roads:[road,crossing],buildings:[box(.2)],areas:[{...box(.4),kind:'water'}],
     rivers:[{width:4,path:[[.72,0],[.72,1]]}]};
   const size=512,pixels=new Uint8ClampedArray(size*size*4).fill(255),lamps=[];
-  roadLights(pixels,data.roads,1000,size,data,lamps);
+  assert.equal(roadLights(pixels,data.roads,1000,size,data,lamps),true,'lamps preserve full coverage');
   const scatter=()=>streetProps(data,pixels,1000,size,1,1,lamps);
   const props=scatter();
   assert(props instanceof Float32Array);
@@ -57,7 +82,11 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups}=Function(worker
 
 const inland=Buffer.from(palette.water.slice(1),'hex');
 const shore=new Uint8ClampedArray([0,0,0,0,82,125,130,127,...inland,255,100,102,105,255]);
-roadLights(shore,[],100,2);
+assert.equal(roadLights(shore,[],100,2),false,'a coast needs the world underneath');
+const fringe=new Uint8ClampedArray(16).fill(255);
+fringe[15]=254;
+assert.equal(roadLights(fringe,[],100,2),false,'even one partially covered edge texel matters');
+assert.equal(fringe[15],127);
 assert.deepEqual([...shore],[24,69,99,0,82,125,130,64,57,103,121,128,100,102,105,128]);
 assert.equal(riverEdges(shore,2),9,'only the lower left pixel contains opaque river water');
 // A change of tile at the same physical point adds whole cycles only.
@@ -147,7 +176,7 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
     tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
     update(f){windowTop=f.top;viewLens=f.lens;accept=_accept;discard=_discard;terrain=heights;updates++;if(!upload)heights(pixels)},
     refine(x,y,width){
-      stale=()=>detail({x,y,span:1000,width},pixels,null);
+      stale=opaque=>detail({x,y,span:1000,width},{pixels,opaque});
       return true;
     }
   })
@@ -559,6 +588,23 @@ async function test(){
   above(1875);assert(Math.abs(aerial-.5)<1e-8);
   above(3200);assert.equal(aerial,1);
   terrain(new Uint8Array(pixels.length).fill(128));above(220);
+  // The inset and the base tile must independently cover the ground.
+  overhead.flight.D=235/2e7;above(220);
+  const firstInset=stale;
+  firstInset();assert.equal(hidden(),0,'no coverage proof from an older inset');
+  firstInset(true);assert.equal(hidden(),540,'opaque inset can fade over solid streets');
+  district.cutouts[8]=1<<8;
+  assert.equal(hidden(),0,'an opaque inset cannot hide a base cutout during the fade');
+  district.cutouts[8]=0;
+  overhead.flight.ox=1.55;above(220);
+  assert.notEqual(stale,firstInset);
+  assert.equal(hidden(),540,'pending refocus still uses the previous opaque upload');
+  stale(false);assert.equal(hidden(),0,'restore the world as soon as the coast arrives');
+  firstInset(true);assert.equal(hidden(),0,'a late inset must not overwrite coastal coverage');
+  overhead.flight.ox=1.5;above(220);
+  assert.equal(hidden(),0,'keep the current coast until opaque pixels are uploaded');
+  stale(true);assert.equal(hidden(),540);
+  overhead.flight.D=360/2e7;above(220);
   const turn=.49;
   overhead.c=Math.cos(turn);overhead.s=Math.sin(turn);
   const rows=hidden();

@@ -286,4 +286,56 @@ async function checkEntrance(){
   assert.equal(builds,1);
   assert.equal(links,2);
 }
-checkEntrance().catch(error=>{console.error(error);process.exitCode=1});
+
+// Hold the rock image back while the real plate is already available.
+// Run a background Canvas load and a WebGL approach before the idle timer.
+async function checkStream(early){
+  const renderer={},timers=new Set(),requests=[],shown=[];
+  let rock;
+  const state={
+    window:{},location:{},URLSearchParams,renderer,performance,reduced:true,dirty:false,
+    setTimeout(fn,ms){const task={fn,ms};timers.add(task);return task},
+    clearTimeout(task){timers.delete(task)},
+    load(key){
+      requests.push(key);
+      if(key==='ledge')return new Promise((resolve,reject)=>{rock={resolve,reject}});
+      return Promise.resolve(key);
+    },
+    callbacks:{
+      alive:()=>true,preview:image=>shown.push(image),
+      prepare:early?async()=>{}:undefined,finish:image=>shown.push(image)
+    }
+  };
+  require('node:vm').runInNewContext(read('resources')+'\nhiveImage=load;streamHive(renderer,callbacks)',state);
+  function fire(immediate){
+    assert.equal(timers.size,1,'a single pending load');
+    const [task]=timers;
+    assert.equal(task.ms===0,immediate,'zoom should bypass the background delay');
+    timers.delete(task);
+    return task.fn();
+  }
+  renderer.prepareHive(false);
+  assert.equal(requests.length,0,'keep the first map frame free');
+  if(early)renderer.prepareHive(true);
+  const first=fire(early);
+  await new Promise(done=>setImmediate(done));
+  assert.deepEqual(shown,['hive'],'draw the real plate before the rock arrives');
+  assert(renderer.hivePending());
+  if(early){
+    renderer.prepareHive(false);renderer.prepareHive(true);
+    assert.equal(timers.size,0,'reuse in-flight work');
+    rock.reject(Error('interrupted'));await first;
+    assert(renderer.hivePending());
+    const retry=fire(false);
+    rock.resolve('ledge');await retry;
+  }else{
+    rock.resolve('ledge');await first;
+  }
+  assert(!renderer.hivePending());
+  renderer.prepareHive(false);renderer.prepareHive(true);
+  assert.equal(timers.size,0,'reuse the completed scene');
+  assert.deepEqual(shown,['hive','ledge']);
+  assert.deepEqual(requests,early?['hive','ledge','basin','ledge','basin']:['hive','ledge']);
+}
+checkEntrance().then(()=>checkStream(false)).then(()=>checkStream(true))
+  .catch(error=>{console.error(error);process.exitCode=1});

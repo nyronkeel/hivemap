@@ -48,6 +48,27 @@ function groundCache(gl,redraw){
       loading=false;fetchNext();
     }
   }
+  // Blend for a bounded time. A spatial blend alone can trace the same
+  // terrain twice on every frame of a long sideways flight. Separate
+  // enter/leave thresholds also keep small zoom reversals from flickering.
+  let near=false,progress=0,stamp;
+  function blend(scale,ready){
+    const now=performance.now();
+    const available=ready&&layers[0].amount>0;
+    const target=available&&scale>=(near?1024:1280);
+    if(!available||scale<=320)progress=0;
+    else if(scale>=3000)progress=1;
+    else if(stamp!==undefined&&target===near){
+      progress=Math.min(1,Math.max(0,progress+(target?1:-1)*(now-stamp)/320));
+    }
+    // A fast approach can cross the entire band in less than 320 ms.
+    // Meet both ends continuously even when the frame rate is low.
+    if(available&&scale>1600)progress=Math.max(progress,Math.min(1,(scale-1600)/1400));
+    if(scale<768)progress=Math.min(progress,Math.max(0,(scale-320)/448));
+    stamp=now;near=target;
+    if(progress!==Number(near)&&!raf)raf=requestAnimationFrame(()=>{raf=0;redraw()});
+    return layers[0].amount*ease01(progress);
+  }
   function bind(scale,overview,day){
     for(const l of layers){
       l.wanted=scale>=l.entry||(l.wanted&&scale>=.59*l.entry);
@@ -67,7 +88,7 @@ function groundCache(gl,redraw){
     fetchNext();
     return layers;
   }
-  return {bind,stats:()=>({loading,bytes:layers[0].bytes+layers[1].bytes,
+  return {bind,blend,stats:()=>({loading,bytes:layers[0].bytes+layers[1].bytes,
     ready:layers.every(l=>l.wanted&&l.amount===1),
     resident:layers.filter(l=>l.texture).map(l=>l.name)})};
 }

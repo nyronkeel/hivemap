@@ -19,7 +19,7 @@ function streetPose(text){
   if(stamp!==null){play(false);setTime(stamp);clock()}
   cityVisit(lat,lon,30,4);
   streetTarget(lat,lon,heading);
-  streetLens=config;
+  Lookout.restoreLens(config);
   o.shading=true;dirty=true;
   return true;
 }
@@ -44,17 +44,27 @@ function applyStreetFields(){
   const [lat,lon]=cityResults[0];
   streetPose([lat,lon,...controls.map(input=>input.value)].join(','));
 }
-// Blend the local camera and the regular uninterrupted descent over the
-// last few metres. Return exactly to map projection when leaving the street.
+// Keep a raised camera above its requested height while the regular flight
+// catches up. Fading a 200 m offset over the last few metres of zoom would
+// dive down to street level on departure and climb again on arrival.
+function streetWeight(lens,altitude){
+  if(!lens)return 0;
+  const start=lens.observer ? .12 : .55,extra=lens.height-1.8;
+  const close=ease01((cam.zoom/maxZoom()-start)/(1-start));
+  return extra>0?Math.max(close,1-ease01((altitude-1.8)/(2*extra))):close;
+}
 function streetFrame(v){
   if(!streetLens)return;
   if(!gpu||!o.districts||!tiled()){streetLens=null;return}
-  const start=streetLens.observer ? .12 : .55;
-  if(goal.zoom<maxZoom()&&cam.zoom<maxZoom()*start){streetLens=null;return}
-  const weight=ease01((cam.zoom/maxZoom()-start)/(1-start))*(streetLens.aperture??1);
+  const f=v.flight,base=f.alt*2e7,blend=streetWeight(streetLens,base);
+  if(goal.zoom<maxZoom()&&blend<=0){streetLens=null;return}
+  const aperture=streetLens.aperture??1,weight=blend*aperture;
   if(weight<=0)return;
-  const f=v.flight;
-  const tilt=(cam.tilt-(streetLens.pitch+4)*weight)*RAD;
+  // A preset can steer the orbit toward vertical during lift-off. Keep
+  // the retiring lens on this side of the zenith throughout that turn.
+  const tilt=Math.min(90,cam.tilt-(streetLens.pitch+4)*weight)*RAD;
   const focal=innerWidth*.5/Math.tan(streetLens.field*RAD*.5);
-  f.street={weight,tilt,focal,height:f.alt*2e7+(streetLens.height-1.8)*weight};
+  const extra=streetLens.height-1.8;
+  const lift=extra>0?extra*Math.max(0,1-(base-1.8)/(2*extra))**2:extra*blend;
+  f.street={weight,tilt,focal,height:base+aperture*lift};
 }

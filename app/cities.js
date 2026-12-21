@@ -370,7 +370,7 @@ function cityStream(accept,discard,heights,detail){
           forget(t.key);
           t.issue='decode';
           if(!close)t.error=true;
-        }else if(close)detail(close,data.pixels,data.mesh,data.contact,data.groups);
+        }else if(close)detail(close,data);
         else{
           accept(t,data);t.born=performance.now();t.streets=data.streets;t.labels=data.labels;t.counts=data.counts;t.paths=data.paths;
         }

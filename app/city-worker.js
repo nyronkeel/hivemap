@@ -374,8 +374,8 @@ function cityWorker(){
       paint(footprint,'#a69b90');
     }
     const pixels=ctx.getImageData(0,0,size,size).data;
-    roadLights(pixels,roads,span,size,data,lamps);
-    return pixels;
+    const opaque=roadLights(pixels,roads,span,size,data,lamps);
+    return {pixels,opaque};
   }
 
   function structures(data,span,focus,southSpan,size){
@@ -443,7 +443,11 @@ function cityWorker(){
   // lamp intensity on opaque pavement. No second colour map or draw
   // call is needed, and the same mask works when UTC changes at runtime.
   function roadLights(pixels,roads,span,size,{dry,left=0,top=0,zoom=1}={},lamps){
+    // Only 255 maps to full ground coverage (128). Lamps can only raise
+    // alpha on those same pixels. Check the inset in this existing pass.
+    let alpha=255;
     for(let i=3;i<pixels.length;i+=4){
+      alpha&=pixels[i];
       // Pad the cutout with marine RGB for linear filtering across the
       // shore and street inset. Keep zero alpha to reveal the world in flight.
       if(!pixels[i]){
@@ -471,11 +475,11 @@ function cityWorker(){
         const length=Math.hypot(dx,dy)*span;
         if(!length)continue;
         for(;next<length;next+=step){
-          if(--samples<0)return;
+          if(--samples<0)return alpha===255;
           const cx=(x+(dx*next-dy*width*.46)/length)*size;
           const cy=(y+(dy*next+dx*width*.46)/length)*size;
           if(cx< -radius||cx>size+radius||cy< -radius||cy>size+radius)continue;
-          if(--remaining<0)return;
+          if(--remaining<0)return alpha===255;
           const x0=Math.max(0,Math.floor(cx-radius)),x1=Math.min(size,cx+radius);
           const y0=Math.max(0,Math.floor(cy-radius)),y1=Math.min(size,cy+radius);
           const gain=artery?127:91;
@@ -491,6 +495,7 @@ function cityWorker(){
         next-=length;
       }
     }
+    return alpha===255;
   }
 
   // Fit a closed course to actual opaque inland water, after roads and
@@ -968,16 +973,16 @@ function cityWorker(){
       const data=await compose(job);
       if(!data)return self.postMessage({id,more:true});
       if(patch){
-        const pixels=streetPatch(data,span,1024,focus,width);
+        const {pixels,opaque}=streetPatch(data,span,1024,focus,width);
         const {mesh,contact,groups}=refine?structures(data,span,focus,southSpan,size):{};
-        self.postMessage({id,patch:true,pixels,mesh,contact,groups},mesh?[pixels.buffer,mesh.buffer,contact.buffer,groups.bounds.buffer]:[pixels.buffer]);
+        self.postMessage({id,patch:true,pixels,opaque,mesh,contact,groups},mesh?[pixels.buffer,mesh.buffer,contact.buffer,groups.bounds.buffer]:[pixels.buffer]);
         return;
       }
       const counts={buildings:data.buildings.length,roads:data.roads.length,areas:data.areas.length,
         survey:data.survey,
         water:!!data.rivers.length||data.areas.some(a=>a.kind==='water'||a.kind==='ocean'),
         tallest:data.buildings.reduce((h,b)=>Math.max(h,b.height),0)};
-      const lamps=[],pixels=raster(data,span,size,lamps);
+      const lamps=[],{pixels}=raster(data,span,size,lamps);
       const props=streetProps(data,pixels,span,size,x,y,lamps);
       if(counts.water)counts.riverEdges=riverEdges(pixels,size);
       const route=data.areas.some(a=>a.kind==='water')?waterRoute(pixels,span,size,data.buildings):undefined;

@@ -14,8 +14,9 @@ function cityVisit(lat,lon,range=1100,tilt=54){
   if(!Number.isFinite(lat+lon)||Math.abs(lat)>84||Math.abs(lon)>180)return notice(tr("3D city data available up to 84° latitude"));
   if(!gpu){flyTo(lat,lon,.003,90,null);return}
   if(Lookout.active())Lookout.exit();
-  streetLens=null;o.districts=true;o.lat=lat;o.lon=lon;
-  flyTo(lat,lon,.0001,tilt,null);goal.yaw+=15;
+  // Keep the departure lens until the climb has blended back into the map.
+  o.districts=true;o.lat=lat;o.lon=lon;
+  flyTo(lat,lon,.0001,tilt,null);goal.yaw=nearestYaw(goal.yaw+15,cam.yaw);
   let lo=1,hi=maxZoom();
   for(let i=0;i<32;i++){
     const zoom=Math.sqrt(lo*hi);

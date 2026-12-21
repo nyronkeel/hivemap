@@ -265,8 +265,8 @@ for(const reverse of [false,true]){
       const [x,y,z,,,bay,seed,tag]=data.subarray(i,i+8);
       if(z===0){assert.equal(tag,eaves);base.add(elevation(x,y));continue}
       assert(Number.isInteger(tag)&&tag<0);
-      const code=-tag-1,u=((code&4095)+.5)/4096,v=((code>>12)+.5)/4096;
-      assert(Math.abs(u-centre[0])<=.5/4096&&Math.abs(v-centre[1])<=.5/4096);
+      const code=-tag-1,u=(code&4095)/4095,v=(code>>12)/4095;
+      assert(Math.abs(u-centre[0])<=.5/4095&&Math.abs(v-centre[1])<=.5/4095);
       offsets.add(elevation(u,v));
       if(seed<=-3)assert(bay>=z&&bay<=height,'equipment face height');
       else assert.equal(z,eaves,'shared eaves and slab');
@@ -329,6 +329,36 @@ const decode=Function(source('city-decode')+';return decodeCity')();
 // starting at the same 3 m. The distant street showed through the gap.
 const prague=fs.readFileSync(__dirname+'/../terrain/city/14/8848/5550.pbf.gz');
 const pragueBuildings=decode(zlib.gunzipSync(prague),14,8848,5550).buildings;
+// This Vltava waterfront block is clipped differently on the two sides
+// of the tile seam. Both roof halves must lie on one horizontal plane.
+{
+  const file=fs.readFileSync(__dirname+'/../terrain/city/14/8847/5550.pbf.gz');
+  const west=decode(zlib.gunzipSync(file),14,8847,5550).buildings;
+  const sample=new Set();
+  for(const [index,list] of [west,pragueBuildings].entries()){
+    const block=list.find(b=>b.id===745320&&b.rings[0].length>50&&
+      b.rings[0].some(([x,y])=>Math.abs(x+index-1)<.01&&Math.abs(y-.4)<.05));
+    assert(block);
+    const vertices=mesh([block],1569.392);
+    assert(vertices.length);
+    for(let i=0;i<vertices.length;i+=8){
+      const z=vertices[i+2],tag=vertices[i+7];
+      if(!z){assert.equal(tag,15);continue}
+      assert(tag<0);
+      const code=-tag-1;
+      assert.equal(index+(code&4095)/4095,1);
+      sample.add(code>>12);
+    }
+  }
+  assert.equal(sample.size,1);
+  // The west tile loses a deeper wing. The shared cut is unchanged.
+  const clipped=(left,right,offset)=>{
+    const ring=[[left,.21],[right,.21],[right,.25+offset*.02],[1.005,.25],[.995,.24],[left,.24]];
+    const roof=mesh([{height:12,rings:[ring.map(([x,y])=>[x-offset,y])]}],1000);
+    return (-1-roof[7])>>12;
+  };
+  assert.equal(clipped(.976,1.012,0),clipped(.991,1.064,1));
+}
 // Old Town Hall and Týn have eight-sided roof parts, square collars
 // and four or eight secondary pinnacles. Keep the whole group even
 // without a street focus and never put apartment windows on a steeple.
