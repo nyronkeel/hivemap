@@ -138,7 +138,7 @@ function cityHud(v){
   const s=scene.stats();
   const msg=s.errors&&!s.ready?tr("Data error"):s.errors+s.ready<9?(tr("Sections")+" ")+s.ready+' / 9':
     s.errors?tr("Part of this area is unavailable"):s.demError?tr("No local terrain"):
-    a.weather&&o.clouds?(a.weather.time===null?tr("Simulated clouds"):tr("GFS clouds ·"))+' '+Math.round(a.weather.cloud)+'%':'';
+    a.weather&&o.clouds&&!Lookout.active()?(a.weather.time===null?tr("Simulated clouds"):tr("GFS clouds ·"))+' '+Math.round(a.weather.cloud)+'%':'';
   if($('#cityState').textContent!==msg)$('#cityState').textContent=msg;
   $('#cityRetry').hidden=!(s.errors||s.demError);
   if(!o.streetNames||a.D>2450||v.s<.26||a.D<55)return;

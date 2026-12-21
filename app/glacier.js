@@ -39,12 +39,29 @@ function shelfSample(x,y){
   const h=shelfField();
   return ((1-q)*(h[i]*(1-p)+h[i+1]*p)+q*(h[i+512]*(1-p)+h[i+513]*p))/255;
 }
+// A fixed isoline in the packed height field is the grounded ice edge.
+// Only the width of its antialiasing filter depends on the pixel footprint.
+// Fade to the outer plate only over water. The outermost occupied texel
+// is at 1.0606, with a bilinear footprint reaching another 0.0063.
+const shelfEdge=.05,shelfOuter=1.07,shelfEnd=1.112;
+function shelfWeight(d){
+  return ease01((d-.845)/.068)*(1-ease01((d-shelfOuter)/(shelfEnd-shelfOuter)));
+}
+function shelfCoverage(h,px){
+  const aa=.0045+Math.min(.0275,9.5/px);
+  return ease01(.5+(h-shelfEdge)/(2*aa));
+}
+function floeCoverage(plate,swash,chips,margin,px){
+  const cover=.57*plate+.43*(.62*swash+.38*chips)+.36*(margin-.65);
+  const aa=.085+Math.min(.19,65/px);
+  return ease01(.5+(cover-.435)/(2*aa));
+}
 function glacierHeight(x,y){
   const h=shelfSample(x,y);
-  if(!h)return 0;
+  if(h<=shelfEdge)return 0;
   const m=ridgesAt(.048*x-.036*y,.036*x+.048*y);
   const relief=.58*m+.34*ridgesAt(.22*x-.12*y,.12*x+.22*y)+.08*ridgesAt(x,y);
-  return h*(.18+(.25+.69*ease01((h-.16)/.5))*relief);
+  return h*ease01((h-shelfEdge)/.04)*(.18+(.25+.69*ease01((h-.16)/.5))*relief);
 }
 // Invert the cell's radial map before sampling either calibrated shelf.
 // The outer ring uses a rotated frame with its own coastal compression.
@@ -104,18 +121,23 @@ const rimGLSL=`
 // The full shelf covers the join. Only the two sea margins blend with
 // the existing chart. Never sample both chart shaders for the same pixel.
 const glacierGLSL=`
+  const float shelfEdge=${shelfEdge},shelfOuter=${shelfOuter},shelfEnd=${shelfEnd};
   float shelfBase(vec2 xy){
     return textureLod(ridgeMap,.5+xy/2.25,0.).b;
+  }
+  float shelfCoverage(float h,float px){
+    float aa=.0045+min(.0275,9.5/px);
+    return smoothstep(shelfEdge-aa,shelfEdge+aa,h);
   }
   float glacierHeight(vec2 xy){
     float h=shelfBase(xy);
     float peaks=textureLod(ridgeMap,mat2(7.04,3.84,-3.84,7.04)*xy,0.).r;
     float mass=textureLod(ridgeMap,mat2(1.536,1.152,-1.152,1.536)*xy,0.).r;
     float relief=.58*mass+.34*peaks+.08*textureLod(ridgeMap,xy*32.,0.).r;
-    return h*(.18+(.25+.69*smoothstep(.16,.66,h))*relief);
+    return h*smoothstep(shelfEdge,shelfEdge+.04,h)*(.18+(.25+.69*smoothstep(.16,.66,h))*relief);
   }
   float beltWeight(float d){
-    return smoothstep(.845,.913,d)*(1.-smoothstep(1.05,1.112,d));
+    return smoothstep(.845,.913,d)*(1.-smoothstep(shelfOuter,shelfEnd,d));
   }
   vec3 secondShelf(vec2 p){
     float r=length(p);
@@ -130,35 +152,50 @@ const glacierGLSL=`
     float width=float(textureSize(iceMap,0).x)/3.24;
     return textureLod(iceMap,.5+xy/3.24,max(0.,log2(width/max(1.,px))-.35)).r;
   }
-  // Low-angle sunlight reveals the spurs in plan view as well as in flight.
-  // At grazing angles enlarge the sample footprint to avoid shimmering.
-  vec3 shelfColor(vec2 xy,float d,vec3 ray,bool second){
-    float px=max(1.,view.z*(second?.36:world.x)*max(.12,-ray.z));
-    float detail=smoothstep(340.,2300.,px);
-    vec2 sampleStep=vec2(clamp(.75/px,.000055,.0028),0.);
-    float base=shelfBase(xy);
-    vec3 solar=second?normalize(vec3(-.25,-.78,.61)):flightSun(xy);
-    float light=mix(1.,.34+.66*smoothstep(-.32,.19,solar.z),sun.w);
-    float g=textureLod(ridgeMap,xy*32.,0.).r;
-    // Sample the offshore bands for the fine floating ice.
+  struct ShelfMask {
+    float base,land,plate,dry;
+    vec3 water;
+  };
+  // Classify once in chart space. Mips of the moving detail textures must
+  // never decide which pixels are water or change the floating ice pattern.
+  ShelfMask shelfMask(vec2 xy,float d,float px){
+    ShelfMask m;
+    m.base=shelfBase(xy);
+    m.land=shelfCoverage(m.base,px);
+    m.plate=smoothstep(.24,.74,textureLod(iceMap,.5+xy/3.24,0.).r);
+    m.water=vec3(.016,.087,.187);
+    m.dry=1.;
+    if(m.land>=1.)return m;
     vec2 u=foldUV(mat2(1.23,1.88,-.63,3.94)*xy+vec2(.31,.75));
     vec2 v=foldUV(mat2(-1.93,6.4,-1.8,-6.57)*xy+.24);
-    float p1=textureLod(iceMap,u*vec2(1.,.32)+vec2(0.,.155),max(0.,log2(2900./px))).r;
-    float p2=textureLod(iceMap,v*vec2(1.,.32)+vec2(0.,.115),max(0.,log2(5400./px))).r;
-    float shore=base+.056*(g-.45)+.066*(p2-.48);
-    float land=smoothstep(.041,.050+min(.055,19./px),shore);
+    float p1=textureLod(iceMap,u*vec2(1.,.32)+vec2(0.,.155),0.).r;
+    float p2=textureLod(iceMap,v*vec2(1.,.32)+vec2(0.,.115),0.).r;
     float margin=1.-smoothstep(.025,.107,abs(d-1.));
-    float floes=smoothstep(.19,.62,.62*p1+.38*p2+.25*(margin-.53)+.18*(g-.47));
-    float plate=1.;
-    if(detail<1.){
-      plate=smoothstep(.24,.74,icePlate(xy,px));
-      float cover=.57*plate+.43*(.62*p1+.38*p2)+.36*(margin-.65);
-      floes=mix(smoothstep(.35,.52,cover),floes,detail);
-    }
-    float shoal=smoothstep(.005,.065,shore);
-    vec3 sea=mix(vec3(.016,.087,.187),vec3(.041,.375,.475),sat(.32*margin+.57*p1+.38*shoal));
-    sea=mix(sea,vec3(.78,.89,.94)*(.83+.19*p2),floes);
-    if(land<=0.)return sea*light;
+    float cover=.57*m.plate+.43*(.62*p1+.38*p2)+.36*(margin-.65);
+    float aa=.085+min(.19,65./px);
+    // Take the union before shading. Two overlapping antialiased edges
+    // must not turn a gap into land as the pixel footprint grows.
+    m.dry=max(m.land,smoothstep(.435-aa,.435+aa,cover));
+    float shoal=smoothstep(.005,.065,m.base);
+    m.water=mix(m.water,vec3(.041,.375,.475),sat(.32*margin+.57*p1+.38*shoal));
+    return m;
+  }
+  // Low-angle sunlight reveals the spurs in plan view as well as in flight.
+  vec3 shelfLight(vec3 rgb,vec2 xy,float d,bool second){
+    if(second||sun.w==0.||d>=shelfEnd)return rgb;
+    vec3 n=domeNormal(xy,flightUV(xy));
+    float shade=(1.-penumbra(solarAltitude(n)))*(1.-smoothstep(1.,shelfEnd,d));
+    return mix(rgb,nightSurface(rgb,n),shade*sun.w);
+  }
+  vec3 shelfColor(vec2 xy,float d,float px,bool second){
+    ShelfMask mask=shelfMask(xy,d,px);
+    float land=mask.land;
+    vec3 solar=second?normalize(vec3(-.25,-.78,.61)):flightSun(xy);
+    vec3 sea=mask.water*(1.-mask.dry)+vec3(.78,.89,.94)*(mask.dry-land);
+    if(land<=0.)return shelfLight(sea,xy,d,second);
+    float detail=smoothstep(340.,2300.,px);
+    vec2 sampleStep=vec2(clamp(.75/px,.000055,.0028),0.);
+    float g=textureLod(ridgeMap,xy*32.,0.).r;
     vec2 sunDir=mix(vec2(-.73,-.58),solar.xy,sun.w);
     sunDir/=max(.19,length(sunDir));
     vec2 grad=vec2(glacierHeight(xy+sampleStep)-glacierHeight(xy-sampleStep),
@@ -186,7 +223,7 @@ const glacierGLSL=`
         powder+=close*((strata-.5)*.119+(grain-.5)*.079);
       }
     }
-    float solid=smoothstep(.09,.46,base);
+    float solid=smoothstep(.09,.46,mask.base);
     float occlusion=smoothstep(.01,.21,glacierHeight(xy+.00185*sunDir)-h);
     float rough=smoothstep(.09,.63,1.-normal.z);
     float shadow=clamp(.65+.83*slope-.39*rough-.38*occlusion+.50*(h-.26),0.,1.);
@@ -196,9 +233,8 @@ const glacierGLSL=`
     ice=mix(ice,rock,solid*outcrop*.71);
     ice+=powder;
     ice=mix(ice,vec3(.055,.32,.49),clamp(.65*cleft,0.,.77));
-    ice=mix(ice,vec3(.16,.42,.58),.68*(1.-plate)*(1.-detail));
+    ice=mix(ice,vec3(.16,.42,.58),.68*(1.-mask.plate)*(1.-detail));
 
-    ice=mix(sea,ice,land);
-    return ice*light;
+    return shelfLight(sea+ice*land,xy,d,second);
   }
 `;

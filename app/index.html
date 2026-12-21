@@ -58,6 +58,7 @@
   <script defer src="ocean.js"></script>
   <script defer src="cell-lights.js"></script>
   <script defer src="cell-sky.js"></script>
+  <script defer src="celestial.js"></script>
   <script defer src="surface.js"></script>
   <script defer src="fallback.js"></script>
   <!-- Deferred base assets. -->
@@ -74,6 +75,7 @@
   <script defer src="horizon.js"></script>
   <script defer src="drive.js"></script>
   <script defer src="orloj.js"></script>
+  <script defer src="orloj-tower.js"></script>
   <script defer src="observer.js"></script>
   <script defer src="pacing.js"></script>
   <script defer src="app.js"></script>
@@ -196,7 +198,6 @@
   </nav>
   <dialog id="scope" aria-label="Telescope">
     <canvas id="constellations" aria-label="Star map. Select a star or adjust the magnification."></canvas>
-    <canvas id="lens" aria-hidden="true"></canvas>
     <div class="scopeTop">
       <div class="starId">
         <div class="scopeLabel" data-icon="scope">Telescope</div>
@@ -210,14 +211,9 @@
       </div>
     </div>
     <div class="scopeDock">
-      <div class="scopeModes glass">
-        <button id="skyChart">Sky map</button>
-        <button id="waterView">Beneath the waves</button>
-        <button id="reflectorView">Reflector</button>
-      </div>
       <div class="scopeTools glass">
         <label>Magnification <output id="starScale"></output><input id="starZoom" type="range" min="0" max="100" value="90"></label>
-        <label>Ripples <output id="waveValue"></output><input id="starWave" type="range" min="0" max="100" value="84"></label>
+        <label>Scintillation <output id="waveValue"></output><input id="starWave" type="range" min="0" max="100" value="84"></label>
         <label>Defocus <output id="focusValue"></output><input id="starFocus" type="range" min="0" max="100" value="52"></label>
       </div>
     </div>

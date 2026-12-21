@@ -18,8 +18,8 @@ Hive Map combines historical cartography with locally stored imagery, street dat
 | [The Arctic](https://hivemap.coderseed.win/#north) | Explore the four lands around the pole. |
 | [Street level](https://hivemap.coderseed.win/#city-prague) | Descend among the buildings of Prague. Nearby terrain and façades are reconstructions. |
 | [Ground view](https://hivemap.coderseed.win/#ground) | Change the observation point and follow the Sun and Moon across the sky. |
-| [The telescope](https://hivemap.coderseed.win/#stars) | Select a star and adjust magnification. For stars near or below the horizon, the 3D camera flies to another viewing point. Close the telescope to return. |
-| [Prague Orloj](https://hivemap.coderseed.win/#orloj) | Compare the astronomical clock’s historical mechanisms with calculated sky positions. |
+| [The telescope](https://hivemap.coderseed.win/#stars) | Select a star and adjust magnification. Drag to stop tracking and look around. For stars near or below the horizon, the camera flies to another viewing point. Close the telescope to return. |
+| [Prague Orloj](https://hivemap.coderseed.win/#orloj) | Fly to the south face of Prague’s Old Town Hall. Advance time to watch the astronomical dial move and compare its historical mechanisms with calculated sky positions. |
 
 ### Controls and languages
 
@@ -219,7 +219,7 @@ The surface texture combines eight single-channel contrast samples. Processing r
 
 ### Moon, clouds and weather
 
-- INOVE, [Solar System Scope](https://www.solarsystemscope.com/textures/), based on NASA data, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Moon 2K](https://www.solarsystemscope.com/textures/download/2k_moon.jpg) is projected onto a disk with simulated phases and lighting.
+- INOVE, [Solar System Scope](https://www.solarsystemscope.com/textures/), based on NASA data, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Moon 2K](https://www.solarsystemscope.com/textures/download/2k_moon.jpg) supplies the albedo of the lunar sphere. Its illuminated side follows the Sun and the selected phase.
 - [NOAA NCEP Global Forecast System](https://registry.opendata.aws/noaa-gfs-bdp-pds/) supplies forecasts through [NOAA Open Data](https://www.noaa.gov/nodd/datasets) partners and the saved cloud and wind grids for 15 December 2026 at 03:00 UTC. The map can reuse that snapshot for up to 72 hours after its timestamp.
 - The archived mask `app/terrain/base/observed.jpg` **contains modified EUMETSAT data** from [Live Cloud Maps](https://clouds.matteason.co.uk/) by [Matt Eason](https://github.com/matteason/live-cloud-maps). Neither edition loads this image.
 

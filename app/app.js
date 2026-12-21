@@ -182,8 +182,11 @@ function resolution(capture=false){
 let layout;
 function resetLayout(){layout=null;dirty=true}
 if(typeof ResizeObserver!=='undefined'){
-  const watch=new ResizeObserver(resetLayout);
-  for(const name of ['#modes','.clock','.lookTools'])if($(name))watch.observe($(name));
+  const watch=new ResizeObserver(()=>{
+    resetLayout();
+    if(Lookout.active())Lookout.measure();
+  });
+  for(const name of ['#modes','.clock','#cityCredit','#lookout','.lookTools','#orlojTools'])if($(name))watch.observe($(name));
 }
 window.addEventListener('resize',resetLayout);
 function getView(camera=cam){
@@ -256,7 +259,7 @@ function render(){
   streetFrame(v);
   // Near Earth, stop submitting the cavern and all neighbouring worlds.
   const hiveFade=o.outer&&o.hive?hiveVisibility(v):0;
-  const scene={...o,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
+  const scene={...o,orbit:orbitalBodies(v,o,sky),solidBodies:gpu,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
   if(gpu)Lookout.prepare(scene,sky);
   scene.streetOnly=!!renderer.districts?.covers(v,scene,o.atlas?v.flight.scale:0);
   if(pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
@@ -307,13 +310,7 @@ function render(){
     ringPath(ctx,v,Hive.passage.clear/OUTER_RATIO);ctx.clip();
   }
   const skyLayer=detail===1?o:{...o,labels:false,marker:false,cities:false,orbits:false,grid:false,
-    opacity:o.opacity*detail,atmosphere:o.atmosphere*detail,
-    sunSize:o.sunSize*detail,moonSize:o.moonSize*detail,bloom:o.bloom*detail};
-  // Keep the familiar close Earth discs. From outside, their bloom
-  // must fit inside the little terrestrial dome.
-  const approach=scene.homeSky?1-ease01((cam.zoom-1.18)/1.52):0;
-  const discs=approach?{...skyLayer,bloom:skyLayer.bloom*(1-.59*approach),
-    sunSize:skyLayer.sunSize*(1-.25*approach),moonSize:skyLayer.moonSize*(1-.19*approach)}:skyLayer;
+    opacity:o.opacity*detail,atmosphere:o.atmosphere*detail};
   if(detail>0){
     ctx.save();ctx.globalAlpha=detail;
     outerFeatures(ctx,v,skyLayer,time);ctx.restore();
@@ -323,7 +320,8 @@ function render(){
       (o.moving||o.playbackPreview)&&earth.width<front.width*.8);
   }
   drawCountries(ctx,v,o,detail===1?selectedCode:null);
-  bodies=detail===0?{}:foreground(ctx,v,close?{...discs,dome:under<1&&o.dome,opacity:o.opacity*(1-under),sun:!below&&o.sun,moon:!below&&o.moon,orbits:!below&&o.orbits}:discs,sky,moon,elapsed,time);
+  const overlays=close?{...skyLayer,dome:under<1&&o.dome,opacity:o.opacity*(1-under),orbits:!below&&o.orbits}:skyLayer;
+  bodies=detail===0?{}:foreground(ctx,v,overlays,sky,moon,elapsed,time,scene.orbit,gpu);
   if(scene.hive)ctx.restore();
   cityHud(v);
   $('#dial').style.transform='rotate('+cam.yaw+'deg)';
@@ -349,7 +347,7 @@ function clock(){
   }
 }
 function setTime(ms,auto=false){
-  if(!auto)realtime=false;
+  if(!auto){realtime=false;pacing.resetClock()}
   const bounded=clamp(ms,Date.UTC(1410,0,1),Date.UTC(2101,0,1)-1);
   if(bounded!==ms)play(false);
   time=bounded;
@@ -361,15 +359,16 @@ function setTime(ms,auto=false){
 function tick(t){
   tickFrame=0;
   if(!ready)return;
+  if(!playing||document.hidden||!last)pacing.resetClock();
   if(!innerWidth||!innerHeight){last=t;nextTick();return}
-  if(Telescope.active()&&!gpu){last=t;nextTick();return}
+  if(!last)last=t;
   if(Lookout.active()&&Lookout.detached()){
-    const step=Math.max(0,(t-(last||t))/1000);
+    const step=Math.max(0,(t-last)/1000);
     const interval=Lookout.seaVisible()?.049:Math.max(.049,.5/Math.max(1,Math.abs(speed)));
     if(!document.hidden&&(dirty||playing&&step>=interval)){
       if(playing&&!seeking){
         elapsed+=Math.min(1,step);
-        setTime(realtime?Date.now():time+Math.min(1,step)*speed*1000,true);
+        setTime(realtime?Date.now():time+pacing.clockStep(Math.min(1,step),speed)*speed*1000,true);
       }
       last=t;render();clock();
       if(active==='observer')observations(Sky.at(time));
@@ -383,7 +382,6 @@ function tick(t){
   if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!aiming&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
   // Do not queue expensive uploads behind an unfinished GPU frame.
   if(renderer.busy?.(playbackDraw)){fenceBlocked=true;return nextTick()}
-  if(!last)last=t;
   // Latch the first free RAF. Intentional waits between 5 or 30 Hz clock
   // updates are not GPU work and must not suppress detail recovery.
   if(!firstReady)firstReady=t;
@@ -392,7 +390,10 @@ function tick(t){
   const currents=o.waves>0&&o.waterTap&&elapsed-o.waterTap.at<2.8||gpu&&(o.waves>0&&cam.zoom>30||renderer.traffic?.()||
     o.outer&&o.hive&&o.waves>0&&cam.zoom<.84||
     o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
-  const rate=Math.min(gpu?30:16,Math.max(currents?30:5,Math.abs(speed)/15));
+  // Give rapid celestial motion a frame on every available refresh.
+  // Keep the 30 Hz quality budget even when a faster display is present.
+  const rapid=Math.abs(speed)>=900&&cam.zoom<=5&&(o.sun||o.moon||o.shading);
+  const rate=Math.min(rapid?(gpu?60:30):(gpu?30:16),Math.max(currents?30:5,Math.abs(speed)/15));
   const fps=(moving||pointers.size||dirty||o.spin)?60:rate;
   const interactive=moving||pointers.size>0&&moved||!!o.spin;
   if(dt>=1/fps-.001||dirty||moving||!gpu&&activeDraw&&!interactive){
@@ -413,14 +414,15 @@ function tick(t){
     else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043)){
       resolution();dirty=true;
     }else if(playback&&!seeking){
-      const ms=firstReady-last,budget=Math.min(75,1000/rate);
+      const ms=firstReady-last,budget=Math.min(75,1000/Math.min(30,rate));
       if(pacing.update(ms,fenceBlocked&&ms>budget+1,budget)){resolution();dirty=true}
     }
     fenceBlocked=false;
     firstReady=0;
     last=t;
     if(playing&&!seeking){
-      elapsed+=dt;mistClock+=dt*o.wind*.01;setTime(realtime?Date.now():time+dt*speed*1000,true);
+      elapsed+=dt;mistClock+=dt*o.wind*.01;
+      setTime(realtime?Date.now():time+pacing.clockStep(dt,speed)*speed*1000,true);
     }
     if(o.spin&&!pointers.size)turn(goal.yaw+dt*o.spin,goal.tilt);
     if(aiming||Lookout.active())Lookout.step(dt);
@@ -855,16 +857,16 @@ function panelContent(page){
       control('rare',icon('map')+(" "+tr("Island guide")))+
       (tiled()?checkbox('lost',tr("Islands on early maps")):'')+
       ("<p>"+tr("Islands from early maps are labeled in gold. Other labels are white.")+"</p>")+
-      options([control('two',tr("Two belts")),control('scheme',tr("As shown in the diagram"))])+("<h3>"+tr("Model")+"</h3>")+checkbox('outer',tr("Outer lands"))+
+      options([control('two',tr("Two belts"))])+("<h3>"+tr("Model")+"</h3>")+checkbox('outer',tr("Outer lands"))+
       (o.outer?checkbox('hive',tr("Neighboring worlds"))+(tiled()?checkbox('expanded',tr("Outer land details")):'')+checkbox('realmLabels',tr("Land names"))+checkbox('currents',tr("Directions of motion"))+checkbox('extra',tr("Outer celestial bodies")):'')+
-      checkbox('grid',tr("Geographic grid"))+checkbox('cities',tr("Cities"))+checkbox('labels',tr("Celestial body names"))+
+      checkbox('grid',tr("Geographic grid"))+checkbox('cities',tr("Cities"))+(o.extra&&o.outer?checkbox('labels',tr("Celestial body names")):'')+
       cityLayers()+
       checkbox('shading',tr("Day and night cycle"))+range('clouds',tr("Cloud cover"),0,100)+range('lights',tr("City lights"),0,200)+
       checkbox('polarNames',tr("Geographic labels"));
     case 'celestial':return control('telescope',icon('scope')+(" "+tr("Telescope and sky map")))+checkbox('sun',tr("Sun"))+range('sunKm',tr("Sun height"),1000,8500,(" "+tr("km")),100)+range('sunSize',tr("Sun size"),30,250)+range('bloom',tr("Glow"),0,180)+
       '<hr>'+checkbox('moon',tr("Moon"))+range('moonKm',tr("Moon height"),1000,8500,(" "+tr("km")),100)+range('moonSize',tr("Moon size"),30,250)+checkbox('autoPhase',tr("Moon phase by date"))+
       (!o.autoPhase?range('phase',tr("Lunar cycle"),0,100):'')+
-      '<hr>'+checkbox('orbits',tr("Celestial paths"))+checkbox('labels',tr("Celestial body names"))+
+      '<hr>'+checkbox('orbits',tr("Celestial paths"))+(o.extra&&o.outer?checkbox('labels',tr("Celestial body names")):'')+
       ("<p>"+tr("Heights are measured in model kilometers. Orbits run beneath the dome. Near the edge, the space under the dome limits their height. Celestial bodies are enlarged for visibility.")+"</p>");
     case 'dome':return control('hive',icon('hive')+(" "+tr("Show entire hive")),mode==='hive'?'chosen':'')+
       control('ice',icon('dome')+(" "+tr("To the ice ring")))+
@@ -986,7 +988,7 @@ fields.oninput=e=>{
     else if(k==='outer'&&goal.zoom>1)goal.zoom=clamp(goal.zoom*(val?1/OUTER_RATIO:OUTER_RATIO),1,maxZoom());
     goal.zoom=Math.max(goal.zoom,minZoom());constrain();matchMode();
   }
-  if(['autoPhase','outer','hive','shells','ocean','iceAnchor'].includes(k)){updatePanel();$('[data-key="'+k+'"]').focus({preventScroll:true})}
+  if(['autoPhase','extra','outer','hive','shells','ocean','iceAnchor'].includes(k)){updatePanel();$('[data-key="'+k+'"]').focus({preventScroll:true})}
   dirty=true;
 };
 function visitBelt(index=-1){
@@ -1063,7 +1065,7 @@ fields.onclick=e=>{
     for(const k of ['dome','opacity','meridians','domeKm','ocean','waterLevel','iceCover','waves','foam','stars','nested','iceAnchor','radius','fog','shells','shellOpacity','shellHeight'])o[k]=defaults[k];
     updatePanel();dirty=true;return;
   }
-  if(['reset','two','scheme','cinema','light'].includes(cmd)){
+  if(['reset','two','cinema','light'].includes(cmd)){
     o={...defaults,onlineCities:o.onlineCities,onlineWeather:o.onlineWeather};selectMode('3d',true);setSpeed(60);
     setTime(initialTime);cloudShift=0;resolution();if(cmd==='reset')play(!reduced);
     if(cmd==='cinema'){
@@ -1072,10 +1074,6 @@ fields.onclick=e=>{
       o.autoPhase=false;o.phase=16;
     }
     if(cmd==='light'){o.shading=false;o.meridians=false;o.orbits=false}
-    if(cmd==='scheme'){
-      Object.assign(o,{outer:true,expanded:false,currents:true,realmLabels:true,extra:true,clouds:13,shading:false,orbits:false});
-      selectMode('top');goal.yaw=0;
-    }
     if(cmd==='reset'){setSpeed(1);setTime(Date.now());realtime=playing}
     if(cmd==='reset'){
       o.onlineCities=o.onlineWeather=webSources;
@@ -1133,7 +1131,9 @@ window.addEventListener('resize',()=>{
 // layer without resetting the camera or reallocating the other canvases.
 front.addEventListener('contextrestored',()=>{dirty=true});
 stars.addEventListener('contextrestored',()=>{starfield(stars);dirty=true});
-document.addEventListener('visibilitychange',()=>last=null);
+document.addEventListener('visibilitychange',()=>{
+  last=null;firstReady=0;fenceBlocked=false;
+});
 let startupId=0,lastLoss=-Infinity;
 function resetScene(retry){
   // The Three.js renderer and our native programs must share one live
@@ -1281,7 +1281,7 @@ async function loadScene(id,recover){
   if(location.hash==='#about'||location.hash==='#support')showPanel('help');
   if(location.hash==='#stars')Telescope.open();
   if(location.hash==='#ground')Lookout.open('ground');
-  if(location.hash==='#orloj'){o.lat=50.08696;o.lon=14.42076;Lookout.open('clock')}
+  if(location.hash==='#orloj')Lookout.open('clock');
   nextTick();
 }
 function showLoadError(e){

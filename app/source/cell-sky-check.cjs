@@ -2,12 +2,13 @@
 const fs=require('node:fs'),assert=require('node:assert/strict');
 const Hive=require('../hive.js'),Carto=require('../projection.js');
 const read=f=>fs.readFileSync(__dirname+'/../'+f+'.js','utf8');
-const {defaults,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,
+const {defaults,foreground,hiveVisibility,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,
   makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}=Function('Hive','Carto',[
-  'const OUTER_RATIO=Carto.OUTER_RATIO;',
+  'const OUTER_RATIO=Carto.OUTER_RATIO,innerWidth=800,innerHeight=600;',
   ...['scene','flight','shells','basins','cell-lights','cell-sky'].map(read),
+  'drawSun.face={};',
   'const defaults='+read('app').match(/const defaults\s*=\s*(\{[\s\S]*?\n\});/)[1],
-  'return {defaults,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}'
+  'return {defaults,foreground,hiveVisibility,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}'
 ].join('\n'))(Hive,Carto);
 const o={...defaults,hiveFade:1},ratio=123/448;
 const view=zoom=>({zoom,a:0,s:1,c:0,flight:{ratio,ex:0,ey:0,D:3.5/(zoom*ratio),z:0}});
@@ -46,6 +47,32 @@ const counts=state.zones.filter(z=>z.index!==2).map(z=>[0,1].map(k=>z.bodies.fil
 assert.equal(new Set(counts).size,9);
 run(.067);assert(!state.count&&state.strength);checkClimate();
 run(.16);assert.equal(state.count,bodies+2);
+run(.16,{solidBodies:true});assert.equal(state.count,bodies);
+// The CPU overview receives scene options, the foreground only user settings.
+// Check both over the central opening and over the shelf during a lateral move.
+{
+  const points=[true,false].map(isSun=>({isSun,p:[80,80],size:4,fade:1,bloom:0}));
+  for(const hive of [true,false])for(const offset of [0,7]){
+    const opts={...defaults,hive,dome:false,orbits:false,polarNames:false};
+    let previous=0;
+    for(let i=0;i<=24;i++){
+      const v={...view(Hive.passage.overlay+i*.01),r:80};
+      Object.assign(v.flight,{ex:offset/ratio,tx:offset/ratio,ty:0,x0:400,y0:300});
+      const hiveFade=hive?hiveVisibility(v):0;
+      updateCellSkies(state,v,{...opts,hiveFade,hive:hiveFade>0,homeSky:hive},sky,()=>false);
+      const discs=[0,0],ctx={save(){},restore(){},drawImage(){discs[0]=this.globalAlpha}};
+      foreground(ctx,v,opts,sky,g=>{discs[1]=g.globalAlpha},0,0,points,false);
+      for(let j=0;j<2;j++){
+        const pin=j<state.count?state.points[j*8+5]:0;
+        assert(Math.abs(pin+discs[j]-1)<1e-6,'duplicated or dimmed central body at '+v.zoom);
+      }
+      assert(discs[0]>=previous);
+      if(!i)assert.equal(discs[0],hive?0:1);
+      previous=discs[0];
+    }
+    assert.equal(previous,1);
+  }
+}
 run(.59);assert.equal(state.count,bodies+stars);
 const fixed=state.points.slice();
 run(.59,{stars:0});assert.equal(state.count,bodies);

@@ -10,7 +10,10 @@ const stride=448*8;
 // Every CPU contour must meet the same profile as the physical wall,
 // including the closing edge. Near-eye clipping is per face.
 const rows=cavernMesh(true);
-assert.equal(rows.length,20);
+const valleys=cavernMesh('valleys');
+const nearestLakes=valleys.filter(lake=>Math.hypot(lake.x,lake.y)<24);
+assert.equal(nearestLakes.length,6);
+assert.equal(rows.length,17);
 for(const [j,row] of rows.entries()){
   assert.equal(row.length,224*3);
   for(let i=0;i<row.length;i++){
@@ -18,7 +21,7 @@ for(const [j,row] of rows.entries()){
   }
 }
 const fallback=fs.readFileSync(__dirname+'/../fallback.js','utf8');
-const [strip,projector]=Function(fallback+';return [rockStrip,rockProjector]')();
+const [strip,projector,plane]=Function(fallback+';return [rockStrip,rockProjector,rockPlane]')();
 for(const depth of [-.25,.04,1]){
   let faces=0,area=0,last,first;
   const path={
@@ -72,6 +75,19 @@ for(const [width,height] of [[1280,720],[375,812]]){
       flight:{x0:width/2,y0:height/2,D:D/ratio,ratio,tx:tx/ratio,ty:ty/ratio,z:0,R:r*ratio}};
     const [ox,oy,k,target]=Hive.lens(view);
     const project=projector(view,canvas,size,(view.x-ox)/r,(view.y-oy)/r,k*r,target);
+    // Clipping the recessed lake to its projected mouth must not move its
+    // centre relative to the same physical point on the GPU mesh.
+    view.flight.ex=(tx+D*c*Math.sin(yaw))/ratio;
+    view.flight.ey=(ty+D*c*Math.cos(yaw))/ratio;
+    const shelf=plane(view,4.24);
+    if(shelf)for(const {x,y,level} of nearestLakes){
+      const water=plane(view,level,4.24);
+      const u=shelf.x+shelf.scale*(water.x+water.scale*x);
+      const v=shelf.y+shelf.scale*(water.y+water.scale*y);
+      const out=new Float64Array(8);
+      project([x,y,level,u,v,0],out);
+      for(const i of [0,1])assert(Math.abs(out[i]*out[6]-out[i+4]*out[2])<1e-8);
+    }
     let prev,unculled,n=0;
     for(const row of rows){
       const current=new Float64Array(row.length/3*4);
@@ -103,14 +119,26 @@ for(let i=0;i<448;i++){
   narrowest=Math.min(narrowest,face);widest=Math.max(widest,face);
 }
 assert(widest-narrowest>1.25,'inner wall has lost its buttresses');
+const carved=new Uint8Array(p.length/8);
 for(let k=stride;k<p.length;k+=8){
   const prev=k-stride;
   assert(Math.hypot(p[k],p[k+1])>Math.hypot(p[prev],p[prev+1]),'fold in the cave profile');
   if(k<55*stride)assert(p[k+2]>p[prev+2],'ledge dipping into the basin');
-  if(k>=60*stride)assert(Math.abs(p[k+2]-4.24)<.11,'shelf detached from the neighbouring lips');
+  if(k>=60*stride){
+    const lake=valleys.find(({x,y,rim})=>{
+      const u=Math.abs(p[k]-x),v=Math.abs(p[k+1]-y);
+      return u<11&&v<11&&.73*Math.max(u,.5*u+Math.sqrt(.75)*v)+.27*Math.hypot(u,v)<=rim+.421;
+    });
+    if(!lake)assert(Math.abs(p[k+2]-4.24)<.11,'shelf detached from the neighbouring lips');
+    else{
+      carved[k/8]=1;
+      assert(p[k+2]>=lake.level-1e-6&&p[k+2]<4.35,'unsealed lake bed');
+    }
+  }
 }
 for(const [start,end] of [[0,full],[full,indices.length]]){
   let maxSlope=0;
+  const floors=new Uint32Array(nearestLakes.length);
   for(let t=start;t<end;t+=3){
     const a=indices[t]*8,b=indices[t+1]*8,c=indices[t+2]*8;
     const x=p[b]-p[a],y=p[b+1]-p[a+1],z=p[b+2]-p[a+2];
@@ -118,8 +146,16 @@ for(const [start,end] of [[0,full],[full,indices.length]]){
     const area=x*v-u*y;
     assert(area>0,'overturned triangle in the cave');
     if(Math.min(a,b,c)<56*stride)continue;
+    if(carved[a/8]||carved[b/8]||carved[c/8]){
+      for(const [i,lake] of nearestLakes.entries()){
+        if(Math.hypot(p[a]-lake.x,p[a+1]-lake.y)<9&&
+           Math.abs(p[a+2]-lake.level)<1e-6&&z===0&&w===0)floors[i]++;
+      }
+      continue;
+    }
     maxSlope=Math.max(maxSlope,Math.hypot(y*w-z*v,z*u-x*w)/area);
   }
+  assert(floors.every(count=>count>100),'neighbouring lake missing its physical floor');
   assert(maxSlope<.10,'abrupt change of slope on the shelf');
   console.log((end-start)/3,'triangles, maximum shelf angle',
       (Math.atan(maxSlope)*180/Math.PI).toFixed(2),'degrees');

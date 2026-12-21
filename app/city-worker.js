@@ -972,6 +972,17 @@ function cityWorker(){
       if(!(span>0&&Number.isFinite(span))||!(size===512||size===640||size===768||size===1024))throw Error('Invalid city tile dimensions');
       const data=await compose(job);
       if(!data)return self.postMessage({id,more:true});
+      if(z===14&&x===8848&&y===5550){
+        // Keep the square footprint and its shadow as an inner core.
+        // The landmark supplies the projecting bay, roof and pinnacles.
+        const parts=new Set([4819865682,4822354382,4819865742,4819865700,4819865692]);
+        data.buildings=data.buildings.filter(b=>!parts.has(b.id));
+        const core=data.buildings.find(b=>b.id===3913549252);
+        if(core){
+          core.height=40;core.roofHeight=0;
+          core.rings=core.rings.map(r=>r.map(([a,b])=>[.30064+(a-.30064)*.89,.37935+(b-.37935)*.89]));
+        }
+      }
       if(patch){
         const {pixels,opaque}=streetPatch(data,span,1024,focus,width);
         const {mesh,contact,groups}=refine?structures(data,span,focus,southSpan,size):{};
@@ -981,7 +992,7 @@ function cityWorker(){
       const counts={buildings:data.buildings.length,roads:data.roads.length,areas:data.areas.length,
         survey:data.survey,
         water:!!data.rivers.length||data.areas.some(a=>a.kind==='water'||a.kind==='ocean'),
-        tallest:data.buildings.reduce((h,b)=>Math.max(h,b.height),0)};
+        tallest:data.buildings.reduce((h,b)=>Math.max(h,b.height),z===14&&x===8848&&y===5550?69.5:0)};
       const lamps=[],{pixels}=raster(data,span,size,lamps);
       const props=streetProps(data,pixels,span,size,x,y,lamps);
       if(counts.water)counts.riverEdges=riverEdges(pixels,size);

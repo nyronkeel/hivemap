@@ -206,7 +206,7 @@ const groundGLSL=`
     }
     return normalize(vec3(-g,1.));
   }
-  vec3 localSurface(vec2 xy,vec3 rd,inout float metres,float h,float ice){
+  vec3 localSurface(vec2 xy,vec3 rd,inout float metres,float h,vec3 shelfChart,float shelfPx){
     vec2 p=groundFrame.xy+rd.xy*metres;
     vec3 hill=fieldNormal(xy,p,metres,h*METRES);
     float grazing=max(.075,abs(dot(rd,hill)));
@@ -214,15 +214,27 @@ const groundGLSL=`
     vec3 base=plateAt(xy).rgb;
     vec3 solar=flightSun(xy);
     vec3 light=normalize(mix(vec3(-.69,-.47,.66),solar,sun.w));
-    float day=mix(1.,smoothstep(-.19,.25,solar.z),sun.w);
+    vec3 n=domeNormal(xy,flightUV(xy));
+    float day=mix(1.,penumbra(solarAltitude(n)),sun.w*(1.-smoothstep(1.,shelfEnd,length(xy))));
     float relief=frustum.x>0.?h/frustum.x:0.;
     float warm=smoothstep(.055,.175,base.r-base.b);
     float pale=smoothstep(.46,.69,min(base.r,base.b))*(1.-warm);
-    float cold=max(pale,max(ice,smoothstep(.295,.47,relief)*(1.-.84*warm)));
+    float cold=max(pale,smoothstep(.295,.47,relief)*(1.-.84*warm));
     float blue=smoothstep(.027,.112,base.b-base.r)*smoothstep(-.05,.049,base.b-base.g);
     // Keep the old colour and height estimate outside the signed coast.
     float raised=smoothstep(.00008,.00075,relief);
     float land=max(1.-smoothstep(.34,.66,blue),max(cold,raised));
+    // The annulus only weights the chart seam. Water within it remains
+    // navigable, even when the underlying day mosaic shows bright ice.
+    float ice=beltWeight(shelfChart.z);
+    vec3 waterBase=base;
+    if(ice>0.){
+      ShelfMask mask=shelfMask(shelfChart.xy,shelfChart.z,shelfPx);
+      land=mix(land,mask.dry,ice);
+      cold=mix(cold,1.,ice);
+      waterBase=mix(base,mask.water,ice);
+      base=mix(base,vec3(.78,.89,.94),ice);
+    }
     vec2 shore=vec2(0.);
     float r=length(xy);
     if(demOrigin.z>1.5&&r>.062&&r<.827){
@@ -260,7 +272,7 @@ const groundGLSL=`
     }
     vec3 result=vec3(0.);
     if(land<1.){
-      float shoal=max(.89*surf.x,smoothstep(.14,.46,base.g-base.r));
+      float shoal=max(.89*surf.x,smoothstep(.14,.46,waterBase.g-waterBase.r));
       // A sloping shore can share a pixel with the horizontal water.
       // Project the wave footprint against sea level, not the cliff normal.
       // Differentiate the ray-plane hit along both pixel axes. A single
@@ -271,7 +283,7 @@ const groundGLSL=`
       float span=length(vec2(focal,eye.y*offset.x));
       float waterPixel=metres*max(.001,-rd.z)*max(drop,span)/(drop*drop);
       float offsetM;
-      vec3 sea=mix(base,vec3(.036,.16,.27),shore.y*(1.-blue));
+      vec3 sea=mix(waterBase,vec3(.036,.16,.27),shore.y*(1.-blue));
       result=closeWater(sea,p,metres,max(.0001,waterPixel),rd,light,shoal,offsetM);
       metres+=offsetM*(1.-land);
     }
@@ -360,8 +372,6 @@ const groundGLSL=`
     }
     result=mix(result,vec3(.87,.96,.98),surf.w);
     if(day==1.)return result*material.z;
-    vec3 night=vec3(.043,.064,.106)+result*vec3(.29,.36,.48);
-    night+=lunarFill(flightUV(xy))*(vec3(.028,.045,.065)+.17*result);
-    return mix(night,result,day)*material.z;
+    return mix(nightSurface(result,n),result,day)*material.z;
   }
 `;

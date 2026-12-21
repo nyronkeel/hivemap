@@ -42,10 +42,11 @@ void main(){
 const opticsFragment=`#version 300 es
 precision highp float;
 in vec2 uv;
-uniform vec4 clock; // seconds, phase, ripple amplitude, defocus
+uniform vec4 clock; // seconds, phase, scintillation amplitude, defocus
 uniform vec3 tint;
 uniform vec2 profile;
-uniform vec2 viewAngle; // yaw, pitch in radians
+uniform sampler2D catalogue;
+uniform vec4 image; // projected centre in UV, UV to stellar radii
 out vec4 color;
 ${plasmaGLSL}
 const vec4 U=vec4(.961,-.406,.756,.179);
@@ -61,21 +62,13 @@ vec3 spectral(vec3 h,float wave,vec2 p,float t){
   vec3 d=vec3(.967,1.,1.043)*wave*1.7;
   vec3 j=(1.+d*h.x)*(1.+d*h.y)-d*d*h.z*h.z;
   vec3 caustic=1./(1.+27.*j*j);
-  // Stretched, spatially coherent regions of spectral colour under a swell.
+  // Spatially coherent regions of spectral colour.
   vec3 col=.53+.47*cos(vec3(0.,2.094,4.188)+
     (p.x*1.5+p.y*1.1+4.7*sin(t*4.7+.57*p.y)+1.6*cos(t*6.23-.56*p.x)+clock.y*6.));
   return (vec3(.029)+caustic*.95)*mix(vec3(1.),.12+1.51*col,wave);
 }
-// Inverse camera orbit. The field lives in the body, so the back filaments
-// come into view as the observer turns, even when the animation is paused.
-vec3 local(vec3 p){
-  vec2 c=cos(viewAngle),s=sin(viewAngle);
-  p.yz=mat2(c.y,s.y,-s.y,c.y)*p.yz;
-  p.xz=mat2(c.x,s.x,-s.x,c.x)*p.xz;
-  return p;
-}
 // The emitter has no sphere intersection, shell normal or opaque surface.
-// Integrate the emissive gas along a ray bent by the water in front of it.
+// Integrate the emissive gas along a perturbed line of sight.
 // Directions share a broad wavefront. Local knots on it stretch out into
 // narrow radial jets at the crest of the pulse.
 vec3 plasma(vec2 xy,vec2 slope,vec3 caustic,float t,float wave){
@@ -87,15 +80,14 @@ vec3 plasma(vec2 xy,vec2 slope,vec3 caustic,float t,float wave){
   if(profile.x==2.)fuel=vec3(.06,.64,.98);
   if(profile.x==3.){sky=vec3(.99,.33,.06);fuel=vec3(1.,.74,.22);}
   vec3 glow=(.13*sky+.035*fuel)*exp2(-2.2*rr);
-  // A short-volume ray pass only covers the stellar image. The back side
-  // is gently attenuated, so dragging the lens reveals different branches.
+  // A short-volume ray pass only covers the stellar image.
   // Fixed physical spacing keeps the tips sparse; shrinking the sampling
   // interval toward the edge would create a false circular rim.
   const float halfZ=1.51;
   if(rr>3.32)return glow;
-  vec3 ray=refract(vec3(0.,0.,-1.),normalize(vec3(wave*slope,1.)),.75);
-  vec3 delta=local(ray)*(2.*halfZ/11.);
-  vec3 pos=local(vec3(xy,0.))-5.*delta;
+  vec3 ray=normalize(vec3(-.16*wave*slope,-1.));
+  vec3 delta=ray*(2.*halfZ/11.);
+  vec3 pos=vec3(xy,0.)-5.*delta;
   float trans=1.;
   vec3 sum=vec3(0.);
   vec3 phase=vec3(.83,-1.37,1.62)*t+vec3(1.,-1.6,2.4)*seed;
@@ -129,19 +121,22 @@ vec3 plasma(vec2 xy,vec2 slope,vec3 caustic,float t,float wave){
   return glow+sum*(.75+.15*surge)*halfZ;
 }
 void main(){
+  vec2 st=.5+.5*uv;
+  vec4 base=textureLod(catalogue,st,0.);
+  vec2 p=(st-image.xy)*image.zw;
+  float rr=dot(p,p);
+  if(rr>=5.29){color=base;return;}
   float t=clock.x*1.19,phase=clock.y,A=clock.z,F=clock.w;
-  float ring=smoothstep(.57,1.,F),blur=smoothstep(0.,.27,F);
   float type=profile.x;
-  float drift=type==1.?1.85:type==2.?.27:type==4.?.54:1.;
-  vec2 p=uv*1.53;
-  if(dot(p,p)>1.98){color=vec4(0.);return;}
-  vec2 jitter=vec2(sin(4.5*t+phase)+.5*sin(10.3*t),cos(6.6*t+phase)+.62*cos(11.4*t));
-  p-=A*mix(.031*drift,.014,ring)*jitter;
+  float ring=type==2.?smoothstep(.15,.55,F):smoothstep(.57,1.,F);
+  float blur=smoothstep(0.,.27,F);
   vec2 g=vec2(0.);vec3 H=vec3(0.);
   waves(p,t,vec4(2.7,4.1,5.9,8.2),vec4(6.5,-8.1,12.1,-14.2),vec4(.19,.14,.10,.07),g,H);
   vec2 q=p+A*g*.71;
   waves(vec2(-q.y,q.x),t,vec4(10.8,12.4,15.7,21.6),vec4(-15.,19.5,16.6,-22.1),
         vec4(.034,.029,.019,.013),g,H);
+  // Distort filaments, never the optical axis or the centre of the ring.
+  g*=smoothstep(0.,.15,rr);
   vec3 rays=spectral(H,A,q,t);
   float radius=.16+.86*F+.101*(1.-ring)+.025*A*sin(4.3*t+phase);
   float energy=.88+A*(.10*sin(t*5.9+phase)+.048*sin(t*11.1));
@@ -154,7 +149,7 @@ void main(){
     if(type==2.)flowing*=vec3(.39,.75,.91);
     if(type==4.)flowing*=.60+.49*rays;
   }
-  // Secondary mirror, vanes, and the broken rim visible out of focus.
+  // The illuminated rim can pulse while the centre remains stationary.
   if(ring>0.){
     vec2 displaced=p+g*A*mix(.76,.12,ring);
     vec2 fold=displaced+.082*A*sin(q.yx*15.+vec2(8.1,-5.2)*t);
@@ -166,20 +161,19 @@ void main(){
     vec3 leftRight=.54+.46*cos(vec3(0.,2.1,4.2)+p.x*2.-p.y+2.7*sin(t*4.2+phase)+4.*g.x);
     vec3 pool=vec3(.10,.145,.21)+.14*leftRight;
     float edge=exp(-54.*abs(r-radius))+.38*exp(-94.*abs(r-radius+.052));
-    float hole=smoothstep(.28,.36,r/radius);
+    float hole=smoothstep(.28,.36,length(p)/radius);
     vec3 grain=.54+.46*sin(vec3(1.,1.13,1.21)*(p.x*74.+p.y*29.+12.*g.y))*
                          sin(56.*p.y+6.*g.x);
     vec3 outer=(pool+.19*rays+.035*grain+pool*A*(bright*.55+mesh*.32-.33))*(1.-smoothstep(.91,1.03,r/radius));
     outer+=pool*(.89*edge+.55*exp(-33.*abs(r-.32*radius)));
     vec2 shell=(.3*q+.7*displaced)/radius;
-    vec3 film=local(vec3(shell,sqrt(max(0.,1.-dot(shell,shell)))));
+    vec3 film=vec3(shell,sqrt(max(0.,1.-dot(shell,shell))));
     vec3 filament=sin(16.*film+1.7*sin(9.*film.yzx+vec3(2.1,-4.,3.6)*t)+clock.y);
     vec2 interference=filament.xy+.65*filament.yz;
     float net=1./(1.+27.*min(interference.x*interference.x,interference.y*interference.y));
     float crest=smoothstep(-.31,.7,p.y+.18*sin(3.*t+3.*p.x));
     outer+=A*vec3(.66,.91,1.)*net*(.07+.97*crest)*(.42+.58*mesh)*(1.-smoothstep(.94,1.03,r/radius));
-    outer*=mix(.67,1.,smoothstep(.0,.062,crossBar))*hole;
-    outer+=.035*rays*disk;
+    outer=(outer+.035*rays*disk)*hole;
     flowing=mix(flowing,outer,ring);
   }
   float d=length(p);
@@ -188,69 +182,78 @@ void main(){
   vec3 light=mix(focused,flowing,blur);
   light*=mix(vec3(1.),tint,.52)*energy*profile.y;
   light+=.034*vec3(.48,.76,1.)*exp(-dot(p,p)*2.);
-  light*=1.-smoothstep(1.16,1.40,length(uv)*1.53);
-  color=vec4(1.-exp(-light*1.73),1.);
+  // The emissive field exhausts its reach before the soft halo fades.
+  // Store straight alpha like the rest of the sky catalogue.
+  vec3 glow=(1.-exp(-max(light,vec3(0.))*1.73))*(1.-smoothstep(2.89,5.29,rr));
+  float opacity=max(max(glow.r,glow.g),glow.b);
+  float alpha=base.a+opacity*(1.-base.a);
+  color=vec4((glow+base.rgb*base.a*(1.-glow))/max(alpha,.00001),alpha);
 }`;
 
-// Keep the native-size optical surface small even on a high-DPI monitor.
-// The fallback still projects a refracted light if the GPU is unavailable.
-function makeOptics(canvas){
-  if(typeof THREE==='undefined')return null;
-  const gl=canvas.getContext('webgl2',{alpha:false,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:true});
-  if(!gl)return null;
-  const scene=new THREE.Scene(),camera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
-  const clock=new Float32Array(4),tint=new Float32Array(3);
-  const profile=new Float32Array(2),viewAngle=new Float32Array(2);
-  const geometry=new THREE.BufferGeometry();
-  geometry.setAttribute('position',new THREE.Float32BufferAttribute([-1,-1,0,3,-1,0,-1,3,0],3));
-  // Keep the version directive on the standalone shaders for offline GLSL
-  // validation. Three inserts it before its own defines at runtime.
-  const source=shader=>shader.replace(/^#version 300 es\n/,'');
-  const material=new THREE.RawShaderMaterial({
-    name:'StellarRefraction',glslVersion:THREE.GLSL3,
-    vertexShader:source(opticsVertex),fragmentShader:source(opticsFragment),
-    uniforms:{clock:{value:clock},tint:{value:tint},profile:{value:profile},viewAngle:{value:viewAngle}},
-    blending:THREE.NoBlending,depthTest:false,depthWrite:false,toneMapped:false
-  });
-  const lens=new THREE.Mesh(geometry,material);
-  lens.frustumCulled=false;
-  scene.add(lens);
-  let renderer,compiling=true,failed=false,disposed=false;
+// Enrich the sky catalogue in the map renderer before the common sky,
+// cloud and terrain passes. Never write into the source catalogue. This
+// also lets a stationary observer animate light without a canvas upload.
+function makeOptics(gl,redraw){
+  const batch=createShaderBatch(gl),job=batch.begin('StellarLight');
+  job.shader(gl.VERTEX_SHADER,opticsVertex);
+  job.shader(gl.FRAGMENT_SHADER,opticsFragment);
+  let frame,texture,width,height,uniform,failed=false,disposed=false;
+  const target=gl.TEXTURE_2D;
   function fail(error){
+    if(disposed||gl.isContextLost())return;
     failed=true;
-    if(!disposed)console.warn('Stellar refraction unavailable',error);
+    console.warn('Stellar light unavailable',error);redraw();
   }
-  async function prepare(){
-    try{
-      renderer=new THREE.WebGLRenderer({canvas,context:gl,depth:false});
-      renderer.autoClear=false;
-      renderer.debug.onShaderError=(context,program)=>fail(context.getProgramInfoLog(program));
-      await renderer.compileAsync(scene,camera);
-    }catch(error){fail(error)}
-    finally{compiling=false}
-  }
-  prepare();
+  batch.ready().then(()=>{
+    if(disposed){releaseMapProgram(gl,job.program);return}
+    const loc=name=>gl.getUniformLocation(job.program,name);
+    uniform={clock:loc('clock'),profile:loc('profile'),tint:loc('tint'),
+      image:loc('image'),catalogue:loc('catalogue')};
+    redraw();
+  },fail);
   return {
-    get failed(){return failed||gl.isContextLost()},
-    draw(p,t,wave,f,yaw=0,pitch=0){
-      if(compiling||disposed||this.failed)return false;
-      clock[0]=t*(p.speed??1);clock[1]=p.hip%139/22;clock[2]=wave;clock[3]=f;
-      profile[0]=p.profile??(p.warmth>.73?3:0);profile[1]=p.strength??1;
-      viewAngle[0]=yaw;viewAngle[1]=pitch;
-      for(let i=0;i<3;i++)tint[i]=p.rgb[i]/255;
+    gl,get failed(){return failed},get ready(){return !!uniform&&!failed},
+    expose(catalog,p,t,wave,focus,x,y,diam,room){
+      if(!this.ready||disposed)return;
+      // Stable allocation throughout the flight. Bound expensive volume
+      // samples by the available eyepiece size, independent of screen DPI.
+      const k=Math.min(devicePixelRatio,1.5,500/room,Math.sqrt(1050000/(innerWidth*innerHeight)));
+      const w=Math.max(1,Math.round(innerWidth*k)),h=Math.max(1,Math.round(innerHeight*k));
+      frame??=gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER,frame);
       try{
-        // Telescope owns the lens backing size and its independent CSS zoom.
-        renderer.setViewport(0,0,canvas.width,canvas.height);
-        renderer.render(scene,camera);
+        if(w!==width||h!==height){
+          texture??=gl.createTexture();gl.bindTexture(target,texture);
+          gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+          gl.texParameteri(target,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+          gl.texParameteri(target,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+          gl.texImage2D(target,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,target,texture,0);
+          gl.bindTexture(target,catalog);
+          if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)
+            return fail('Incomplete sky target');
+          width=w;height=h;
+        }
+        gl.viewport(0,0,w,h);gl.useProgram(job.program);
+        gl.uniform1i(uniform.catalogue,5);
+        gl.uniform4f(uniform.clock,t*p.speed,p.hip%139/22,wave,focus);
+        gl.uniform2f(uniform.profile,p.profile,p.strength);
+        gl.uniform3f(uniform.tint,p.rgb[0]/255,p.rgb[1]/255,p.rgb[2]/255);
+        gl.uniform4f(uniform.image,x/innerWidth,y/innerHeight,3.06*innerWidth/diam,-3.06*innerHeight/diam);
+        renderMapPass(gl,job.program);
       }catch(error){fail(error)}
-      return !this.failed;
+      finally{
+        gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+        gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
+        gl.activeTexture(gl.TEXTURE5);gl.bindTexture(target,failed?catalog:texture);
+      }
     },
     release(){
       if(disposed)return;
       disposed=true;
-      canvas.width=canvas.height=1;
-      // r187 stops polling a disposed material even after context loss.
-      geometry.dispose();material.dispose();renderer?.dispose();
+      if(texture)gl.deleteTexture(texture);
+      if(frame)gl.deleteFramebuffer(frame);
+      if(uniform)releaseMapProgram(gl,job.program);
     }
   };
 }
@@ -258,6 +261,7 @@ function makeOptics(canvas){
 // Project tilted, branching arcs with variable reach and depth attenuation.
 function drawSoftLight(ctx,p,t,a,f,yaw=0,pitch=0){
   ctx.save();ctx.globalCompositeOperation='lighter';
+  if(p.profile===2)f=Math.min(1,f*1.82);
   t*=1.19*(p.speed??1);
   const seed=p.hip%139/22,phase=t*5+seed,w=ctx.canvas.width/2;
   const pulse=clamp((Math.sin(2.42*t+seed)+.26*Math.sin(4.31*t-2*seed)+.58)/1.39,0,1);
@@ -268,10 +272,9 @@ function drawSoftLight(ctx,p,t,a,f,yaw=0,pitch=0){
     ctx.restore();return;
   }
   const radius=.26+.76*f+.024*a*Math.sin(phase);
-  ctx.translate(.055*a*Math.sin(phase),.041*a*Math.cos(1.34*phase));
   ctx.scale(radius,radius);
   if(f>.74){
-    ctx.beginPath();ctx.arc(0,0,1,0,TAU);ctx.arc(0,0,(f-.74)*1.26,0,TAU);
+    ctx.beginPath();ctx.arc(0,0,2,0,TAU);ctx.arc(0,0,(f-.74)*1.26,0,TAU);
     ctx.clip('evenodd');
   }
   if(f>.74)glow(ctx,0,0,1.1,[[0,'#bbc5e8'],[.45,'#463764'],[.87,'#163e63'],[.91,'#9ad1ee'],[1,'#0000']]);
@@ -290,7 +293,7 @@ function drawSoftLight(ctx,p,t,a,f,yaw=0,pitch=0){
       const k=1/(1.04-.16*depth);
       ctx.lineTo((x*co+z*si)*k,(y*cp-(z*co-x*si)*sp)*k);
       if(j%8===0){
-        ctx.globalAlpha=clamp(.19+.11*depth,.03,.35);ctx.lineWidth=.018;ctx.stroke();
+        ctx.globalAlpha=clamp(.11+.06*depth,.025,.18);ctx.lineWidth=.018;ctx.stroke();
         ctx.globalAlpha*=.28;ctx.lineWidth=.088;ctx.stroke();ctx.beginPath();
         ctx.moveTo((x*co+z*si)*k,(y*cp-(z*co-x*si)*sp)*k);
       }

@@ -70,7 +70,7 @@ async function readElevation(img,relief){
     const height=h/255*(.55+.45*ridgesAt(x,y))*ease01(Math.abs(1-r)*40);
     if(r<.455||r>.57)return height;
     const [sx,sy,z]=secondShelf(x*ratio,y*ratio,r);
-    const cover=ease01((z-.845)/.068)*(1-ease01((z-1.05)/.062));
+    const cover=shelfWeight(z);
     return height+cover*(glacierHeight(sx,sy)-height);
   }
   const w=img.width,h=img.height,a=await heightChannel(img);
@@ -83,9 +83,9 @@ async function readElevation(img,relief){
       x*=scale;y*=scale;d*=scale;
     }
     if(d>=.87){
-      if(d>=1.112)return iceHeight(x,y,d);
+      if(d>=shelfEnd)return iceHeight(x,y,d);
       const h=glacierHeight(x,y);
-      return d<=1.05?h:h+(iceHeight(x,y,d)-h)*ease01((d-1.05)/.062);
+      return d<=shelfOuter?h:h+(iceHeight(x,y,d)-h)*(1-shelfWeight(d));
     }
     lat??=Carto.latitude(d);lon??=Carto.inverse(lat,Math.atan2(x,y)/RAD);
     const u=(lon/360+1.5)*w-.5,v=clamp((.5-lat/180)*h-.5,0,h-1.001);

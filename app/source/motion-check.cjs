@@ -148,6 +148,65 @@ for(let i=0;i<4;i+=2){
   assert(w>300&&w<=390&&h>700&&h<=844);
   assert.deepEqual(canvasLoop.frames[i+1],[780,1688]);
 }
+// The CPU observer can resume from a background tab with no dirty frame.
+// Its first RAF establishes the epoch. Subsequent RAFs must advance time.
+{
+  const resume=Function('framePacer',app.slice(app.indexOf('function tick('),app.indexOf('function play('))+`
+    const ready=true,playing=true,seeking=false,realtime=false,speed=3600,active='';
+    const innerWidth=384,innerHeight=708,document={hidden:false},pacing=framePacer();
+    const Lookout={active:()=>true,detached:()=>true,seaVisible:()=>false};
+    let tickFrame=0,last=null,elapsed=0,time=0,dirty=false;
+    const nextTick=()=>{},clock=nextTick,render=nextTick,setTime=t=>{time=t};
+    return t=>{tick(t);return time};
+  `)(framePacer);
+  assert.equal(resume(70000),0);
+  assert(resume(70050)>0);
+  assert(Math.abs(resume(70100)-360000)<1e-6);
+}
+// A late paint is repaid gradually. Check the actual simulated angle and
+// the largest visible step on both sides of the old 250 ms cutoff.
+for(const hz of [3,4,5,6,8,15,30,60,90,120]){
+  const clock=framePacer();
+  const frame=1/hz;
+  let wall=0,simulation=0;
+  for(let i=0;i<180;i++){
+    const dt=i===30?.35:frame;
+    const step=clock.clockStep(dt,3600);
+    wall+=dt;simulation+=step;
+    assert(step>0&&step<=1.35*frame+1e-10,'orbital jump at '+hz+' fps');
+    if(i===29||i===179)assert(Math.abs(simulation-wall)<1e-8,'lost time at '+hz+' fps');
+  }
+  assert.equal(clock.clockStep(1,3600),frame,'one-second jump at 3600×');
+  assert.equal(clock.clockStep(frame,3600),frame,'unexpected catch-up after suspension');
+  assert.equal(clock.clockStep(.5,1),.5);
+  clock.clockStep(.2,3600);
+  assert.equal(clock.clockStep(1/60,-3600),1/60,'reversed an old clock debt');
+  clock.clockStep(.2,-3600);clock.resetClock();
+  assert.equal(clock.clockStep(1/60,-3600),1/60);
+}
+{
+  const clock=framePacer();
+  let delta=0;
+  for(const hz of [120,3,30,4,60]){
+    for(let i=0;i<60;i++)delta+=clock.clockStep(1/hz,900)-1/hz;
+    assert(Math.abs(delta)<1e-9,'clock failed to adapt to '+hz+' fps');
+  }
+  clock.resetClock();
+  assert.equal(clock.clockStep(1/60,3600),1/60);
+}
+// A recurring missed pair of vsyncs must not reduce the clock rate.
+for(const peak of [3,6]){
+  const clock=framePacer();
+  let delta=0,min=Infinity,max=0;
+  for(let i=0;i<600;i++){
+    const dt=(i%3===2?peak:1)/60;
+    const step=clock.clockStep(dt,3600);
+    delta+=step-dt;
+    if(i>300){min=Math.min(min,step);max=Math.max(max,step)}
+  }
+  assert(Math.abs(delta)<.09,'repeating frame jitter slowed the orbit');
+  assert(max<1.6*min,'irregular display cadence leaked into orbital motion');
+}
 const loaded=framePacer();
 for(let i=0;i<20;i++)loaded.update(1000/30,true);
 loaded.update(50,true);

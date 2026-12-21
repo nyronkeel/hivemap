@@ -138,16 +138,15 @@ function orbitPoint(body,angle,o,heights){
 function skyClearance(v,o){
   const f=v.flight,r=f.ratio*Math.max(1,o.radius*.01),h=f.ratio*o.domeKm/MODEL_RADIUS_KM;
   const x=f.ex*f.ratio/r,y=f.ey*f.ratio/r,z=(f.z+f.D*v.s)*f.ratio/h;
-  const labelSpace=o.labels&&f.R?ease01((v.zoom-.56)/.16)*Math.min(.48,72/f.R):0;
   return (u,w,a,disc=false)=>{
     const dx=u/r-x,dy=w/r-y,dz=a/h-z;
     const length2=Math.max(1e-8,dx*dx+dy*dy+dz*dz);
     const nearest=-(x*dx+y*dy+z*dz)/length2;
     const t=clamp(nearest,0,disc?1:dz<0?-z/dz:Infinity);
     const distance=Math.hypot(x+t*dx,y+t*dy,z+t*dz);
-    const background=ease01((distance-1.19-labelSpace)/.39);
+    const background=ease01((distance-1.19)/.39);
     if(!disc||nearest<=1)return background;
-    // Ease out of the label margin as the body moves in front, using
+    // Ease out of the glass margin as the body moves in front, using
     // depth in dome radii so zooming cannot change the transition.
     const front=ease01((nearest-1)*Math.sqrt(length2)/.39);
     return background+(ease01((distance-1)/.19)-background)*front;
@@ -164,6 +163,13 @@ function skyBearing(v,source,lunar){
   }
   const a=ray(source),b=ray(lunar);
   return Math.atan2(a[1]*b[2]-b[1]*a[2],a[0]*b[2]-b[0]*a[2]);
+}
+// The software overview and foreground share one opacity budget. The
+// overview receives the computed shelf fade, the foreground the raw options.
+function centralPinWeight(v,o){
+  if(!o.outer||!o.hive)return 0;
+  const weight=1-ease01((v.zoom-Hive.passage.overlay)/.21);
+  return weight>0?weight*(o.hiveFade??hiveVisibility(v)):0;
 }
 function updateCellSkies(state,v,o,sky,visible){
   const {points,lamps}=state;
@@ -185,20 +191,17 @@ function updateCellSkies(state,v,o,sky,visible){
     points[k++]=x;points[k++]=y;points[k++]=z;points[k++]=type;
     points[k++]=size;points[k++]=power;points[k++]=phase;points[k++]=light;
   }
-  // The detailed Canvas discs are hidden by the cave lip on entry.
-  // Until they are large enough, keep the same two bodies in the depth
-  // buffer pass, at the exact projected latitude, longitude and altitude.
-  const handover=1-ease01((v.zoom-Hive.passage.overlay)/.21);
-  if(handover>0&&glow>0){
+  // Only the software overview needs pinpoints beyond the overlay.
+  // The central 3D pair shares the rock's depth buffer at every distance.
+  const power=o.solidBodies?0:entry*centralPinWeight(v,o);
+  if(power>0){
     let sun;
     for(const key of ['sun','moon']){
-      const {lat,lon}=sky[key],lunar=key==='moon';
-      const angle=(o.atlas?Carto.forward(lat,lon):lon)*RAD;
-      const radius=o.atlas?Carto.radius(lat):(90-lat)/180;
-      const scale=v.flight.ratio,altitude=orbitHeight(o,key,radius);
-      const location=[scale*radius*Math.sin(angle),scale*radius*Math.cos(angle),scale*altitude];
+      const {x,y,altitude}=orbitPose(o,key,sky[key],o.atlas);
+      const scale=v.flight.ratio,lunar=key==='moon';
+      const location=[scale*x,scale*y,scale*altitude];
       if(!lunar)sun=location;
-      if(o[key])point(...location,lunar?-1:1,.80*(lunar?moonRadius:sunRadius),glow*handover,
+      if(o[key])point(...location,lunar?-1:1,.80*(lunar?moonRadius:sunRadius),power,
         TAU*(o.autoPhase?sky.phase:o.phase/100),lunar?skyBearing(v,sun,location):intensity);
     }
   }

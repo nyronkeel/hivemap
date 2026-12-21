@@ -366,6 +366,27 @@ async function createSurface(canvas, loadingImages, compact=false) {
     }
     ${weatherGLSL}
     ${skyVolumeGLSL}
+    // A lens profile on the physical disk. The radial latitude belongs
+    // to the chart, but the bearing must stay smooth over stretched oceans.
+    vec3 domeNormal(vec2 xy,vec2 uv){
+      vec2 axis=dot(xy,xy)>1.e-16?normalize(xy):vec2(0.,1.);
+      float lat=(.5-clamp(uv.y,0.,1.))*PI;
+      return vec3(lightMeridian(axis,uv)*cos(lat),sin(lat));
+    }
+    float solarAltitude(vec3 n){
+      return dot(n,vec3(solarFoot.zw,sun.y));
+    }
+    float penumbra(float altitude){
+      return smoothstep(-${twilightWidth},${twilightWidth},altitude);
+    }
+    float lunarFill(vec3 n){
+      float altitude=dot(n,moonlight.xyz);
+      return moonlight.w*penumbra(altitude)*sqrt(max(0.,altitude));
+    }
+    vec3 nightSurface(vec3 surface,vec3 n){
+      vec3 ambient=vec3(.037,.059,.099)+surface*vec3(.31,.41,.54);
+      return ambient+lunarFill(n)*(vec3(.028,.045,.065)+.17*surface);
+    }
     vec2 foldUV(vec2 p){return abs(fract(.5*p)*2.-1.);}
     ${glacierGLSL}
     // Trace only the height range intersected by the ray. The cloud integral
@@ -384,14 +405,14 @@ async function createSurface(canvas, loadingImages, compact=false) {
       float d2=dot(xy,xy);
       if(d2>=.7569){
         float d=sqrt(d2),r=d*world.x;
-        float outerHeight=d<=1.05||world.x>.9||r>=1.82?0.:hills(xy);
+        float outerHeight=d<=shelfOuter||world.x>.9||r>=1.82?0.:hills(xy);
         bool second=world.x<.9&&r>.455&&r<.57;
-        if(!second&&d>=1.112)return outerHeight;
+        if(!second&&d>=shelfEnd)return outerHeight;
         // A single ice lookup site keeps four texture reads out of each
         // duplicated branch when the driver inlines the height function.
         vec3 shelf=second?secondShelf(xy*world.x):vec3(xy,d);
         float ice=glacierHeight(shelf.xy)*frustum.x;
-        return d<=1.05?ice:mix(outerHeight,ice,beltWeight(shelf.z));
+        return d<=shelfOuter?ice:mix(outerHeight,ice,beltWeight(shelf.z));
       }
       vec2 uv=diskUV(xy,true);
       float h=0.,w=0.;
@@ -414,11 +435,6 @@ async function createSurface(canvas, loadingImages, compact=false) {
     }
     float heightAt(vec2 xy){
       return chartHeightAt(chartPoint(xy,1.));
-    }
-    float lunarFill(vec2 uv){
-      float lat=(.5-uv.y)*PI;
-      float alt=sin(lat)*moonlight.y+cos(lat)*moonlight.z*cos((uv.x-.5)*TAU-moonlight.x);
-      return moonlight.w*smoothstep(-.02,.58,alt);
     }
     ${wakeGLSL}
     ${shoreGLSL}
@@ -673,7 +689,6 @@ async function createSurface(canvas, loadingImages, compact=false) {
       r/=world.x;
       vec2 raised=plane;
       vec2 uv=diskUV(p/world.x,true);
-      float lon=(uv.x-.5)*TAU, lat=(.5-uv.y)*PI;
       float land=tex(landMap,uv).r;
       vec3 albedo=world.w>.5?vec3(0.):tex(dayMap,uv);
       vec2 ux=dFdx(uv),uy=dFdy(uv);
@@ -683,14 +698,10 @@ async function createSurface(canvas, loadingImages, compact=false) {
       float l=textureLod(heightMap,vec3(uv-vec2(.00052,.00048),0.),1.).r;
       float m=textureLod(heightMap,vec3(uv+vec2(.00052,.00048),0.),1.).r;
       float relief=clamp((l-m)*4.7+(detail-.5)*min(h*3.,.22),-.6,.8);
-      // Use physical coordinates before the ice and map UV warps. At
-      // local scale use the true solar altitude for dawn and dusk.
       vec2 lightDir=physical-solarFoot.xy;
-      vec2 axes=vec2(dot(lightDir,solarFoot.zw),
-                     dot(lightDir,vec2(solarFoot.w,-solarFoot.z))*${daylightAspect});
-      float alt=max(-1.,1.-dot(axes,axes));
-      if(eye.w>0.)alt=mix(alt,sin(lat)*sun.y+cos(lat)*sun.z*cos(lon-sun.x),eye.w);
-      float daylight=mix(1.,smoothstep(-.19,.25,alt),sun.w);
+      vec3 n=domeNormal(physical,uv);
+      float alt=solarAltitude(n);
+      float daylight=mix(1.,penumbra(alt),sun.w);
       float lit=mix(1.,.76+.40*sqrt(max(0.,alt)),sun.w);
       float pole=world.w*(1.-smoothstep(.046,.18,r));
       float mist=material.x*(1.-pole*.84)*(1.-.52*smoothstep(.59,.92,r));
@@ -724,7 +735,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
           float iceRim=shelfBase(xy);
           float replace=smoothstep(.827,.85,r);
           h=mix(h,iceRim,replace);
-          land=mix(land,smoothstep(.002,.063,iceRim),replace);
+          land=mix(land,shelfCoverage(iceRim,max(1.,footprint*world.x)),replace);
           relief*=1.-replace;
         }
         float slope=1.+relief*(material.w-.65)*smoothstep(.056,.18,r)*.65;
@@ -860,15 +871,13 @@ async function createSurface(canvas, loadingImages, compact=false) {
       surface*=lit;
       vec3 result=surface;
       if(sun.w>0.){
-        // Emphasise the moving pool of daylight in the overview. The
-        // geographic terminator, city lights and local sky keep their UTC.
+        // Concentrate the beam under the Sun without using the bright
+        // core as the shadow boundary. Neither depends on camera tilt.
         float surveyGlow=1.-eye.w;
-        float pool=surveyGlow*max(alt,0.)*(1.-smoothstep(.01,.38,dot(lightDir,lightDir)));
-        result+=vec3(.078,.046,.016)*pool;
+        float pool=surveyGlow*max(alt,0.)*exp2(-9.*dot(lightDir,lightDir));
+        result+=vec3(.115,.073,.03)*pool;
         if(daylight<1.){
-          float moon=lunarFill(uv);
-          vec3 night=vec3(.037,.059,.099)+surface*vec3(.31,.41,.54);
-          night+=moon*(vec3(.028,.045,.065)+.17*surface);
+          vec3 night=nightSurface(surface,n);
           night*=1.-.37*surveyGlow;
           if(material.y>0.){
             float lights=textureGrad(lightMap,uv,ux*.68,uy*.68).r;
@@ -885,7 +894,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
           }
           result=mix(night,result,daylight);
         }
-        float dusk=exp(-abs(alt)*9.)*sun.w*(1.-pole);
+        float dusk=exp(-abs(alt)*21.)*sun.w*(1.-pole);
         result+=vec3(.22,.067,.012)*dusk*(.3+.7*mist);
       }
       float far=smoothstep(-.15,1.,-plane.y);
@@ -935,20 +944,20 @@ async function createSurface(canvas, loadingImages, compact=false) {
         float d=r/world.x;
         bool second=world.x<.9&&r>.455&&r<.57;
         vec3 shelf=second?secondShelf(p):vec3(p/world.x,d);
-        float ice=beltWeight(shelf.z);
+        // Project both shelves at the hit point, including grazing rays.
+        float footprint=view.z*max(.001,abs(direction.z))*camera.w/max(1.e-8,rayT);
+        float shelfPx=max(1.,footprint*(second?1./2.78:world.x));
         #ifdef GROUND_PASS
           float distanceM=rayT*METRES;
-          result=localSurface(physical,direction,distanceM,origin.z+rayT*direction.z,ice);
+          result=localSurface(physical,direction,distanceM,origin.z+rayT*direction.z,shelf,shelfPx);
           rayT=distanceM/METRES;
         #else
-          // Project one unit of the map at the actual hit distance.
-          // A grazing ray spans many more waves per pixel than a vertical ray.
-          float footprint=view.z*max(.001,abs(direction.z))*camera.w/max(1.e-8,rayT);
+          float ice=beltWeight(shelf.z);
           if(ice<1.){
             if(central)result=innerColor(plane,physical,p,r,s,direction,footprint,origin.z+rayT*direction.z,rayT)*material.z;
             else result=beyond(p,physical,q,r,direction,footprint);
           }
-          if(ice>0.)result=mix(result,shelfColor(shelf.xy,shelf.z,direction,second)*material.z,ice);
+          if(ice>0.)result=mix(result,shelfColor(shelf.xy,shelf.z,shelfPx,second)*material.z,ice);
           // Use the chart radius to pick the belt, but actual physical
           // distances for irradiance. Preserve Earth's UTC terminator.
           if(homeStrength>0.&&d>.966&&r<1.6){
@@ -970,7 +979,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
         float forward=-(dot(direction.xy,vec2(sin(a),cos(a)))*c+direction.z*s);
         gl_FragDepth=1.-2./(2.+max(0.,rayT*METRES*forward));
       #endif
-      color=vec4(result,sky?eye.w:mix(fade,1.,1.-smoothstep(1.05,1.112,r/world.x)));
+      color=vec4(result,sky?eye.w:mix(fade,1.,1.-smoothstep(shelfOuter,shelfEnd,r/world.x)));
     }`;
   shader(gl.VERTEX_SHADER,vertex);
   function variant(define){
@@ -988,6 +997,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
   draw.compact=compact;
   let caps,cavern,basins,mist,ocean,neighbours,linked;
   const skyPoints=createSkyPoints(gl,program,shaders);
+  const luminaries=createLuminaries(gl,program,shaders);
   const prepared={pending:true,regionSize};
   const chartCaps=createChartCaps(gl,program,shaders);
   const lightsInCell=createCellLights(gl,program,shaders);
@@ -1061,7 +1071,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
   function viewUniforms(p){
     const loc=k=>gl.getUniformLocation(p,k);
     gl.uniform1i(loc('terrainSteps'),84);
-    return {p,terrainQuality:loc('terrainQuality'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight'].map(loc),
+    return {p,terrainQuality:loc('terrainQuality'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight','localBearing'].map(loc),
       cameraLoc:loc('camera'),frustumLoc:loc('terrainLens'),centerLoc:loc('centerPx'),catalogLoc:loc('catalog'),
       homesLoc:loc('homeSources[0]'),strengthLoc:loc('homeStrength'),
       fieldLoc:loc('groundFrame'),detailLoc:loc('groundDetail'),swell:loc('swell'),waterTap:loc('waterTap'),met:loc('met'),
@@ -1293,6 +1303,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       }else gl.texSubImage2D(target,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,layer.canvas);
       catalogRevision=layer.revision;
     }
+    if(layer.expose){layer.expose(gl,catalogTexture);gl.useProgram(program)}
   }
   function draw(v,o,sky){
     oceanTraffic=false;
@@ -1376,9 +1387,8 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.uniform4f(locations[0],v.x,v.y,v.r,canvas.height);
       gl.uniform4f(locations[1],v.s,v.c,v.a,v.flight.blend);
       gl.uniform4f(locations[2],sky.sun.lon*Math.PI/180,Math.sin(lat),Math.cos(lat),o.shading?1:0);
-      const declination=sky.moon.lat*RAD;
-      gl.uniform4f(locations[7],sky.moon.lon*RAD,Math.sin(declination),Math.cos(declination),
-        o.moon&&o.shading?.5-.5*Math.cos(TAU*(o.autoPhase?sky.phase:o.phase*.01)):0);
+      gl.uniform4f(locations[7],...skyDirection(sky.moon),moonFlux(sky,o));
+      gl.uniform1f(locations[8],localBearingWeight(scale));
       // Satellite glow covers whole districts. Dim it while descending,
       // before the street renderer takes over the individual light sources.
       const glow=o.lights*.01*(1-.63*ease01((Math.log2(Math.max(1,scale))-5)/2.5));
@@ -1386,8 +1396,8 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.uniform4f(locations[4],o.cloudShift,o.atmosphere/100,o.glint/100,o.outer&&o.expanded&&o.atlas?1:0);
       gl.uniform4f(locations[5],o.outer?OUTER_RATIO:1.,o.fog/100,o.grid?1:0,o.atlas?1:0);
       if(locations[6]){
-        const {u,w,ax,ay}=daylightEllipse(sky.sun,o.atlas);
-        gl.uniform4f(locations[6],u,w,ax,ay);
+        const {x,y,sin,cos}=skyOrbit(sky.sun,o.atlas);
+        gl.uniform4f(locations[6],x,y,sin*Math.cos(lat),cos*Math.cos(lat));
       }
       const radius=v.r*(o.outer?OUTER_RATIO:1);
       const f=v.flight,near=ease01((Math.log2(f.scale)-4)/3);
@@ -1451,6 +1461,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
     if(probe?.skip!=='domes'){
       probe?.begin('domes');
       if(inHive||o.homeSky)skyPoints(v,neighbours,inHive);
+      luminaries(v,o,sky,inHive,dayTexture);
       if(o.outer&&o.nested&&o.shells&&v.zoom<2.35)chartCaps(v,o,reflect);
       // Draw in the air pocket before the outer glass can write depth.
       // The ocean is composited afterwards and never supplies light positions.
