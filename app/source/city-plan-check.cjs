@@ -123,9 +123,22 @@ for(const b of a.buildings){
         assert.equal(m[12*8+6]===m[6],hip);
       }
       for(let k=0;k<m.length;k+=8){
-        const corner=m[k+7]>>11;
+        const tag=m[k+7];
+        assert.equal(tag<0,!b.gable&&m[k+2]>0,'Only the flat cap and eaves use anchors');
+        let corner;
+        if(tag<0){
+          // A level cap and its upper wall vertices share a DEM sample.
+          // Decode both local axes before comparing buffered copies.
+          const code=-tag-1,x=code&4095,y=code>>12;
+          assert.equal(x,Math.round(u*4095));
+          assert.equal(y,Math.round(v*4095));
+          corner=k<cap?Number(x===4095)+2*Number(y===4095):0;
+          m[k+7]=m[k+2];
+        }else{
+          corner=tag>>11;
+          m[k+7]-=corner*2048;
+        }
         assert.equal(corner,k<cap?east-i+2*(south-j):0);
-        m[k+7]-=corner*2048;
         const scale=k<cap?(corner>=2?southSpan:span):metres(y+south);
         m[k]=(m[k]+(k<cap?-(corner&1):i))*scale;
         m[k+1]=(m[k+1]+(k<cap?-(corner>>1):j))*scale;
