@@ -1,3 +1,8 @@
+// Shared by the temporary silhouette and the permanent 2D cliff.
+function hiveContours(){
+  return hiveContours.rows??=cavernMesh(true);
+}
+
 // Coordinates are in tile units relative to the projected centre. Allow
 // three tile texels for antialiasing and filtering, plus two screen pixels.
 function rockProjector(v,canvas,size,dx,dy,scale,target){
@@ -329,10 +334,12 @@ function createFallback(canvas, images) {
     }
     storm.putImageData(swirl,0,0);
     const world={ice:ice.canvas,iceData,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas};
-    // A disconnected tab may have the Earth but no cached outer worlds.
-    if(!images.hive)return world;
-    const side=images.hive.width,hive=layer(side,side,true);
-    hive.drawImage(images.hive,0,0);
+    return {...world,sample};
+  }
+  function preview(image){
+    const {sample}=world;
+    const side=image.width,hive=layer(side,side,true);
+    hive.drawImage(image,0,0);
     // The overview encodes positive relief above 128 in alpha. Bake the
     // snow only once, before converting the overview to an opaque map.
     const owner=basinLevels(Hive.cells,Hive.span,side,true);
@@ -359,7 +366,8 @@ function createFallback(canvas, images) {
     const rim=hive.createRadialGradient(side/2,side/2,side*.486,side/2,side/2,side*.5);
     rim.addColorStop(0,'black');rim.addColorStop(1,'transparent');
     hive.globalCompositeOperation='destination-in';hive.fillStyle=rim;hive.fillRect(0,0,side,side);
-    return {...world,hive:hive.canvas,basinWater};
+    Object.assign(world,{hive:hive.canvas,basinWater});
+    sheet=null;
   }
   const world=surroundings();
   let sheet,wet,filmImage;
@@ -384,7 +392,7 @@ function createFallback(canvas, images) {
     pattern.setTransform({a:d*k,b:-b*k,c:-c*k,d:a*k});
     return pattern;
   }
-  const rock=rockPattern(images.ledge);
+  let rock=null;
   // A single, world-locked relief for all the surrounding caverns. The
   // flattened hive is sampled once, never per neighbour on a camera turn.
   const horizon=90;
@@ -465,7 +473,7 @@ function createFallback(canvas, images) {
     const key=[size,a,s,c,dx,dy,scale,target,x,y,r,canvas.width,canvas.height].join('/');
     if(cave?.key!==key){
       if(!rows){
-        rows=cavernMesh(true);
+        rows=hiveContours();
         lower=new Float64Array(rows[0].length/3*4);
         upper=new Float64Array(lower.length);
       }
@@ -656,6 +664,10 @@ function createFallback(canvas, images) {
       dst.putImageData(image,0,0);
     }
   };
+  streamHive(draw,{
+    compact:innerWidth<700||navigator.deviceMemory<=4,alive:()=>true,preview,
+    finish(photo){rock=rockPattern(photo);cave=plateau=null}
+  });
   return draw;
   // Cache a translucent annulus instead of clipping the two maps together
   // at the foot of the dome. This also covers the twilight mask's cutoff.
@@ -987,6 +999,6 @@ function createFallback(canvas, images) {
         }
       }
     }
-    if(o.hive&&o.outer)rockOpening(camera,o);
+    if(o.hive&&o.outer&&rock)rockOpening(camera,o);
   };
 }

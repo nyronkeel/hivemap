@@ -46,8 +46,11 @@ const Lookout=(()=>{
       Math.abs(goal.yaw-cam.yaw)<.04&&Math.abs(streetLens.pitch-pitch/RAD)<.04;
   }
   function restoreLens(to){
-    if(gpu&&!reduced&&streetLens?.observer&&cam.zoom>maxZoom()*.12){
-      returning={lens:streetLens,from:{...streetLens},to,elapsed:0};
+    const height=(v?.flight?.alt??Infinity)*2e7;
+    if(gpu&&!reduced&&ready&&(streetWeight(streetLens,height)>0||streetWeight(to,height)>0)){
+      const from=streetLens??{pitch:-4,field:2*Math.atan(innerWidth/(1.9*innerHeight))/RAD,height:1.8,aperture:0};
+      streetLens={...from};
+      returning={lens:streetLens,from,to,elapsed:0};
     }else{
       streetLens=to;returning=null;
     }
@@ -59,12 +62,22 @@ const Lookout=(()=>{
       if(returning){
         if(streetLens!==returning.lens){returning=null;return}
         const {from,to}=returning;
-        const t=ease01((returning.elapsed+=dt)/.58);
+        // A remote street target can have very different optics. Swap
+        // while both lenses are invisible, or ease a nearby change in place.
+        const height=v.flight.alt*2e7;
+        if(!streetWeight(from,height)&&!streetWeight(to,height)){
+          streetLens=to;returning=null;dirty=true;return;
+        }
+        if(to&&Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty)*2e7>150){
+          adjusting=true;return;
+        }
+        const t=ease01((returning.elapsed+=Math.min(.1,dt))/.58);
         const field=to?.field??2*Math.atan(innerWidth/(1.9*innerHeight))/RAD;
         streetLens.pitch=from.pitch+((to?.pitch??-4)-from.pitch)*t;
         streetLens.height=from.height+((to?.height??1.8)-from.height)*t;
         streetLens.field=from.field*Math.pow(field/from.field,t);
-        streetLens.aperture=to?1:1-t;
+        const aperture=from.aperture??1;
+        streetLens.aperture=aperture+((to?1:0)-aperture)*t;
         if(t===1){streetLens=to;returning=null}else adjusting=true;
         dirty=true;
       }
@@ -80,13 +93,17 @@ const Lookout=(()=>{
     if(aimKey!==key){
       streetTarget(o.lat,o.lon,yaw/RAD);aimKey=key;
     }
+    // Similar star angles at different sites must never teleport the eye.
+    // Only track sidereal drift at the same, fully acquired observing site.
+    if(track)track=cam.zoom===maxZoom()&&Math.abs(goal.yaw-cam.yaw)<.4&&
+      Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty)*2e7<.3;
     // Interpolate angles, but interpolate focal length logarithmically so
     // pulling out of a magnified view does not jump to a wide field.
     const dome=modeName==='dome',elevation=dome?90:pitch/RAD;
     const field=scope?2*Math.atan(Math.tan(39*RAD)/2**(scope.scale/8.5))/RAD:dome?135:viewAngle;
     if(!streetLens?.observer){
       const source=streetLens??{pitch:-cam.tilt,field:2*Math.atan(innerWidth/(1.9*innerHeight))/RAD,height:1.8};
-      streetLens={...source,observer:true};
+      streetLens={...source,observer:true,aperture:1};
     }
     // Let small sky corrections settle as quickly as the street camera,
     // retaining a longer easing interval for a large telescope slew.
@@ -617,5 +634,5 @@ const Lookout=(()=>{
     refresh();
   }
   return {active:activeView,flat,detached,seaVisible,bind,draw,exit,open,key,help,selectStar,refresh,
-    prepare,step,recover,adjusting:()=>adjusting,follow,releaseScope,acquired,visible,capture};
+    prepare,step,recover,adjusting:()=>adjusting,restoreLens,follow,releaseScope,acquired,visible,capture};
 })();

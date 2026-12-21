@@ -123,7 +123,7 @@ const canvasLoop=Function('framePacer','detailFade',[
   app.slice(app.indexOf('let tickFrame='),app.indexOf('let layout;')),
   app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
   `
-  const gpu=false,ready=true,playing=false,innerWidth=390,innerHeight=844,dpr=2,speed=1;
+  const gpu=false,ready=true,reduced=false,playing=false,innerWidth=390,innerHeight=844,dpr=2,speed=1;
   const o={outer:true,hive:true,quality:1},cam={zoom:.067},earth={},renderer={},pointers=new Set();
   const idle=()=>false,document={body:{classList:{toggle:idle}}},Telescope={active:idle},Lookout=Telescope;
   const requestAnimationFrame=idle,clock=idle,frames=[];
@@ -131,7 +131,7 @@ const canvasLoop=Function('framePacer','detailFade',[
   const cameraMoving=()=>motion,advanceCamera=()=>{motion=false};
   function render(){frames.push([earth.width,earth.height]);dirty=false}
   resolution();
-  return {frames,tick,pointers,cam,drag(){moved=dirty=true},step(){motion=true}};
+  return {frames,tick,pointers,cam,renderer,drag(){moved=dirty=true},step(){motion=true}};
   `
 ].join('\n'))(framePacer,detailFade);
 canvasLoop.pointers.add(1);
@@ -140,11 +140,20 @@ canvasLoop.pointers.clear();canvasLoop.tick(117);
 canvasLoop.cam.zoom=74;
 canvasLoop.step();canvasLoop.tick(134);canvasLoop.tick(151);canvasLoop.tick(168);
 assert.equal(canvasLoop.frames.length,4);
+canvasLoop.renderer.animateHive=()=>true;
+canvasLoop.tick(185);
+assert.equal(canvasLoop.frames.length,5,'the loader keeps moving while the clock is paused');
 for(let i=0;i<4;i+=2){
   const [w,h]=canvasLoop.frames[i];
   assert(w>300&&w<=390&&h>700&&h<=844);
   assert.deepEqual(canvasLoop.frames[i+1],[780,1688]);
 }
+const loaded=framePacer();
+for(let i=0;i<20;i++)loaded.update(1000/30,true);
+loaded.update(50,true);
+assert.equal(loaded.pixels,950000,'one late frame is not sustained pressure');
+for(let i=0;i<28;i++)loaded.update(36,true);
+assert(loaded.pixels<950000);
 const stalled=framePacer();
 for(let i=0;i<10;i++)stalled.update(600,true);
 assert(stalled.pixels<950000);

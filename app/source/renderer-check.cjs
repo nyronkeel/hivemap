@@ -23,6 +23,7 @@ async function sample(page,mode,scene='hive'){
       return s.street&&s.ready===9&&s.cars>0&&s.lamps>0&&v.flight.street?.weight===1&&
         a?.level===1&&a.horizon&&!a.changing;
     }
+    if(scene==='hive'&&renderer.hivePending?.())return false;
     const tiles=atlas.status();
     return cam.zoom===(scene==='home'?1:.067)&&tiles.loaded+tiles.errors===tiles.total;
   },scene);

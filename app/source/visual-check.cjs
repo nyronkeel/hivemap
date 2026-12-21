@@ -95,7 +95,7 @@ async function surfaceTest(){
   // Canvas must use the same red-only relief and world scale regardless
   // of decode size. The startup bitmap is closed before the first draw.
   const rock=Function('layer','ctx',
-    code.slice(code.indexOf('  function rockPattern('),code.indexOf('  const rock=rockPattern('))+';return rockPattern')(
+    code.slice(code.indexOf('  function rockPattern('),code.indexOf('  let rock=null;'))+';return rockPattern')(
     width=>({
       canvas:{width},drawImage(){},
       getImageData(){return {data:new Uint8ClampedArray([110,9,4,255,110,212,190,255,145,9,4,255])}},

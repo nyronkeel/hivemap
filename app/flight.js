@@ -201,7 +201,6 @@ function turn(yaw,tilt){
   matchMode();dirty=true;
 }
 function moveByKey(dx,dy){
-  if(waitingAtRim())Object.assign(goal,cam);
   if(!onStreet())return pan(dx*75,dy*75);
   const view=centralView(goal),step=1.65*view.r/20000000;
   pan(dx*step,dy*step*view.s);
@@ -221,9 +220,6 @@ function pan(dx,dy){
   matchMode();dirty=true;
 }
 function zoom(f,cx,cy,absolute=false){
-  // A reverse gesture starts at the visible rim, even when a previous
-  // zoom-out requested a destination beyond a still-loading basin.
-  if(!absolute&&f>1&&waitingAtRim())Object.assign(goal,cam);
   // Reciprocal wheel and pinch events can land a few ULPs below the
   // street limit. Keep the exact endpoint used by walking and the lens.
   const prev=goal.zoom,limit=maxZoom(),scaled=prev*f;
@@ -277,10 +273,8 @@ function landHere(){
   goal.tilt=12;goal.zoom=maxZoom();
   constrain();o.spin=0;matchMode();dirty=true;closePanel(false);
 }
-const awaitingHive=()=>o.hive&&o.outer&&goal.zoom<.84&&typeof renderer!=='undefined'&&renderer?.hivePending?.();
-const waitingAtRim=()=>cam.zoom===.84&&awaitingHive();
 const cameraMoving=()=>cam.tilt!==goal.tilt||cam.yaw!==goal.yaw||
-  (cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty)&&!waitingAtRim();
+  cam.zoom!==goal.zoom||cam.tx!==goal.tx||cam.ty!==goal.ty;
 // At full descent viewFrame gives D*sin(tilt) = streetHeight in metres.
 // The horizontal offset needs no projection, terrain or city tile lookup.
 function streetOffset(p){
@@ -288,6 +282,10 @@ function streetOffset(p){
   return [run*Math.sin(p.yaw*RAD),run*Math.cos(p.yaw*RAD)];
 }
 function advanceCamera(dt){
+  // Absolute presets, sliders and tracking may supply a canonical bearing
+  // after many free rotations. Keep the equivalent goal nearest the eye.
+  const turnDelta=goal.yaw-cam.yaw;
+  if(Math.abs(turnDelta)>180)goal.yaw-=360*Math.round(turnDelta/360);
   const overview=o.hive&&o.outer&&Math.min(cam.zoom,goal.zoom)<.84;
   // Large wheel bursts can request the entire approach in a single frame.
   // Limit angular travel even if the previous frame was unusually long.
@@ -309,16 +307,26 @@ function advanceCamera(dt){
   let speed=overview?Math.min(.16,dt*2.45):Math.min(.14,dt*3.4);
   // Keep enough of the approach in front of us to finish a large turn.
   if(steering&&remaining>24)speed=Math.min(speed,Math.log(.84/cam.zoom)*angle);
-  // An oblique drag can project across several screen widths on any
-  // layer. Reserve automatic clearance for travel to a new destination.
+  // During a long flight lift off vertically until both locations are
+  // within the same field of view. Derive the blend from the current
+  // error so an interrupted flight needs no stale waypoint or timer.
   const panning=cam.zoom===goal.zoom&&followingPan();
   const walking=panning||goal.zoom===maxZoom()&&cam.zoom===goal.zoom&&dist*MODEL_RADIUS_KM<.15;
-  const clearance=dist&&!walking?Math.max(minZoom(),Math.min(innerWidth,innerHeight)/Math.max(1e-8,dist*centralView({...goal,zoom:1}).r)):Infinity;
-  const approach=cam.zoom>=.84&&awaitingHive();
-  // Keep the requested pose intact so a new gesture can reverse the flight.
-  const destination=Math.max(approach?.84:0,Math.min(goal.zoom,clearance));
-  // Ease out first when jumping across continents, then descend on the same axis.
-  const travel=(steering?Math.min(.34,t):t)*Math.min(1,clearance/cam.zoom);
+  const clearance=dist&&!walking?Math.max(minZoom(),.65*Math.min(innerWidth,innerHeight)/
+    (dist*centralView({...goal,zoom:1}).r)):Infinity;
+  const destination=Math.min(goal.zoom,clearance);
+  const alignment=ease01((clearance/cam.zoom-.5)*2);
+  // A return to the whole map has no intermediate point of interest.
+  // Leave the departure coordinates fixed until the disk fits in view.
+  const centering=goal.zoom<=1&&!goal.tx&&!goal.ty&&cam.zoom>goal.zoom;
+  const travel=(steering?Math.min(.34,t):t)*alignment*
+    (centering?1-ease01((cam.zoom-1)/2):1);
+  // Over the pole, source and destination may coincide. Do not start a
+  // compass correction while still looking down the street in that case.
+  const approach=centering?1.5:goal.zoom*4;
+  const bearing=angle*alignment*ease01((approach/cam.zoom-.5)*2);
+  // Keep the horizon in view for the first few metres of lift-off.
+  const pitch=destination<cam.zoom*.5?angle*ease01(Math.log2(streetZoom/cam.zoom)/8):angle;
   // When the aim swings around a pedestrian, interpolate the eye itself.
   // Interpolating aim and heading separately can carry it through a wall.
   let eyeX,eyeY;
@@ -332,18 +340,16 @@ function advanceCamera(dt){
     }
   }
   for(const k of ['tx','ty','zoom','tilt','yaw']){
-    // On context recovery the target may be a distant cell. Defer travel
-    // on both axes with the zoom, leaving rotation responsive.
-    if((approach||eyeX!==undefined)&&(k==='tx'||k==='ty'))continue;
+    if(eyeX!==undefined&&(k==='tx'||k==='ty'))continue;
     const b=k==='zoom'?destination:k==='tilt'?tilt:goal[k];
     const epsilon=(k==='tx'||k==='ty') ? .00005/Math.max(1,goal.zoom,cam.zoom) :
       k==='zoom'?Math.max(.000001,b*.00006):.001;
     // Two distant streets may have the same final zoom. First rise to
     // the clearance for this leg, even when the final zoom already matches.
-    if(reduced)cam[k]=k==='zoom'&&approach?destination:goal[k];
+    if(reduced)cam[k]=goal[k];
     else if(Math.abs(cam[k]-b)<epsilon)cam[k]=b;
     else if(k==='zoom')cam[k]*=Math.exp(clamp(Math.log(b/cam[k])*t,-speed,speed));
-    else cam[k]+=(b-cam[k])*(k==='tx'||k==='ty'?travel:angle);
+    else cam[k]+=(b-cam[k])*(k==='tx'||k==='ty'?travel:k==='yaw'?bearing:pitch);
   }
   if(eyeX!==undefined){
     const [x,y]=streetOffset(cam);

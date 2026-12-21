@@ -12,7 +12,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   let reserved=0;
   const parts=[],round=[],masonry=[],towers=[],roofs=[];
   // Keep the measured roof plane under attached shafts and upper floors.
-  const attached=new Uint8Array(32*32);
+  const attached=new Float32Array(32*32);
   const cell=v=>Math.min(31,Math.max(0,Math.floor(v*32)));
   for(const b of buildings){
     if(!Array.isArray(b?.rings)||!b.rings.length)continue;
@@ -71,9 +71,16 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     // at the date line. Reserve two bits above the 1500 m height limit.
     const corner=Number(maxX>1)+2*Number(maxY>1);
     const part={b,top,base,area,cost,priority,salt,stone,solid,slate,gable,metric,corner};
+    // Keep independently surveyed upper sections on their original
+    // supports. Ordinary street façades can share one level roof plane.
+    if(!base&&!stone&&!solid&&!gable&&width<=160&&top>=4&&(!b.parcel||top!==9.6))
+      part.lot={minX,minY,maxX,maxY};
     parts.push(part);
     if(!b.parcel&&base>0)for(let y=cell(minY);y<=cell(maxY);y++)
-      attached.fill(1,y*32+cell(minX),y*32+cell(maxX)+1);
+      for(let x=cell(minX);x<=cell(maxX);x++){
+        const i=y*32+x;
+        if(!attached[i]||base<attached[i])attached[i]=base;
+      }
     if(b.rings.length===1&&b.rings[0].length===n){
       if(!b.parcel&&top>=35&&width<=22&&(n===8||n===4)&&
          Math.min(maxX-minX,maxY-minY)*span>.6*width)
@@ -226,7 +233,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   let k=0,roofTag=0;
   function vertex(x,y,z,nx,ny,u,seed,height){
     data[k++]=x;data[k++]=y;data[k++]=z;data[k++]=nx;
-    data[k++]=ny;data[k++]=u;data[k++]=seed;data[k++]=height+roofTag;
+    data[k++]=ny;data[k++]=u;data[k++]=seed;data[k++]=height<0?height:height+roofTag;
   }
   function mount(model,faces,span,anchor){
     for(const [i,j,l,finish] of faces){
@@ -241,7 +248,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     }
   }
   const walls=new Map();
-  for(const {b,top,base,area,cost,salt,dome,stone,solid,slate,gable,spire,roof,corner,metric:span} of parts){
+  for(const {b,top,base,area,cost,salt,dome,stone,solid,slate,gable,spire,roof,corner,lot,metric:span} of parts){
     if((k+cost*3*stride)>data.length)continue;
     const points=[],holes=[],flip=[];
     for(const ring of b.rings){
@@ -300,14 +307,16 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
       if(shape<.43)hip=Math.min(.46,(.27+.54*shape)*(turn?width/depth:depth/width));
     }
     const crown=roof?.plant?(top>39?.37+.24*variation:.13+.12*variation):0;
-    // Rigid roof assemblies share a single DEM sample. Only fully interior
-    // lots are eligible, so the two 12-bit centre coordinates fit exactly
-    // in the otherwise redundant eave height (negative marks an anchor).
+    // Rigid roof assemblies share a single DEM sample. Two 12-bit
+    // coordinates fit exactly in the otherwise redundant eave height.
     // The equipment faces carry their own height in the unused bay field.
     let anchor=0;
     if(crown){
-      const centre=i=>Math.floor(1024*(quad[0][i]+quad[1][i]+quad[2][i]+quad[3][i]));
+      const centre=i=>Math.round(4095*.25*(quad[0][i]+quad[1][i]+quad[2][i]+quad[3][i]));
       anchor=-1-centre(0)-4096*centre(1);
+    }else if(lot&&!dome&&!spire&&!roof&&!hasAttachment(lot,top+.5)){
+      const {minX,minY,maxX,maxY}=lot,ring=b.rings[0];
+      anchor=-1-anchorAxis(ring,0,minX,maxX,minY,maxY)-4096*anchorAxis(ring,1,minY,maxY,minX,maxX);
     }
     function pitch(a,b,c,d,material){
       const x=b[0]-a[0],y=b[1]-a[1],length=Math.hypot(x,y);
@@ -480,9 +489,26 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   }
   return k===data.length?data:data.slice(0,k);
 
-  function hasAttachment({minX,minY,maxX,maxY}){
+  // The buffer clips each side of a crossing footprint differently.
+  // Sample the middle of the shared cut rather than either clipped box.
+  function anchorAxis(ring,axis,lo,hi,a,b){
+    if(lo<0)return 0;
+    if(hi>1)return 4095;
+    if(a>=0&&b<=1)return Math.round((lo+hi)*2047.5);
+    const seam=a<0?0:1,cross=1-axis;
+    let min=1,max=0,p=ring[ring.length-1];
+    for(const q of ring){
+      if((p[cross]<seam)!==(q[cross]<seam)){
+        const x=p[axis]+(q[axis]-p[axis])*(seam-p[cross])/(q[cross]-p[cross]);
+        min=Math.min(min,x);max=Math.max(max,x);
+      }
+      p=q;
+    }
+    return Math.round((min+max)*2047.5);
+  }
+  function hasAttachment({minX,minY,maxX,maxY},ceiling=Infinity){
     for(let y=cell(minY);y<=cell(maxY);y++)for(let x=cell(minX);x<=cell(maxX);x++)
-      if(attached[32*y+x])return true;
+      if(attached[32*y+x]&&attached[32*y+x]<=ceiling)return true;
     return false;
   }
 

@@ -474,9 +474,9 @@ async function createSurface(canvas, loadingImages, compact=false) {
       // Share a single height query between the march and bisection. This
       // also avoids expanding the projection and ice code at each call site.
       float at=start,right=last;
-      // Stop refining a bracket smaller than a tenth of a pixel along
-      // the ray. The far endpoint stays on the terrain, even at ridges.
-      float tolerance=.10/max(1.,view.z*world.x*camera.w);
+      // A third of a motion pixel is enough when the frame budget is
+      // tight. Keep the finer intersection for still views and streets.
+      float tolerance=(terrainQuality<2.&&groundFrame.w==0. ? .33 : .10)/max(1.,view.z*world.x*camera.w);
       int remaining=0;
       for(int i=0;i<terrainSteps+10;i++){
         if(remaining==0){
@@ -485,6 +485,10 @@ async function createSurface(canvas, loadingImages, compact=false) {
           stride*=growth;
           if(at<=first)continue;
           at=min(at,last);
+          // No upward ray above the highest shelf (1.12 times the height
+          // scale) can return to terrain. Exclude the local street blend.
+          if(rd.z>0.&&ro.z+rd.z*at>1.13*frustum.x&&
+             (groundFrame.w==0.||at*METRES>=1650.))return cap;
           if(at<clearance&&at<last){left=at;continue;}
         }else at=(left+right)*.5;
         float gap=rayGap(ro,rd,at,ripple,strength);
@@ -980,16 +984,11 @@ async function createSurface(canvas, loadingImages, compact=false) {
     job.shader(gl.FRAGMENT_SHADER,variant(name==='ground'?'GROUND_PASS':name==='flight'?'TRANSIT_PASS':''));
     return job.program;
   }
-  function readHive(){
-    return Promise.allSettled([hiveImage('hive',small?1024:2048),hiveImage('basin',2048),
-      hiveImage('ledge',small?512:1024)]);
-  }
   const small=compact||innerWidth<700||navigator.deviceMemory<=4;
   draw.compact=compact;
-  let caps,cavern,basins,mist,ocean,neighbours,linked,retryTimer=0,retried=false;
+  let caps,cavern,basins,mist,ocean,neighbours,linked;
   const skyPoints=createSkyPoints(gl,program,shaders);
   const prepared={pending:true,regionSize};
-  if(location.hash==='#hive')warmHive(true);
   const chartCaps=createChartCaps(gl,program,shaders);
   const lightsInCell=createCellLights(gl,program,shaders);
   const updateSea=seaBands(gl);
@@ -1110,6 +1109,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       dirty=true;
     }
   }
+  draw.warmFlight=()=>requestPass('flight');
   const fieldCache=groundCache(gl,()=>{dirty=true});
   const meadow=createMeadow(gl,program);
   const antialias=createAntialias(gl,program,()=>{dirty=true});
@@ -1191,7 +1191,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
   gl.generateMipmap(gl.TEXTURE_2D);
-  let loaded=false,loading=false,wanted=false,releaseTimer=0,hiveTexture=null;
+  let loaded=false,plateReady=false,hiveTexture=null;
   function overview(image){
     history.clear();
     gl.activeTexture(gl.TEXTURE15);
@@ -1205,7 +1205,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
       gl.generateMipmap(gl.TEXTURE_2D);
     }else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
-    loaded=!!image;
+    plateReady=!!image;
   }
   overview(null);
   gl.uniform1i(uniform('hiveMap'),15);
@@ -1236,9 +1236,6 @@ async function createSurface(canvas, loadingImages, compact=false) {
       gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,720,361,gl.RGBA,gl.UNSIGNED_BYTE,cloudWindField({bands,wind},Carto));
     }
   };
-  // The default Earth view needs none of the cave programs.
-  // Link the whole group once on approach, overlapping asset reads.
-
   async function prepareHiveScene(geometry=true){
     if(geometry&&!prepared.ready){
       neighbours??=makeCellSkies();
@@ -1250,10 +1247,6 @@ async function createSurface(canvas, loadingImages, compact=false) {
     }
     await Promise.all([linked,prepared.ready]);
   }
-  function warmHive(geometry){
-    // A speculative failure is retried and reported on actual entry.
-    prepareHiveScene(geometry).catch(()=>{});
-  }
   async function linkHive(){
     const batch=createShaderBatch(gl);
     caps=createShells(gl,program,prepared,batch);
@@ -1263,72 +1256,16 @@ async function createSurface(canvas, loadingImages, compact=false) {
     mist=createMist(gl,program,batch);
     await batch.ready();
   }
-  async function arrive(){
-    loading=true;
-    const [[surface,bed,ledge],[ready]]=await Promise.all([
-      readHive(),Promise.allSettled([prepareHiveScene()])
-    ]);
-    try{
-      if(!wanted||gl.isContextLost())return;
-      if(ready.status==='rejected')throw ready.reason;
-      if(surface.status==='rejected'||bed.status==='rejected'||ledge.status==='rejected')
-        throw surface.reason||bed.reason||ledge.reason;
-      neighbours??=makeCellSkies();
-      basins.upload(bed.value,dayTexture,neighbours);
-      bed.value.close?.();bed.value=null;
-      cavern.stone(ledge.value,dayTexture);
-      ledge.value?.close?.();ledge.value=null;
-      overview(surface.value);retried=false;dirty=true;
-    }catch(error){
-      console.warn(error);
-      if(retried&&renderer===draw){
-        // Keep controls live on the covered side. A new request may retry.
-        if(goal.zoom<.84){
-          Object.assign(goal,{...cam,zoom:Math.max(.84,cam.zoom)});
-          matchMode();dirty=true;
-        }
-        notice(tr("Couldn’t load the hive"));
-      }else{
-        retryTimer=setTimeout(()=>{
-          retryTimer=0;
-          if(wanted&&renderer===draw&&!gl.isContextLost()){
-            retried=true;dirty=true;
-          }
-        },5000);
-      }
-    }finally{
-      surface.value?.close?.();bed.value?.close?.();ledge.value?.close?.();
-      loading=false;
-    }
-  }
-  // Don't keep a separate 3D terrain cache for the neighbouring worlds.
-  // A short grace period avoids re-decoding on every crossing of the threshold.
-  // Hold the approach at the last fully covered zoom until both the basin
-  // and its material have reached the GPU, including between retry attempts.
-  draw.hivePending=()=>!loaded&&!gl.isContextLost();
-  draw.prepareHive=show=>{
-    wanted=show;
-    if(!show){
-      clearTimeout(retryTimer);retryTimer=0;retried=false;
-      if(loaded&&!releaseTimer)releaseTimer=setTimeout(()=>{
-        releaseTimer=0;
-        if(!wanted&&!gl.isContextLost()){
-          overview(null);caps.release();cavern.release();basins.release();mist.release();ocean.release();
-          skyPoints.release();
-        }
-      },2200);
-      return;
-    }
-    if(releaseTimer){clearTimeout(releaseTimer);releaseTimer=0}
-    if(loaded||loading||retryTimer||retried&&goal.zoom>=.84)return;
-    return arrive();
-  };
-  // Compile and prepare vertices after first paint. Leave textures and
-  // framebuffers unallocated until the user actually approaches the cave.
-  draw.warmHive=()=>{
-    if(!loading&&!gl.isContextLost())warmHive(true);
-  };
-  if(location.hash==='#hive')await draw.prepareHive(true);
+  streamHive(draw,{
+    compact:small,alive:()=>!gl.isContextLost(),preview:overview,
+    prepare:prepareHiveScene,
+    finish(rock,bed){
+      basins.upload(bed,dayTexture,neighbours);
+      cavern.stone(rock,dayTexture);
+      history.clear();loaded=true;
+    },
+    release(){mist.release();ocean.release();skyPoints.release()}
+  });
   draw.keepsFrame=!!gl.getContextAttributes()?.preserveDrawingBuffer;
   const queue=mapFrameQueue(gl,draw,compact);
   return draw;
@@ -1416,7 +1353,7 @@ async function createSurface(canvas, loadingImages, compact=false) {
     // high-DPI terrain pass in the same frame on small devices.
     const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
-    const mix=local&&scale>0?fields[0].amount*ease01((Math.log2(scale)-10.1)/1.4):0;
+    const mix=fieldCache.blend(scale,!!local);
     const lens=v.flight.scale;
     // A deep link can skip the middle distance entirely. Only prepare
     // terrain there if the local texture or its shader cannot be used.
@@ -1460,10 +1397,10 @@ async function createSurface(canvas, loadingImages, compact=false) {
       groundFrame(gl,fieldLoc,detailLoc,fields,f);
       const volume=f.blend*ease01((Math.log2(f.scale)-3)/2);
       gl.uniform4f(cameraLoc,f.tx,f.ty,f.z,f.D);
-      gl.uniform4f(frustumLoc,f.gain,near,volume,loaded?o.hiveFade:0);
+      gl.uniform4f(frustumLoc,f.gain,near,volume,plateReady?o.hiveFade:0);
       gl.uniform2f(centerLoc,f.x0*canvas.width/innerWidth,f.y0*canvas.height/innerHeight);
       const height=(.011-.0075*volume)*o.cloudHeight/100;
-      gl.uniform1f(terrainQuality,transitPass||o.quality<.9?3:o.quality>1?8:5);
+      gl.uniform1f(terrainQuality,fast?1:transitPass||o.quality<.9?3:o.quality>1?8:5);
       gl.uniform4f(met,o.airtime,height,samples,0);
       gl.uniform4fv(urbanFrame,cityMask);
       if(cityMask[3]>0)gl.uniform4fv(blocks,blockGrid);
@@ -1513,8 +1450,8 @@ async function createSurface(canvas, loadingImages, compact=false) {
     }
     if(probe?.skip!=='domes'){
       probe?.begin('domes');
-      if(inHive||o.homeSky&&!o.hive)skyPoints(v,neighbours,inHive);
-      if(o.outer&&o.nested&&o.shells&&v.zoom<2.35&&(!o.hive||loaded))chartCaps(v,o,reflect);
+      if(inHive||o.homeSky)skyPoints(v,neighbours,inHive);
+      if(o.outer&&o.nested&&o.shells&&v.zoom<2.35)chartCaps(v,o,reflect);
       // Draw in the air pocket before the outer glass can write depth.
       // The ocean is composited afterwards and never supplies light positions.
       lightsInCell(v,o);
