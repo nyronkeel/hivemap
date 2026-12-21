@@ -1,4 +1,13 @@
 'use strict';
+// Project the UTC subsolar or sublunar point into east, south and up.
+function districtLight(body,phi,lon){
+  const dec=body.lat*RAD,angle=(body.lon-lon)*RAD;
+  const meridian=Math.cos(dec)*Math.cos(angle);
+  return {east:Math.cos(dec)*Math.sin(angle),
+    south:Math.sin(phi)*meridian-Math.cos(phi)*Math.sin(dec),
+    alt:Math.sin(phi)*Math.sin(dec)+Math.cos(phi)*meridian};
+}
+
 // The district meshes share the map renderer. Array texture targets keep the
 // terrain samplers bound and allocate storage only on approach.
 function cityProgram(gl,batch){
@@ -924,7 +933,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   let paint,foundations,height,grid,program,pending=false,u,size,demBorn=0,visible=null,failed=false,relief,activeKey='',since;
   let street,patch,request,samples,lowest=0,highest=0;
   let riverWork,riverPending=false,gridLeft=0,gridTop=0;
-  let caster,castU,mask,buffer,shadow,streetFleet,propProgram,objects;
+  let caster,castU,mask,buffer,shadow,streetFleet,propProgram,objects,hall;
   function arrayTexture(unit,w,n,format=gl.RGBA8){
     gl.activeTexture(gl.TEXTURE0+unit);
     const tex=gl.createTexture();gl.bindTexture(target,tex);
@@ -1084,6 +1093,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   function stop(){
     releaseHorizon();
     objects?.dispose();objects=null;
+    hall?.dispose();hall=null;
     activeKey='';visible=landing=null;revealAt=0;
     if(!paint)return;
     stream.reset();grid.dispose();gl.deleteTexture(foundations);gl.deleteTexture(paint);gl.deleteTexture(height);
@@ -1384,6 +1394,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       return;
     }
     if(!pending)prepare();
+    // Load the tower alongside the Prague tile, before its buildings
+    // start to fade in. Do not wait for the first street-level draw.
+    if(o.buildings&&left<=8848&&left+3>8848&&top<=5550&&top+3>5550){
+      hall??=TownHall.create(gl);
+    }else if(hall){hall.dispose();hall=null}
     if(id!==activeKey){
       releaseHorizon();
       landing=null;
@@ -1452,13 +1467,12 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     }
     const level=stream.demReady()?ease01((now-demBorn)/440)*Math.min(1,o.terrain*.01):0;
     visible.level=level;
-    // Same UTC sun as the terrain, expressed in the mesh's east/south axes.
-    const phi=lat*RAD,dec=sky.sun.lat*RAD,angle=(sky.sun.lon-lon)*RAD;
-    const meridian=Math.cos(dec)*Math.cos(angle);
-    const east=o.shading?Math.cos(dec)*Math.sin(angle):-.38;
-    const south=o.shading?Math.sin(phi)*meridian-Math.cos(phi)*Math.sin(dec):-.54;
-    const alt=o.shading?Math.sin(phi)*Math.sin(dec)+Math.cos(phi)*meridian:.75;
-    const day=o.shading?ease01((alt+.18)/.21):1,b=o.brightness*.01;
+    const sun=o.shading?districtLight(sky.sun,lat*RAD,lon):{east:-.38,south:-.54,alt:.75};
+    const {east,south,alt}=sun,b=o.brightness*.01;
+    const day=o.shading?ease01(.5+.5*alt/twilightWidth):1;
+    const flux=day<1&&o.moon?moonFlux(sky,o):0;
+    const lunar=flux>0?districtLight(sky.moon,lat*RAD,lon):null;
+    const fill=lunar?.alt>0?flux*(1-day)*Math.sqrt(lunar.alt)*ease01(.5+.5*lunar.alt/twilightWidth):0;
     gl.useProgram(program);
     gl.activeTexture(gl.TEXTURE2);gl.bindTexture(target,paint);gl.uniform1i(u.paint,2);
     gl.activeTexture(gl.TEXTURE3);gl.bindTexture(target,height);gl.uniform1i(u.heights,3);
@@ -1474,11 +1488,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     visible.weather=observer?meteo.cloudAt(...observer,time):null;
     if(!lensPose&&(skyline||rim))releaseHorizon();
     const cover=o.clouds?(o.clouds+fadeSky*((visible.weather?.cloud??o.clouds)-o.clouds))/100:0;
+    const bounce=fill*(1-.56*cover);
     function expose(loc){
       gl.uniform4f(loc.lens,2*focal/innerWidth,2*focal/innerHeight,2*f.x0/innerWidth-1,1-2*y0/innerHeight);
       gl.uniform4f(loc.basis,cos,-sin,vs,vc);
       gl.uniform4f(loc.weather,cover,o.shading?alt:1,(o.airtime||0)*.002,fadeSky);
-      gl.uniform4f(loc.light,b*(.183+.817*day),b*(.245+.755*day),b*(.365+.635*day),span);
+      gl.uniform4f(loc.light,b*(.183+.817*day+.064*bounce),b*(.245+.755*day+.10*bounce),
+        b*(.365+.635*day+.15*bounce),span);
     }
     expose(u);
     const night=b*(1-day)*(o.lights??100)*.01;
@@ -1533,13 +1549,17 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // Ease on a logarithmic range like the underlying district. Leave
     // the final octave for street detail once the silhouettes are solid.
     const volume=ease01(Math.log(6400/Math.max(960,D))/Math.log(6400/960));
-    const cast=volume&&caster&&alt>0&&(hasBlocks||treeSlots)
-      &&castShadows(o,anchor,Math.max(D,lensPose?.height||0),east,south,alt,now,treeSlots);
+    // Both sources use one cached mask. Fade to zero at sunset before
+    // changing direction, with no second pass or solar glare at night.
+    const key=alt>0?sun:lunar;
+    const direct=alt>0?ease01(alt/.18):.32*fill*ease01(-alt/.12);
+    const cast=volume&&caster&&direct>.002&&(hasBlocks||treeSlots)
+      &&castShadows(o,anchor,Math.max(D,lensPose?.height||0),key.east,key.south,key.alt,now,treeSlots);
     gl.activeTexture(gl.TEXTURE6);gl.bindTexture(target,cast?mask:height);gl.uniform1i(u.occlusion,6);
     gl.activeTexture(gl.TEXTURE8);gl.bindTexture(target,foundations);
     gl.uniform1i(u.foundations,8);
     gl.uniform1f(u.shelter,o.buildings?volume:0);
-    const shadowAmount=cast?volume*ease01(alt/.18)*(1-.56*cover):0;
+    const shadowAmount=cast?volume*direct*(1-.56*cover):0;
     if(cast)gl.uniform4f(u.shadowMap,cast.cx,cast.cy,.5/cast.half,shadowAmount);
     else gl.uniform4f(u.shadowMap,0,0,0,0);
     gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -1695,6 +1715,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       objects.draw(visible,list,rise,eyeHeight,amount*volume,expose,tileFade,
         {focal,x0:f.x0,y0,sin,cos,vs,vc,east,south,alt,night,cast,shadowAmount});
     }
+    if(volume&&hall){
+      for(const [t,fade] of list)if(t.x===8848&&t.y===5550){
+        hall.draw(visible,rise,eyeHeight,amount*volume*tileFade(t,fade,.30064,.37935),expose,sky,east,south,alt);
+      }
+    }
     if(traffic)fleet.draw(terrainCamera(v),o,sky,true);
     gl.useProgram(main);
     visible.changing=!!changing;
@@ -1711,6 +1736,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       bytes+=(t.blocks?.bytes||0)+(t.trees?.bytes||0)+(t.props?.byteLength||0);
     }
     bytes+=objects?.bytes||0;
+    bytes+=hall?.bytes||0;
     if(riverWork)bytes+=riverWork.a.byteLength+riverWork.b.byteLength+riverWork.indices.byteLength;
     bytes+=starts.byteLength+counts.byteLength;
     if(street)bytes+=4194304;

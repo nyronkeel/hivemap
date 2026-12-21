@@ -7,11 +7,19 @@ const Hive=require('../hive.js');
 const model=Function('Carto','Hive',[
   'const OUTER_RATIO=Carto.OUTER_RATIO;',
   read('scene'),read('flight'),read('glacier'),read('polar'),
-  'return {makeRidges,shelfField,glacierHeight,shelfSample,polarRelief,ease01,packRims,firstShelf,secondShelf}'
+  'return {makeRidges,shelfField,glacierHeight,shelfSample,shelfCoverage,floeCoverage,shelfWeight,polarRelief,ease01,packRims,firstShelf,secondShelf}'
 ].join('\n'))(Carto,Hive);
 const {makeRidges,shelfField,glacierHeight,shelfSample,polarRelief,ease01}=model;
 const image=model.packRims(polarRelief.texture(makeRidges(),null,shelfField()));
 assert.equal(image.length,4*512*512);
+// The atlas transition may not cut through a solid shelf, including the
+// bilinear footprint of each ice texel on either margin.
+const field=shelfField(),step=2.25/512;
+for(let i=0;i<field.length;i++)if(field[i]>.05*255){
+  const d=step*Math.hypot(i%512-255.5,Math.floor(i/512)-255.5);
+  assert.equal(model.shelfWeight(d-Math.SQRT2*step),1);
+  assert.equal(model.shelfWeight(d+Math.SQRT2*step),1);
+}
 function sample(x,y,c){
   const u=x*512-.5,v=y*512-.5,a=Math.floor(u),b=Math.floor(v);
   const at=(i,j)=>image[4*((i&511)+512*(j&511))+c]/255;
@@ -23,7 +31,20 @@ function packedHeight(x,y){
   const a=sample(1.536*x-1.152*y,1.152*x+1.536*y,0);
   const b=sample(7.04*x-3.84*y,3.84*x+7.04*y,0);
   const c=sample(32*x,32*y,0);
-  return h*(.18+(.25+.69*ease01((h-.16)/.5))*(.58*a+.34*b+.08*c));
+  return h*ease01((h-.05)/.04)*(.18+(.25+.69*ease01((h-.16)/.5))*(.58*a+.34*b+.08*c));
+}
+// Cross the previous scale thresholds in both directions. Filtering may
+// soften either edge, but the 50% contour must stay in the same place.
+const scales=[1,95,339,341,2299,2301,6200,26000,1e6];
+for(const px of scales){
+  assert.equal(model.shelfCoverage(.05,px),.5);
+  assert.equal(model.shelfCoverage(0,px),0);
+  assert.equal(model.shelfCoverage(.09,px),1);
+  for(const delta of [-.01,0,.01]){
+    const floe=model.floeCoverage(.435+delta,.435+delta,.435+delta,.65,px);
+    if(delta===0)assert(Math.abs(floe-.5)<1e-12);
+    else assert.equal(floe>.5,delta>0);
+  }
 }
 let lo=1,hi=0,base=1,narrow=1,wide=0;
 for(let i=0;i<3600;i++){
@@ -54,7 +75,9 @@ for(let i=0;i<3600;i++){
   assert(h>.03&&h<1.04,'exposed or clipped base');
   assert(Math.abs(glacierHeight(.9999999*x,.9999999*y)-glacierHeight(1.0000001*x,1.0000001*y))<.001);
   for(const d of [.87,.93,.987,1,1.01,1.064,1.112]){
-    assert(Math.abs(glacierHeight(x*d,y*d)-packedHeight(x*d,y*d))<1e-8);
+    const z=glacierHeight(x*d,y*d),mask=shelfSample(x*d,y*d);
+    assert(Math.abs(z-packedHeight(x*d,y*d))<1e-8);
+    for(const px of scales)assert.equal(model.shelfCoverage(mask,px)>.5,z>0);
   }
   if(i%10)continue;
   const radius=sign=>{

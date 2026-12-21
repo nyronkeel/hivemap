@@ -32,13 +32,5 @@ const Starlight=(()=>{
       if(x>=-12&&x<w+12&&y>=-12&&y<h+12)dot(ctx,p,x,y);
     }
   }
-  // A stereographic eyepiece preserves local angles at any selected star.
-  function aim(p,center){
-    const a=center.ra*RAD,lat=center.dec*RAD,s=Math.sin(a),c=Math.cos(a);
-    const along=p.X*c+p.Y*s;
-    const depth=along*Math.cos(lat)+p.Z*Math.sin(lat);
-    if(depth<-.04)return null;
-    return [(p.X*s-p.Y*c)/(1+depth),(along*Math.sin(lat)-p.Z*Math.cos(lat))/(1+depth)];
-  }
-  return {points,byHip,dot,sky,aim};
+  return {points,byHip,dot,sky};
 })();

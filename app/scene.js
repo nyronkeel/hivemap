@@ -131,27 +131,37 @@ function pickPoint(v,x,y){
 }
 const MODEL_RADIUS_KM=20000;
 const domeZ=(o,r)=>o.domeKm/MODEL_RADIUS_KM*Math.sqrt(Math.max(0,1-(r/(o.radius/100))**2));
-function orbitHeight(o,key,radius){
-  const requested=o[key+'Km']/MODEL_RADIUS_KM;
+function orbitHeight(o,key,radius,declination=0){
+  const season=clamp(declination/23.44,-1,1);
+  const requested=o[key+'Km']*(1+.08*season)/MODEL_RADIUS_KM;
   return Math.min(requested,.92*domeZ(o,radius));
 }
-// In the overview the pool of daylight follows the Sun in the plane of
-// the chart. The near end of its ellipse reaches the seasonal polar
-// circle, crossing the pole at the equinox. Leave longitude redistribution
-// to the terrain and to local solar altitude during the descent.
-const daylightAspect=.6;
-function daylightEllipse(sun,atlas){
-  const {lat,lon}=sun;
-  const angle=(atlas?Carto.forward(lat,lon):lon)*RAD;
-  const radius=atlas?Carto.radius(lat):(90-lat)/180;
-  const reach=atlas?radius+Math.sign(lat)*Carto.radius(90-Math.abs(lat)):.5;
-  const x=Math.sin(angle),y=Math.cos(angle);
-  return {u:x*radius,w:y*radius,ax:x/reach,ay:y/reach};
+// The atlas stretches a few narrow ocean sectors to conserve land area.
+// Only its radial scale belongs in a circular orbit. Redistributing sky
+// longitude would make a disc jump tens of degrees over the Pacific.
+function skyOrbit({lat,lon},atlas){
+  const angle=lon*RAD,radius=atlas?Carto.radius(lat):(90-lat)/180;
+  const sin=Math.sin(angle),cos=Math.cos(angle);
+  return {x:sin*radius,y:cos*radius,radius,sin,cos};
 }
-function daylightAt(x,y,{u,w,ax,ay}){
-  const dx=x-u,dy=y-w;
-  const along=dx*ax+dy*ay,across=(dx*ay-dy*ax)*daylightAspect;
-  return Math.max(-1,1-along*along-across*across);
+function orbitPose(o,key,body,atlas){
+  const p=skyOrbit(body,atlas);
+  p.altitude=orbitHeight(o,key,p.radius,body.lat);
+  return p;
+}
+// The dome maps each disk radius to a latitude, keeping its bearing.
+// Dotting this direction with each light gives a smooth seasonal curve
+// and a diameter at either equinox, even across the atlas longitude seam.
+const twilightWidth=.075;
+// Across seven octaves of descent, recover the surveyed longitude of
+// the site. By the time streets appear the observer and ground agree.
+const localBearingWeight=scale=>ease01((Math.log2(Math.max(1,scale))-1.5)/7);
+function skyDirection({lat,lon}){
+  const a=lon*RAD,b=lat*RAD,c=Math.cos(b);
+  return [Math.sin(a)*c,Math.cos(a)*c,Math.sin(b)];
+}
+function moonFlux(sky,o){
+  return o.moon&&o.shading?.5-.5*Math.cos(TAU*(o.autoPhase?sky.phase:o.phase*.01)):0;
 }
 function oval(ctx,x,y,r,s,style,line=1,start=0,end=TAU){
   ctx.beginPath();ctx.ellipse(x,y,r,r*s,0,start,end);
@@ -391,93 +401,127 @@ function grid(ctx,v,o){
     ctx.restore();
   }
 }
-function drawSun(ctx,x,y,r,o,t){
-  ctx.save();ctx.globalCompositeOperation='lighter';
-  ctx.translate(x,y);
-  let bloom=o.bloom/100;
-  if(bloom>0){
-    ctx.globalAlpha=Math.min(1,bloom);
-    const p=1+.025*Math.sin(t*.8);
-    glow(ctx,0,0,r*(6+4*bloom)*p,[[0,'#fff6dc'],[.085,'#ffb03f'],[.15,'#fc681986'],[.32,'#ff732036'],[.63,'#e174290f'],[1,'#ff914000']]);
-    const rand=randomSeries(12281);
-    ctx.save();ctx.rotate(t*.008);
-    for(let j=0;j<115;j++){
-      const a=rand()*TAU,d=r*(1.15+Math.pow(rand(),2)*3.2);
-      ctx.rotate(a);
-      let g=ctx.createLinearGradient(0,0,d,0);g.addColorStop(0,'#ff993529');g.addColorStop(1,'#ff8b1000');
-      ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(d,rand()*r*.09);ctx.lineTo(d,-rand()*r*.08);ctx.fill();
-    }
-    ctx.restore();
-    glow(ctx,0,0,r*7,[[0,'#ffe7aa95'],[.24,'#ffab3d47'],[1,'#f9933900']],.019);
-    glow(ctx,0,0,r*2.7,[[0,'#ffc764'],[.3,'#ff9b27ae'],[.56,'#fa4a0019'],[1,'#fa650000']]);
-  }
-  ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
-  const g=ctx.createRadialGradient(0,0,0,0,0,r);
-  g.addColorStop(0,'#fff');g.addColorStop(.79,'#fffde1');g.addColorStop(.96,'#ffed96');g.addColorStop(1,'#ffd56d');
-  ctx.beginPath();ctx.arc(0,0,r,0,TAU);ctx.fillStyle=g;ctx.fill();
-  ctx.restore();
-}
-function makeMoon(image){
-  // Cache the lunar geography. Orbiting the camera moves the terminator
-  // across the same craters, without rotating the texture or resampling it.
-  const source=layer(800,400);source.drawImage(image,0,0,800,400);
-  const src=source.getImageData(0,0,800,400).data;
-  const n=192,ctx=layer(n,n),frame=ctx.createImageData(n,n),data=frame.data;
-  const albedo=new Float32Array(n*n),depth=new Float32Array(n*n);
+// The street sky is a transparent catalogue, also used without WebGL.
+// Solve z on the unit sphere once per sample and cache the visible face.
+// Large telescope magnifications never allocate viewport-sized textures.
+function sunSurface(){
+  const n=320,g=layer(n,n),frame=g.createImageData(n,n),rgb=frame.data;
+  const rand=randomSeries(12281);
   for(let i=0;i<n*n;i++){
     const u=(i%n+.5)*2/n-1,v=(Math.floor(i/n)+.5)*2/n-1;
     const z=1-u*u-v*v;
-    if(z<0)continue;
-    const d=depth[i]=Math.sqrt(z);
-    const j=(Math.floor(200+400*Math.asin(v)/Math.PI)*800+Math.floor(400+800*Math.atan2(u,d)/TAU))*4;
-    albedo[i]=Math.max(16,src[j]*1.25-17);
-    data[i*4+3]=255;
+    if(z<=0)continue;
+    const mu=Math.sqrt(z);
+    const field=Math.sin(9*u+3*mu)*Math.cos(10*v-4*mu);
+    const heat=clamp(.05+.9*mu**.52+.063*field+.19*(rand()-.5),0,1);
+    rgb[i*4]=255;
+    rgb[i*4+1]=110+138*heat;
+    rgb[i*4+2]=14+151*heat+62*ease01((heat-.72)/.28);
+    rgb[i*4+3]=255*Math.min(1,z*n*.33);
   }
+  g.putImageData(frame,0,0);
+  return g.canvas;
+}
+function drawSun(ctx,x,y,r,o){
+  if(o.bloom>0){
+    ctx.save();ctx.globalCompositeOperation='lighter';
+    ctx.globalAlpha*=Math.min(1,o.bloom/100);
+    glow(ctx,x,y,r*4.6,[[0,'#ffec96'],[.21,'#ffd13b'],[.27,'#ff8b20aa'],[.46,'#ff711535'],[1,'#ff681100']]);
+    ctx.restore();
+  }
+  ctx.drawImage(drawSun.face??=sunSurface(),x-r,y-r,2*r,2*r);
+}
+function makeMoon(image){
+  const source=layer(800,400);source.drawImage(image,0,0,800,400);
+  const src=source.getImageData(0,0,800,400).data;
+  const map=new Uint8Array(800*400);
+  for(let i=0;i<map.length;i++)map[i]=src[i*4];
   source.canvas.width=1;
-  let lx=0,ly=0,lz=0;
-  return function moon(ctxOut,x,y,r,phase,toward){
-    // The observer supplies its own rotation. The chart supplies a
-    // projected solar bearing, independent of waxing or waning.
+  let n=0,ctx,frame,depth,albedo,lx,ly,lz,pose;
+  function project(size,view){
+    if(n!==size){
+      n=size;ctx=layer(n,n);frame=ctx.createImageData(n,n);
+      albedo=new Float32Array(n*n);depth=new Float32Array(n*n);
+      for(let i=0;i<n*n;i++){
+        const u=(i%n+.5)*2/n-1,v=(Math.floor(i/n)+.5)*2/n-1;
+        const z=1-u*u-v*v;
+        if(z<=0)continue;
+        depth[i]=Math.sqrt(z);frame.data[i*4+3]=255;
+      }
+    }
+    const sa=Math.sin(view?.a||0),ca=Math.cos(view?.a||0),s=view?.s??1,c=view?.c??0;
+    for(let i=0;i<n*n;i++){
+      const d=depth[i];
+      if(!d)continue;
+      const u=(i%n+.5)*2/n-1,v=(Math.floor(i/n)+.5)*2/n-1;
+      const along=v*s+d*c;
+      const x=ca*u+sa*along,y=ca*along-sa*u,z=d*s-v*c;
+      const col=Math.floor(400+800*Math.atan2(x,z)/TAU)%800;
+      const row=clamp(Math.floor(200+400*Math.asin(clamp(y,-1,1))/Math.PI),0,399);
+      albedo[i]=Math.max(16,map[row*800+col]*1.25-17);
+    }
+    lx=ly=lz=0;
+  }
+  function moon(ctxOut,x,y,r,phase,toward,view){
+    const target=r>86?384:192,key=view?[view.a,view.s].join('/'):'';
+    if(target!==n||pose!==key){project(target,view);pose=key}
     const side=Math.sin(TAU*phase),sz=-Math.cos(TAU*phase);
     const sx=toward?Math.abs(side)*toward[0]:side,sy=toward?Math.abs(side)*toward[1]:0;
     if(Math.hypot(sx-lx,sy-ly,sz-lz)>.002){
       lx=sx;ly=sy;lz=sz;
+      const data=frame.data;
       for(let i=0;i<n*n;i++){
-        if(!albedo[i])continue;
+        if(!depth[i])continue;
         const u=(i%n+.5)*2/n-1,v=(Math.floor(i/n)+.5)*2/n-1;
         const flux=Math.max(0,sx*u+sy*v+sz*depth[i]);
         const value=albedo[i]*(.17+1.3*Math.pow(flux,.42));
-        data[i*4]=value*.96;data[i*4+1]=value;data[i*4+2]=value*1.08+7;
+        data[i*4]=value*.96+2;data[i*4+1]=value+4;data[i*4+2]=value*1.08+7;
       }
       ctx.putImageData(frame,0,0);
     }
     ctxOut.save();ctxOut.globalAlpha*=.09+.91*(1+sz)*.5;
-    glow(ctxOut,x,y,r*3.7,[[0,'#a4dbffd0'],[.24,'#89b1d744'],[1,'#638ad000']]);
+    glow(ctxOut,x,y,r*2.6,[[0,'#a4dbffd0'],[.38,'#89b1d744'],[1,'#638ad000']]);
     ctxOut.restore();
     ctxOut.drawImage(ctx.canvas,x-r,y-r,r*2,r*2);
-    oval(ctxOut,x,y,r,1,'#d0e7ff70',.7);
-  };
+  }
+  moon.albedo=map;
+  return moon;
 }
-function lightBearing(from,to){
-  const dx=to[0]-from[0],dy=to[1]-from[1],length=Math.hypot(dx,dy);
-  return length>1e-8?[dx/length,dy/length]:[1,0];
+// One centre and physical radius for the mesh, the software ray caster,
+// the orbit and the touch target. Only very distant bodies need a minimum
+// apparent size. Fade at the eye plane instead of dropping a whole frame.
+function orbitalBodies(v,o,sky){
+  if(!o.sun&&!o.moon)return [];
+  const f=v.flight,far=o.outer&&o.hive;
+  const entry=far?ease01((v.zoom-.104)/.16):1;
+  if(!entry||f.scale>16)return [];
+  const approach=far?1-ease01((v.zoom-1.18)/1.52):0;
+  const bodies=[];
+  let sunlight;
+  for(const key of ['sun','moon']){
+    const isSun=key==='sun';
+    if(!isSun&&!o.moon)continue;
+    const {x,y,radius,altitude}=orbitPose(o,key,sky[key],v.adjusted);
+    const along=Math.sin(v.a)*(x-f.tx)+Math.cos(v.a)*(y-f.ty);
+    const depth=1-(v.c*along+v.s*(altitude-f.z))/f.D;
+    // Keep both centres in cell space. The Sun can cross behind the
+    // eye while its light still reaches a Moon in front of the camera.
+    const center=[x*f.ratio,y*f.ratio,altitude*f.ratio];
+    if(isSun)sunlight=center;
+    if(!o[key]||depth<=.06)continue;
+    const p=projectXY(v,x,y,altitude);
+    const fade=entry*ease01((depth-.06)/.21)*(1-ease01((f.scale-2)/14));
+    const scale=(1-approach*(isSun?.25:.19))*o[key+'Size']/100;
+    const minSize=far?2+5*ease01((v.zoom-.27)/.54):7;
+    const size=Math.max(minSize,Math.min(f.R/depth,innerHeight*.83)*(isSun?.042:.036))*scale;
+    const bearing=isSun?0:skyBearing(v,sunlight,center);
+    const toward=isSun?null:[Math.cos(bearing),Math.sin(bearing)];
+    bodies.push({isSun,p,size,radius,altitude,depth,fade,toward,
+      col:isSun?'#ffda92':'#d6ecff',bloom:o.bloom*(1-.59*approach)});
+  }
+  return bodies.sort((a,b)=>b.depth-a.depth);
 }
-function callout(ctx,v,p,name,r,dir,color){
-  const [x,y]=p, z=innerWidth<620?.73:1;
-  if(x+dir*(r+110*z)<0||x+dir*(r+110*z)>innerWidth)dir*=-1;
-  const offset=y-30*z<(innerHeight<551?61:innerWidth<771?135:90)?30*z:-30*z;
-  const sign=offset>0?1:-1;
-  ctx.save();ctx.translate(x,y);ctx.scale(dir,1);
-  ctx.beginPath();ctx.moveTo(r+7*z,5*z*sign);ctx.lineTo(r+32*z,offset);ctx.lineTo(r+42*z,offset);
-  ctx.strokeStyle=color+'a6';ctx.lineWidth=.9;ctx.stroke();
-  ctx.beginPath();ctx.arc(r+42*z,offset,2,0,TAU);ctx.fillStyle=color;ctx.fill();
-  ctx.scale(dir,1);
-  ctx.textAlign=dir<0?'right':'left';ctx.textBaseline='middle';
-  ctx.font='550 '+(z===1?13:11)+'px Inter, sans-serif';
-  ctx.shadowColor=color==='#6c2c02'||color==='#163c55'?'#fffee9':'#000';ctx.shadowBlur=4;
-  ctx.fillText(name,dir*(r+52*z),offset);ctx.restore();
-}
-function foreground(ctx,v,o,sky,moon,t,time){
+function foreground(ctx,v,o,sky,moon,t,time,points,solid){
   grid(ctx,v,o);
   if(o.cities&&v.flight.scale<42)cityNames(ctx,v);
   if(o.polarNames&&o.atlas&&v.r>1800&&v.flight.scale<90){
@@ -507,6 +551,7 @@ function foreground(ctx,v,o,sky,moon,t,time){
   }
   const obs=mapAnchor(v,o.lat,o.lon);
   const pos={};
+  const discWeight=solid?1:1-centralPinWeight(v,o);
   if(o.marker&&obs){
     ctx.save();
     const [x,y]=obs;
@@ -515,17 +560,18 @@ function foreground(ctx,v,o,sky,moon,t,time){
     ctx.beginPath();ctx.arc(x,y,4,0,TAU);ctx.fillStyle='#edfffa';ctx.fill();
     ctx.restore();
   }
-  const points=[];
-  let sunlight;
-  for(const key of ['sun','moon']){
-    if(!o[key]&&(key!=='sun'||!o.moon))continue;
-    const b=sky[key],isSun=key==='sun';
-    const radius=v.adjusted?Carto.radius(b.lat):(90-b.lat)/180;
-    const altitude=orbitHeight(o,key,radius),p=project(v,b.lat,b.lon,altitude);
-    if(isSun)sunlight=p;
-    if(!o[key])continue;
-    const size=Math.max(7,Math.min(v.r,innerHeight*.83)*(isSun?.042:.036))*o[key+'Size']/100;
-    const col=isSun?'#ffda92':'#d6ecff';
+  ctx.save();
+  // Thin orbit lines and sight lines pass behind the solid limbs.
+  if(solid&&(o.orbits||o.marker&&o.rays)){
+    for(const {p,size,fade} of points){
+      if(fade<.5)continue;
+      ctx.beginPath();ctx.rect(-1,-1,innerWidth+2,innerHeight+2);
+      ctx.moveTo(p[0]+size,p[1]);
+      ctx.arc(...p,size,0,TAU);ctx.clip('evenodd');
+    }
+  }
+  for(const {isSun,p,col,size,radius,altitude,fade} of points){
+    ctx.globalAlpha=fade;
     if(o.orbits){
       ctx.save();
       ctx.setLineDash(isSun?[]:[3,5]);
@@ -536,13 +582,15 @@ function foreground(ctx,v,o,sky,moon,t,time){
       ctx.save();ctx.beginPath();ctx.moveTo(...obs);ctx.lineTo(...p);
       ctx.strokeStyle=col+'cf';ctx.setLineDash([6,4]);ctx.stroke();ctx.restore();
     }
-    points.push({p,key,isSun,size,col});
-    pos[key]=[...p,size];
+    if(fade*discWeight>.1)pos[isSun?'sun':'moon']=[...p,size];
   }
-  for(const {p,isSun,size} of points){
-    if(p[0]<-size*10||p[0]>innerWidth+size*10||p[1]<-size*10||p[1]>innerHeight+size*10)continue;
-    if(isSun)drawSun(ctx,...p,size,o,t);
-    else moon(ctx,...p,size,o.autoPhase?sky.phase:o.phase/100,lightBearing(p,sunlight));
+  ctx.restore();
+  if(!solid&&discWeight>0)for(const {p,isSun,size,fade,toward,bloom} of points){
+    if(p[0]<-size*7||p[0]>innerWidth+size*7||p[1]<-size*7||p[1]>innerHeight+size*7)continue;
+    ctx.save();ctx.globalAlpha=fade*discWeight;
+    if(isSun)drawSun(ctx,...p,size,{bloom},t);
+    else moon(ctx,...p,size,o.autoPhase?sky.phase:o.phase/100,toward,v);
+    ctx.restore();
   }
   if(o.extra&&o.outer&&pos.moon){
     const [x,y,size]=pos.moon,angle=TAU*(sky.phase*8+time/86400000);
@@ -553,10 +601,6 @@ function foreground(ctx,v,o,sky,moon,t,time){
       ctx.save();ctx.shadowColor='#030916';ctx.shadowBlur=6;ctx.fillStyle='#eef7ff';ctx.font='500 12px Inter,sans-serif';
       ctx.fillText(sceneText("Anubis"),sx+size*.7,sy+size+7);ctx.restore();
     }
-  }
-  if(o.labels)for(const {p,isSun,size,col} of points){
-    const dir=points.length<2?(p[0]<v.x?-1:1):(isSun===(points[0].p[0]<points[1].p[0])?-1:1);
-    callout(ctx,v,p,o.extra&&o.outer?(isSun?sceneText("Sol"):sceneText("Set")):(isSun?sceneText("Sun"):sceneText("Moon")),size,dir,col);
   }
   return pos;
 }

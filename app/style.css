@@ -368,7 +368,6 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
 #scope button:hover{background:#31546a}
 #scope canvas{touch-action:none}
 #constellations{cursor:crosshair}
-#scope #lens{inset:auto;position:absolute;transform:translate(-50%,-50%);pointer-events:none;mix-blend-mode:screen;filter:blur(.65px);mask-image:radial-gradient(closest-side,#000 78%,transparent)}
 .scopeTop{position:absolute;top:var(--top);left:var(--gap);right:var(--gap);display:flex;align-items:flex-start;justify-content:space-between;pointer-events:none}
 .scopeTop>*{pointer-events:auto}
 .starId{min-width:0;max-width:calc(100% - 150px);padding:6px 12px 9px;border-radius:16px;background:var(--glass);border:1px solid var(--line)}
@@ -388,12 +387,10 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
   .scopeLabel{font-size:10px}
   #starInfo{font-size:11px}
   .scopeDock{gap:8px}
-  #scope .scopeModes{display:grid;grid-template-columns:1fr 1.22fr 1.17fr;width:100%;min-width:0}
   .scopeTop .starId{padding:3px 7px 6px}
   #starInfo{white-space:pre-line;overflow-wrap:anywhere}
-  #scope .scopeModes button{font-size:clamp(11px,3.2vw,14px);padding:0 3px;white-space:normal;overflow-wrap:anywhere;min-width:0}
   .scopeTools{gap:5px;display:grid;grid-template-columns:1fr;padding:9px 16px}
-  .scopeTools label{display:grid;grid-template-columns:minmax(0,1.3fr) 44px minmax(0,1fr);overflow-wrap:anywhere;align-items:center;font-size:12px}
+  .scopeTools label{display:grid;grid-template-columns:minmax(0,1.3fr) 48px minmax(0,1fr);gap:6px;overflow-wrap:anywhere;align-items:center;font-size:12px}
   .scopeTools input[type=range]{height:32px}
   #hiveNav #starVisit span{display:none}
 }
@@ -405,7 +402,6 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
   .scopeTools label{display:block;overflow-wrap:anywhere}
   .scopeTools input{min-width:0}
   .scopeModes{padding:1px}
-  #scope .scopeModes button{min-height:36px;font-size:12px}
   .scopeTools input[type=range]{height:30px}
   #hiveNav #starVisit span{display:none}
 }
@@ -415,12 +411,21 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
 #scope #constellations{cursor:grab}
 #scope #constellations:active{cursor:grabbing}
 .observing :is(header,.toolbox,.movement,#detail,#hiveNav,#provider){visibility:hidden}
-#lookout{position:absolute;inset:0;pointer-events:none;--floor:135px}
+/* Let the live clock and all lines of attribution size their own rows.
+   The sky stays full screen. Only the controls occupy the remaining row. */
+body.observing{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
+.observing #message{grid-area:1/1;position:relative;inset:auto;place-self:end center;margin-bottom:74px;transform:none}
+#lookout{grid-area:1/1;display:flex;align-items:flex-end;justify-content:center;padding-bottom:10px;pointer-events:none}
+.observing .clock{grid-area:2/1;position:relative;inset:auto;margin-bottom:var(--bottom)}
+.observing:has(#cityCredit:not([hidden])) .clock{margin-bottom:8px}
+.observing #cityCredit{grid-area:3/1;position:relative;inset:auto;justify-self:center;margin-bottom:max(2px,env(safe-area-inset-bottom));max-width:calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right))}
 #localSky{cursor:grab;touch-action:none;pointer-events:auto}
 #localSky:active{cursor:grabbing}
 .lookTop{position:absolute;top:var(--top);left:var(--gap);right:var(--gap);display:flex;justify-content:space-between;align-items:flex-start}
 .lookTop>*,.lookTools,#orlojTools,#lookWeather>*{pointer-events:auto}
-.lookTop nav,.lookTools,#orlojTools{display:flex;position:absolute;left:50%;transform:translateX(-50%);align-items:center;gap:3px;padding:4px;border-radius:16px;white-space:nowrap}
+.lookTop nav,.lookTools,#orlojTools{display:flex;align-items:center;gap:4px;padding:4px;border-radius:16px;white-space:nowrap}
+.lookTop nav{position:absolute;left:50%;transform:translateX(-50%);gap:3px}
+.lookTools,#orlojTools{position:relative;max-width:calc(100% - 2*var(--gap))}
 .lookTop nav button,.lookTools button,#orlojTools button{font-size:13px;font-weight:550}
 #lookout button[aria-pressed=true]{background:#25526b;color:#b1f4ff}
 #lookout button:hover{background:#27506b}
@@ -431,8 +436,7 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
 #lookWeather{right:var(--gap);justify-items:end}
 #lookModel{font-size:clamp(11px,1vw,12px);color:#d4f1ff}
 #lookConditions{font-size:14px;min-height:26px;padding:0 2px;text-shadow:inherit}
-.lookTools,#orlojTools{bottom:var(--floor)}
-#orlojTools select{width:auto;color:#ffdd9c;font-size:14px}
+#orlojTools select{width:auto;min-width:0;color:#ffdd9c;font-size:14px}
 #lookout .icon{width:18px;height:18px}
 #lookout .scopeActions button,#lookClouds,#clockHelp,#alignGears{padding:0}
 #lookSun .icon{color:#ffd69c}
@@ -442,11 +446,11 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
   .lookTop nav button{padding:0 8px;gap:4px}
 }
 @media(max-width:940px) and (min-height:551px){
-  .lookTop{top:12px;left:12px;right:12px;flex-wrap:wrap;gap:7px}
+  .lookTop{top:var(--top);left:var(--gap);right:var(--gap);flex-wrap:wrap;gap:7px}
   .lookTop nav{position:static;transform:none;order:3;flex:0 0 100%;justify-content:space-between}
   .lookTop nav button{flex:1;padding:0 5px}
   #lookPlace{padding:0 8px;min-height:52px;font-size:12px;max-width:calc(100% - 152px)}
-  #lookCaption,#lookWeather{top:139px;gap:3px}
+  #lookCaption,#lookWeather{top:calc(var(--top) + 127px);gap:3px}
   #lookCaption{left:14px;max-width:47%;font-size:11px}
   #lookWeather{right:14px;max-width:46%;text-align:right}
   #lookConditions{font-size:11px}
@@ -457,8 +461,10 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
   #lookPlace{gap:4px}
   #lookout nav button{flex-direction:column;gap:2px;white-space:normal;overflow-wrap:anywhere;min-width:0}
   .lookTop nav button,.lookTools button,#orlojTools button{font-size:12px;gap:3px;padding:0 5px}
-  .lookTools,#orlojTools{width:min(97vw,440px);gap:1px;justify-content:space-between}
-  .lookTools button{min-width:34px}
+  .lookTools,#orlojTools{width:440px;justify-content:space-between}
+  .lookTools button{padding-inline:3px}
+  #lookout .lookTools :is(#lookSun,#lookMoon){flex-direction:column;gap:2px;min-width:46px;padding-inline:2px}
+  #lookout .lookTools :is(#lookAir,#lookLines){min-width:0;flex:1 1 auto;padding-inline:3px;white-space:normal;overflow-wrap:anywhere}
   #orlojTools select{font-size:12px;max-width:45%;padding:0 4px}
   #detail #groundShortcut{padding:4px;margin:0;font-size:11px}
   #detail:has(#groundShortcut:not([hidden])){gap:4px}
@@ -466,18 +472,18 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
 @media(max-width:410px){
   .lookTools button{font-size:11px;padding:0 3px}
   #lookout .lookTools button .icon{width:15px;height:15px}
-  #lookout .lookTools{max-width:99vw;padding:2px}
   #lookPlace{font-size:11px;padding:0 4px}
-  #lookCaption,#lookWeather{top:132px}
+  #lookCaption,#lookWeather{top:calc(var(--top) + 120px)}
 }
 @media(max-width:354px){
-  #lookout .lookTools button{font-size:10px;padding:0 1px}
-  #lookout #lookClouds{min-width:25px}
+  #lookout .lookTools button{font-size:10.5px}
+  #lookout .lookTools :is(#lookSun,#lookMoon),#lookout #lookClouds{min-width:40px}
   #lookout .lookTop nav button{font-size:11px;padding:0 1px}
 }
 @media(max-height:550px){
   .lookTop nav button{gap:4px}
   #lookout button,#orlojTools select{font-size:11px;padding:0 5px;min-height:34px;min-width:34px}
+  .observing #message{margin-bottom:56px;padding-block:4px}
   #lookout #lookPlace{font-size:11px}
   #lookout .lookTop>div,#lookout .lookTop nav{padding:1px}
   #lookCaption,#lookWeather{top:60px;gap:2px;font-size:11px;max-width:34%}
@@ -518,6 +524,7 @@ input[type=checkbox]:checked:before{background:#082336;transform:translateX(15px
   backdrop-filter:none;-webkit-backdrop-filter:none
 }
 body:has(#scope[open]) :is(header,#lookout,.clock,.movement,.toolbox,#hiveNav,#cityCredit,#detail){visibility:hidden}
+body:has(#scope[open]) #localSky{visibility:visible}
 
 /* Street controls share the existing atlas search and layer panels. */
 #fields #countryQuery{font-size:13px;width:100%;margin-bottom:4px;padding-inline:10px}
@@ -577,9 +584,6 @@ body:has(#cityCredit:not([hidden])){--bottom:max(20px,min(3.8vh,46px),env(safe-a
 #fields .options button{overflow-wrap:anywhere;line-height:1.32}
 #fields,#panelTitle,.areaRow span,.projectInfo a,#fields .country{min-width:0;overflow-wrap:anywhere}
 #fields :is(input,select){min-width:0;max-width:100%}
-@media(max-width:610px){
-  #lookout .lookTools :is(#lookAir,#lookLines){min-width:0;flex:1 1 auto;padding-inline:2px;white-space:normal;overflow-wrap:anywhere}
-}
 @media(max-width:355px){
   #fields{padding:10px 12px 15px}
   #fields label.row{flex-direction:column;align-items:stretch;gap:4px}

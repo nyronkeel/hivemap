@@ -5,8 +5,8 @@ const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'..');
 const sizes=[
-  [280,653],[320,568],[355,550],[360,640],[375,812],[390,390],[412,744],[430,932],
-  [540,540],[541,360],[568,320],[640,360],[667,375],[740,360],[770,551],[771,551],
+  [280,653],[320,568],[355,550],[360,640],[375,812],[384,708],[390,390],[412,744],[430,932],
+  [540,540],[541,360],[568,320],[640,360],[667,375],[708,384],[740,360],[770,551],[771,551],
   [800,600],[844,390],[910,560],[960,540],[1024,768],[1180,706],[1280,720],
   [1366,768],[1531,900],[1920,1080],[3840,2160]
 ];
@@ -40,10 +40,34 @@ function inspect(){
   check(map+'#hiveNav','#hiveNav,#hiveNav button');
   $('#hiveNav').hidden=true;
   $('#lookout').hidden=false;
-  check('.lookTop>*','.lookTop nav,.lookTools,.lookTop button,.lookTools button');
+  document.body.classList.add('observing');
+  const credit=$('#cityCredit'),clock=$('.clock'),tools=$('.lookTools');
+  // Attribution arrives after observer setup. A font swap or a wrapped
+  // credit can change the stack again without a viewport resize.
+  for(const height of [null,0,24]){
+    credit.hidden=height===null;
+    credit.style.paddingBottom=(height||0)+'px';
+    check('.lookTop>*,.lookTools,.clock,#cityCredit','.lookTop nav,.lookTools,.lookTop button,.lookTools button,#cityCredit');
+    if(rect(clock).top-rect(tools).bottom<8)failures.push('observer clock gap');
+    if(!credit.hidden&&rect(credit).top-rect(clock).bottom<6)failures.push('observer credit gap');
+  }
+  credit.style.removeProperty('padding-bottom');
+  const buttons=all('.lookTools button').filter(shown);
+  for(let i=1;i<buttons.length;i++){
+    if(rect(buttons[i]).left-rect(buttons[i-1]).right<3)failures.push('observer button gap');
+  }
+  tools.hidden=true;
+  $('#orlojTools').hidden=false;
+  $('#message').textContent=tr('Hands aligned with the sky for the selected time');
+  $('#message').hidden=false;
+  check('.lookTop>*,#message,#orlojTools,.clock,#cityCredit','#orlojTools');
+  $('#message').hidden=true;
+  $('#orlojTools').hidden=true;
+  tools.hidden=false;
+  document.body.classList.remove('observing');
   $('#lookout').hidden=true;
   $('#scope').open=true;
-  check('.scopeDock,.scopeTop>*','#scope .scopeTop,.scopeDock,#scope .scopeModes,#scope button,.scopeTools,.scopeTools label');
+  check('.scopeDock,.scopeTop>*','#scope .scopeTop,.scopeDock,#scope button,.scopeTools,.scopeTools label');
   if(shown($('#cityCredit')))failures.push('street caption in telescope');
   $('#scope').open=false;
   return failures;
@@ -70,8 +94,25 @@ async function run(){
       await page.evaluate(async()=>{
         $('#loading').hidden=true;
         $('#lookCoords').textContent='51.51° N, 120.28° W';
-        $('#lookSun span').textContent='+29°';
-        $('#lookMoon span').textContent='−51°';
+        $('#lookSun span').textContent='+29.8°';
+        $('#lookMoon span').textContent='−51.6°';
+        $('#lookConditions').textContent=tr('Cloud cover')+' · 100%';
+        $('#lookModel').textContent=tr('GFS clouds ·')+' 2026-09-26 14:00 UTC';
+        const previous=renderer,active=Lookout.active,clouds=o.clouds;
+        const state={ready:9,errors:0};
+        renderer={districts:{current:()=>({amount:1,D:5000,weather:{cloud:100,time:1}}),stats:()=>state}};
+        o.clouds=1;
+        cityHud({});
+        if(!$('#cityState').textContent.includes('100%'))throw Error('missing map weather');
+        Lookout.active=()=>true;
+        cityHud({});
+        if($('#cityState').textContent)throw Error('duplicate observer weather');
+        state.errors=1;
+        cityHud({});
+        if(!$('#cityState').textContent||$('#cityRetry').hidden)throw Error('missing observer error');
+        state.errors=0;
+        cityHud({});
+        renderer=previous;Lookout.active=active;o.clouds=clouds;
         $('#detailText').textContent=tr('Altitude ≈')+' 165,0 '+tr('km');
         $('#lower').textContent=tr('To the surface');
         for(const id of ['#cityCredit','#groundShortcut','#lower'])$(id).hidden=false;

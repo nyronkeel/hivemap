@@ -168,6 +168,7 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   },
   ...Function(['waves','marine'].map(n=>fs.readFileSync(__dirname+'/../'+n+'.js','utf8')).join('\n')+
     ';return {setWater,setWaterOrigin,setWaterTap,waterGLSL,wakeGLSL}')(),
+  ...Function(fs.readFileSync(__dirname+'/../scene.js','utf8')+';return {moonFlux,twilightWidth}')(),
   navigator:{deviceMemory:4},performance:{now:()=>now},innerWidth:800,innerHeight:600,
   createSkyline:()=>({sample:()=>null,dispose(){}}),
   CityGeo:{frame:f=>f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
@@ -364,6 +365,15 @@ async function test(){
   assert.equal(shelter,0);
   options.buildings=true;draw(180);assert.equal(shade[3],0);assert.equal(solar[3],1);
   assert.equal(shelter,1);
+  const night=(lon,phase=.5)=>creation.draw(pose,{...options,moon:true,autoPhase:true},
+    {sun:{lat:0,lon:180},moon:{lat:0,lon},phase},2600);
+  night(45);
+  const full=shade[3],lit=casts;
+  assert(full>0&&full<.33&&drift[0]<0&&solar[2]<0);
+  night(45,.25);assert(Math.abs(shade[3]-full/2)<1e-6);
+  night(45,0);assert.equal(shade[3],0);
+  night(175);assert.equal(shade[3],0);assert.equal(casts,lit);
+  night(-45);assert(drift[0]>0);assert.equal(casts,lit+1);
   options.lights=0;draw(180);assert.equal(solar[3],0);
   options.brightness=150;options.lights=100;draw(0);assert.equal(solar[3],0);
   patched=stale;

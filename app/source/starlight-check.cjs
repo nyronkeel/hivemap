@@ -5,9 +5,12 @@ const read=f=>fs.readFileSync(__dirname+'/../'+f,'utf8');
 const {S,cellLightField,cellLightVisibility,shellHeights,shellMesh}=Function('Hive',
   ['scene','flight','catalog','starlight','shells','cell-lights'].map(f=>read(f+'.js')).join('\n')+
   '\nreturn {S:Starlight,cellLightField,cellLightVisibility,shellHeights,shellMesh}')(Hive);
+const frame=Function(read('observer-math.js')+';return ObserverMath.frame(50,14,Date.UTC(2026,11,21),false)')();
 for(const p of S.points){
   assert.equal(S.byHip.get(p.hip),p);
-  assert(Math.hypot(...S.aim(p,p))<1e-12);
+  const {east,north,up,az,alt}=frame.at(p),a=az*Math.PI/180,h=alt*Math.PI/180;
+  assert(Math.abs(east*Math.cos(a)-north*Math.sin(a))<1e-12);
+  assert(Math.abs(up*Math.cos(h)-(east*Math.sin(a)+north*Math.cos(a))*Math.sin(h))<1e-12);
   assert(p.phase>=0&&p.phase<1);
 }
 for(const f of ['app.js','index.html','style.css','ocean.js','telescope.js','cell-lights.js'])

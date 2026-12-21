@@ -141,6 +141,8 @@ scripts=re.findall(script_pattern,pref,re.M)
 # the portable edition never has to request a script beside the HTML file.
 if 'city-data.js' not in scripts:
     scripts.insert(scripts.index('city-catalog.js'),'city-data.js')
+if 'orloj-model.js' not in scripts:
+    scripts.insert(scripts.index('orloj-tower.js'),'orloj-model.js')
 if not set(base_scripts)<=set(scripts) or scripts[-1]!='app.js':
     raise ValueError('Missing standalone assets or startup script')
 

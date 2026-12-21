@@ -3,6 +3,12 @@
 // are measured in the unrotated map frame, with the central disk as unit radius.
 // The light direction and projection are shared by both shader stages.
 const solarGLSL=`
+  uniform float localBearing;
+  vec2 lightMeridian(vec2 radial,vec2 uv){
+    if(localBearing<=0.||world.w<.5)return radial;
+    float lon=TAU*(uv.x-.5);
+    return normalize(mix(radial,vec2(sin(lon),cos(lon)),localBearing));
+  }
   vec2 flightUV(vec2 xy) {
     vec2 uv = diskUV(dot(xy,xy) < 1.e-16 ? vec2(0.,1.e-8) : xy);
     return vec2(uv.x,clamp(uv.y,0.,1.));
@@ -13,11 +19,13 @@ const solarGLSL=`
     float edge=smoothstep(.969*.969,1.08*1.08,dot(xy,xy));
     if(edge>=1.)return outside;
     vec2 uv = flightUV(xy);
-    float lat = PI*(.5-uv.y), lon = TAU*(uv.x-.5);
-    float hour = sun.x-lon, equator = sun.z*cos(hour);
+    float lat = PI*(.5-uv.y);
     vec2 radial = dot(xy,xy)>1.e-16?normalize(xy):vec2(0.,1.);
+    vec2 meridian=lightMeridian(radial,uv);
+    vec2 source=sun.z*vec2(sin(sun.x),cos(sun.x));
+    float equator=dot(source,meridian);
     vec2 east = vec2(radial.y,-radial.x);
-    vec3 localLight=vec3(east*sun.z*sin(hour)+radial*(sin(lat)*equator-cos(lat)*sun.y),
+    vec3 localLight=vec3(east*dot(source,vec2(meridian.y,-meridian.x))+radial*(sin(lat)*equator-cos(lat)*sun.y),
                 sin(lat)*sun.y+cos(lat)*equator);
     if(edge<=0.)return localLight;
     // Keep an unambiguous direction when the two lights face one another.

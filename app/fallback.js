@@ -3,6 +3,15 @@ function hiveContours(){
   return hiveContours.rows??=cavernMesh(true);
 }
 
+// Project a horizontal patch through the eye onto the plane that will
+// receive the final camera warp. The shore can clip it in that plane.
+function rockPlane(v,z,plane=0){
+  const f=v.flight,height=(f.z+f.D*v.s)*f.ratio;
+  if(height<=z)return null;
+  const scale=(height-plane)/(height-z);
+  return {x:(1-scale)*f.ex*f.ratio,y:(1-scale)*f.ey*f.ratio,scale};
+}
+
 // Coordinates are in tile units relative to the projected centre. Allow
 // three tile texels for antialiasing and filtering, plus two screen pixels.
 function rockProjector(v,canvas,size,dx,dy,scale,target){
@@ -129,62 +138,78 @@ function createFallback(canvas, images) {
     const tmp=lights.createImageData(N,N),d=tmp.data,value=sample('lights');
     for(let i=0,p=0;i<value.length;i++,p+=4){
       const v=value[i];
-      d[p]=255;d[p+1]=142+v*.32;d[p+2]=44+v*.42;d[p+3]=Math.max(0,v-3)*2.65;
+      d[p]=255;d[p+1]=142+v*.32;d[p+2]=44+v*.42;d[p+3]=Math.max(0,v-3)*2.65*fade[i]/255;
     }
     lights.putImageData(tmp,0,0);
-    for(let i=0;i<A.length;i++){
-      const x=(i%M+.5)*2/M-1,y=(Math.floor(i/M)+.5)*2/M-1;
-      const r=Hive.chartRadius(x,y,Math.hypot(x,y)*OUTER_RATIO,true)/OUTER_RATIO;
-      const lat=atlas?Carto.latitude(r):90-180*r,lon=Math.atan2(x,y)*360/tau;
-      const angle=Math.PI*(90-lat)/180;
-      A[i]=Math.cos(angle);B[i]=Math.sin(angle);
-      longitude[i]=(atlas?Carto.inverse(lat,lon):lon)*tau/360;
-      nightFade[i]=1-smooth((r-.87)/.118);
+    // Both lights use the disk bearing, independent of the longitude
+    // correction on the satellite layer. Cache one normal per sample.
+    for(let i=0;i<nz.length;i++){
+      const x=((i%M+.5)*2/M-1)*shelfHalf,y=((Math.floor(i/M)+.5)*2/M-1)*shelfHalf;
+      const distance=Math.hypot(x,y);
+      const r=Hive.chartRadius(x,y,distance*OUTER_RATIO,true)/OUTER_RATIO;
+      nightFade[i]=1-smooth((r-1)/(shelfEnd-1));
+      if(!nightFade[i])continue;
+      const lat=(atlas?Carto.latitude(r):90-180*Math.min(1,r))*tau/360;
+      const radial=Math.cos(lat)/distance;
+      nx[i]=x*radial;ny[i]=y*radial;nz[i]=Math.sin(lat);
+      // Reuse the terrain's inverse projection grid. Never run a
+      // longitude search per pixel when preparing the twilight mask.
+      const bearing=Math.atan2(x,y)/tau+.5;
+      const turn=atlas?delta[Math.min(1024,Math.round(r*1024))*2049+Math.round(bearing*2048)]*RAD:0;
+      dx[i]=nx[i]*(Math.cos(turn)-1)+ny[i]*Math.sin(turn);
+      dy[i]=ny[i]*(Math.cos(turn)-1)-nx[i]*Math.sin(turn);
     }
-    lastSun=null;
+    lastLight=null;
     if(weather){run='';draw.setWeather(weather)}
   }
-  // Solar altitude = asin(A sin(declination) + B cos(declination)).
-  const M = 256;
+  const M=256,shelfHalf=1.18;
   const shade = layer(M);
   const mask = shade.createImageData(M, M);
-  const A = new Float32Array(M*M), B = new Float32Array(M*M);
-  const longitude=new Float32Array(M*M);
+  const nx=new Float32Array(M*M),ny=new Float32Array(M*M),nz=new Float32Array(M*M);
+  const dx=new Float32Array(M*M),dy=new Float32Array(M*M);
   const nightFade = new Float32Array(M*M);
   const night = layer(Math.min(1024, N));
-  let lastSun, lastLights, lastBrightness;
-  function twilight(sun, o, ellipse, local) {
-    const angle = sun.lon*tau/360;
-    if (lastSun && Math.abs(lastSun.lon-sun.lon) < .07 && Math.abs(lastSun.lat-sun.lat) < .04
-      && lastSun.local === local && lastLights === o.lights && lastBrightness === o.brightness) return;
-    lastSun = {lat:sun.lat, lon:sun.lon, local};
-    lastLights = o.lights;
-    lastBrightness = o.brightness;
-    const s = Math.sin(sun.lat*tau/360), c = Math.cos(sun.lat*tau/360);
+  let lastLight;
+  function twilight(sky,o,weight){
+    const {sun,moon}=sky,flux=moonFlux(sky,o);
+    const prev=lastLight;
+    if(prev&&prev.lights===o.lights&&prev.brightness===o.brightness&&Math.abs(prev.weight-weight)<.001&&
+       Math.abs(prev.sunLon-sun.lon)<.07&&Math.abs(prev.sunLat-sun.lat)<.04&&
+       Math.abs(prev.flux-flux)<.0001&&(!flux||
+       Math.abs(prev.moonLon-moon.lon)<.07&&Math.abs(prev.moonLat-moon.lat)<.04))return;
+    lastLight={sunLon:sun.lon,sunLat:sun.lat,moonLon:moon.lon,moonLat:moon.lat,
+               flux,weight,lights:o.lights,brightness:o.brightness};
+    const [sx,sy,sz]=skyDirection(sun),[mx,my,mz]=skyDirection(moon),gain=o.brightness/100;
     const d = mask.data;
-    for (let i = 0, p = 0; i < A.length; i++, p += 4) {
-      let alt=local<1?daylightAt((i%M+.5)*2/M-1,(Math.floor(i/M)+.5)*2/M-1,ellipse):0;
-      if(local>0)alt+=local*(A[i]*s+B[i]*c*Math.cos(longitude[i]-angle)-alt);
-      const dusk = Math.exp(-Math.abs(alt)*9);
-      d[p] = (3+70*dusk)*o.brightness/100;
-      d[p+1] = (10+25*dusk)*o.brightness/100;
-      d[p+2] = 29*o.brightness/100;
-      d[p+3] = 219*(1-smooth((alt+.19)/.44))*nightFade[i];
+    for(let i=0,p=0;i<nz.length;i++,p+=4){
+      if(!nightFade[i]){d[p+3]=0;continue}
+      let x=nx[i]+weight*dx[i],y=ny[i]+weight*dy[i];
+      if(weight>0&&weight<1&&(dx[i]||dy[i])){
+        const k=Math.sqrt((nx[i]*nx[i]+ny[i]*ny[i])/Math.max(1e-16,x*x+y*y));
+        x*=k;y*=k;
+      }
+      const alt=x*sx+y*sy+nz[i]*sz;
+      if(alt>=twilightWidth){d[p+3]=0;continue}
+      const darkness=1-smooth(.5+.5*alt/twilightWidth),dusk=Math.exp(-Math.abs(alt)*21);
+      const lunar=x*mx+y*my+nz[i]*mz;
+      const fill=flux&&lunar>0?flux*Math.sqrt(lunar)*smooth(.5+.5*lunar/twilightWidth):0;
+      d[p]=(6+70*dusk+7*fill)*gain;
+      d[p+1]=(11+25*dusk+12*fill)*gain;
+      d[p+2]=(23+19*fill)*gain;
+      d[p+3]=(196-32*fill)*darkness*nightFade[i];
     }
     shade.putImageData(mask, 0, 0);
     const w = night.canvas.width;
     night.clearRect(0, 0, w, w);
     night.save();
-    night.translate(w/2, w/2);
-
-    night.drawImage(shade.canvas, -w/2, -w/2, w, w);
-    night.restore();
-    night.save();
+    night.drawImage(shade.canvas,0,0,w,w);
+    night.translate(w/2,w/2);
+    night.scale(1/shelfHalf,1/shelfHalf);
     night.globalCompositeOperation = 'source-atop';
     const strength = o.lights*o.brightness/12000;
     for (let k = strength; k > 0; k--) {
       night.globalAlpha = Math.min(1, k);
-      night.drawImage(lights.canvas, 0, 0, w, w);
+      night.drawImage(lights.canvas,-w/2,-w/2,w,w);
     }
     night.restore();
   }
@@ -393,14 +418,25 @@ function createFallback(canvas, images) {
     return pattern;
   }
   let rock=null;
-  // A single, world-locked relief for all the surrounding caverns. The
-  // flattened hive is sampled once, never per neighbour on a camera turn.
+  // Only the dry plateau is shared. The lip and water below each opening
+  // must project at their own elevations before the final pinhole warp.
   const horizon=90;
-  let plateau;
+  let plateau,lakes,basinPreview;
   function distantCaverns(){
     const side=N===1024?768:1024;
-    const sheet=layer(side),thumb=layer(144);
-    thumb.drawImage(world.hive,0,0,144,144);
+    const sheet=layer(side);
+    if(!lakes){
+      lakes=cavernMesh('valleys');
+      const preview=layer(256);
+      preview.imageSmoothingQuality='high';
+      preview.drawImage(world.hive,0,0,256,256);
+      basinPreview=preview.canvas;
+      for(const lake of lakes)for(const edge of ['lip','floor']){
+        const path=new Path2D();
+        for(const [x,y] of lake[edge])path.lineTo(x,y);
+        path.closePath();lake[edge]=path;
+      }
+    }
     sheet.translate(side/2,side/2);sheet.scale(side/(2*horizon),side/(2*horizon));
     sheet.fillStyle='#434950';sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
     sheet.globalCompositeOperation='overlay';
@@ -418,40 +454,7 @@ function createFallback(canvas, images) {
     }
     sheet.globalAlpha=1;
     sheet.globalCompositeOperation='source-over';
-    for(let j=-5;j<=5;j++)for(let i=-6;i<=6;i++){
-      const x=23*(i+.5*j),y=23*.8660254*j;
-      if((!i&&!j)||Math.hypot(x,y)>horizon+11)continue;
-      const seed=i*7.33+j*13.7;
-      sheet.save();sheet.translate(x,y);
-      const rim=new Path2D();
-      for(let k=0;k<72;k++){
-        const t=k*tau/72;
-        const d=(9.3+.29*Math.sin(t*5+seed)+.16*Math.sin(t*13-seed))/
-          Math.cos((k+6)%12*tau/72-tau/12);
-        rim.lineTo(d*Math.cos(t),d*Math.sin(t));
-      }
-      rim.closePath();
-      sheet.lineWidth=.62;sheet.strokeStyle='#636d77';sheet.stroke(rim);
-      sheet.clip(rim);
-      const ledge=sheet.createLinearGradient(-7,-8,6,9);
-      ledge.addColorStop(0,'#121d28');ledge.addColorStop(.76,'#373f49');ledge.addColorStop(1,'#788997');
-      sheet.fillStyle=ledge;sheet.fill(rim);
-      sheet.translate(0,.35);sheet.scale(.91,.91);
-      sheet.clip(rim);
-      sheet.fillStyle='#0f324b';sheet.fill(rim);
-      sheet.save();
-      sheet.rotate((i+2*j)*tau/6);
-      if((i+j)&1)sheet.scale(-1,1);
-      sheet.drawImage(thumb.canvas,-10.1,-10.1,20.2,20.2);
-      sheet.restore();
-      const water=sheet.createRadialGradient(2,-3,0,0,0,10.4);
-      water.addColorStop(0,'#a8e8f780');
-      water.addColorStop(.58,Math.sin(seed)>0?'#37769778':'#1f659073');
-      water.addColorStop(1,'#0e212cde');
-      sheet.fillStyle=water;sheet.fill(rim);
-      sheet.restore();
-    }
-    thumb.canvas.width=1;
+
     const mist=sheet.createRadialGradient(0,0,10,0,0,horizon);
     mist.addColorStop(0,'#52708a00');mist.addColorStop(.29,'#52708a38');
     mist.addColorStop(.7,'#52708aa1');mist.addColorStop(1,'#52708a');
@@ -462,6 +465,45 @@ function createFallback(canvas, images) {
     fade.addColorStop(0,'#fff');fade.addColorStop(.5,'#fffa');fade.addColorStop(1,'#fff0');
     sheet.fillStyle=fade;sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
     return sheet.canvas;
+  }
+  function drawValleys(v,o){
+    const {a,x,y,r,s}=v,top=4.24;
+    const shelf=rockPlane(v,top);
+    if(!shelf)return;
+    const {x:cx,y:cy,scale:k}=shelf,ca=Math.cos(a),sa=Math.sin(a);
+    const dx=x+(ca*cx-sa*cy)*r,dy=y+(sa*cx+ca*cy)*r*s;
+    const radius=k*r;
+    if(Math.hypot(Math.max(dx,canvas.width-dx),Math.max(dy,canvas.height-dy)/s)<10.3*radius)return;
+    plateau??=distantCaverns();
+    ctx.save();ctx.translate(dx,dy);ctx.scale(radius,radius*s);ctx.rotate(a);
+    ctx.beginPath();ctx.rect(-horizon,-horizon,2*horizon,2*horizon);
+    ctx.moveTo(10.3,0);ctx.arc(0,0,10.3,0,tau);ctx.clip('evenodd');
+    ctx.globalAlpha=o.hiveFade??1;
+    ctx.drawImage(plateau,-horizon,-horizon,2*horizon,2*horizon);
+    for(const lake of lakes){
+      const {x:u,y:w,level,angle,mirror,scale}=lake;
+      const X=dx+radius*(ca*u-sa*w),Y=dy+radius*s*(sa*u+ca*w);
+      if(X< -11.2*radius||X>canvas.width+11.2*radius||
+         Y< -11.2*radius*s||Y>canvas.height+11.2*radius*s)continue;
+      const strength=1-smooth((Math.hypot(u,w)-16)/70);
+      if(!strength)continue;
+      ctx.save();ctx.translate(u,w);ctx.clip(lake.lip);
+      ctx.globalAlpha*=strength;
+      ctx.fillStyle='#192330';ctx.fill(lake.lip);
+      // Intersect the ray from the eye through the floor with the upper
+      // plane. Clipping there makes the near wall occlude the water.
+      const {x:fx,y:fy,scale:ratio}=rockPlane(v,level,top);
+      ctx.translate(fx-u*(1-ratio),fy-w*(1-ratio));
+      ctx.scale(ratio,ratio);ctx.clip(lake.floor);
+      ctx.fillStyle='#0f324b';ctx.fill(lake.floor);
+      ctx.rotate(-angle);ctx.scale(mirror,1);
+      const half=Hive.span/scale;
+      ctx.globalAlpha*=.52;
+      const texture=2*half*radius*ratio>256?world.hive:basinPreview;
+      ctx.drawImage(texture,-half,-half,2*half,2*half);
+      ctx.restore();
+    }
+    ctx.restore();
   }
   // Draw the wall after the ground's raster warp. Its height and the
   // position of the eye both affect which ice cells it should hide.
@@ -516,11 +558,7 @@ function createFallback(canvas, images) {
       stratum('#4c5860','#7e8d98');
       stratum('#373f47','#606971');
       stratum('#32383e','#50565b');
-      stratum('#32383e','#50565b');
-      // Crossfade only the remote plateau into the neighbouring caverns.
-      stratum('#32383e','#50565b',.86);
-      stratum('#32383e','#50565b',.54);
-      stratum('#32383e','#50565b',.21);
+      stratum('#32383e','#50565b',.72);
       if(!cave.visible)return;
       tile.globalAlpha=1;
       // Seal antialiased edges shared by adjacent bands.
@@ -588,12 +626,6 @@ function createFallback(canvas, images) {
     ctx.fillRect(-320*extent,-320*extent,640*extent,640*extent);
     ctx.restore();
     if(o.outer&&o.hive&&world.hive){
-      if(extent>10){
-        plateau??=distantCaverns();
-        ctx.save();ctx.globalAlpha=o.hiveFade??1;
-        ctx.drawImage(plateau,-horizon,-horizon,2*horizon,2*horizon);
-        ctx.restore();
-      }
       ctx.save();ctx.globalAlpha=(.04+.12*clamp(o.fog/105))*(o.hiveFade??1);ctx.fillStyle=world.fogBank;
       ctx.translate(o.fogTime*.063%(512/18),-o.fogTime*.02%(512/18));
       ctx.scale(1/18,1/18);ctx.fillRect(-18*extent-512,-18*extent-512,36*extent+1024,36*extent+1024);ctx.restore();
@@ -669,33 +701,39 @@ function createFallback(canvas, images) {
     finish(photo){rock=rockPattern(photo);cave=plateau=null}
   });
   return draw;
-  // Cache a translucent annulus instead of clipping the two maps together
-  // at the foot of the dome. This also covers the twilight mask's cutoff.
+  // Cache a translucent annulus at the foot of each dome.
   function paintShelf(outer=false){
     const n=N, tile=layer(n,n,true),img=tile.createImageData(n,n),d=img.data;
-    const step=2.25/n,half=outer?.64:1.18*OUTER_RATIO,pitch=2*half/n;
-    const index=(v,width)=>Math.floor(Math.abs(v-2*Math.floor(v*.5)-1)*(width-1));
-    const offshore=(u,v,start)=>world.iceData[index(u,n)+n*(Math.floor(start*n)+index(v,Math.floor(.32*n)))]/255;
+    const step=2.25/n,half=outer?.64:shelfHalf*OUTER_RATIO,pitch=2*half/n;
+    const px=(outer?1/2.78:OUTER_RATIO)/pitch;
+    const fold=v=>Math.abs(v-2*Math.floor(v*.5)-1);
+    // Match the fixed bilinear chart samples used by both GL passes.
+    const sample=(u,v)=>{
+      const x=Math.max(0,Math.min(n-1.001,u*n-.5)),y=Math.max(0,Math.min(n-1.001,v*n-.5));
+      const i=Math.floor(x),j=Math.floor(y),p=x-i,q=y-j,k=i+j*n,a=world.iceData;
+      return ((1-q)*(a[k]*(1-p)+a[k+1]*p)+q*(a[k+n]*(1-p)+a[k+n+1]*p))/255;
+    };
+    const offshore=(u,v,start)=>sample(fold(u),start+.32*fold(v));
     for(let j=0;j<n;j++)for(let i=0;i<n;i++){
       let x=(i+.5-n/2)*pitch,y=(j+.5-n/2)*pitch,r2=x*x+y*y,r;
       if(r2<(outer?.39:.835*OUTER_RATIO)**2||r2>half*half)continue;
       [x,y,r]=outer?secondShelf(x,y):firstShelf(x,y);
-      if(r<=.845||r>=1.112)continue;
+      if(r<=.845||r>=shelfEnd)continue;
       const h=glacierHeight(x,y),g=ridgesAt(x,y);
       const slope=(h-glacierHeight(x-step,y-step))*.0038/step;
       const swash=offshore(1.23*x-.63*y+.31,1.88*x+3.94*y+.75,.155);
       const chips=offshore(-1.93*x-1.8*y+.24,6.4*x-6.57*y+.24,.115);
       const light=clamp(.65+.55*(h-.26)+slope+.21*(g-.46)+.1*(chips-.5));
-      const land=smooth((shelfSample(x,y)+.056*(g-.45)+.066*(chips-.48)-.032)/.054);
+      const land=shelfCoverage(shelfSample(x,y),px);
       const margin=1-smooth((Math.abs(r-1)-.025)/.082);
-      const t=world.iceData[Math.floor((.5+x/3.24)*n)+n*Math.floor((.5+y/3.24)*n)]/255;
+      const t=sample(.5+x/3.24,.5+y/3.24);
       const plate=smooth((t-.24)/.5),crack=.68*land*(1-plate);
-      const ice=land+(1-land)*smooth((.57*plate+.43*(.62*swash+.38*chips)+.36*(margin-.65)-.35)/.17);
+      const ice=Math.max(land,floeCoverage(plate,swash,chips,margin,px));
       const k=(j*n+i)*4;
       d[k]=(9+ice*(83+157*light))*(1-crack)+41*crack;
       d[k+1]=(52+ice*(85+115*light))*(1-crack)+107*crack;
       d[k+2]=(82+ice*(95+78*light))*(1-crack)+148*crack;
-      d[k+3]=255*smooth((r-.845)/.068)*(1-smooth((r-1.05)/.062));
+      d[k+3]=255*shelfWeight(r);
     }
     tile.putImageData(img,0,0);
     return tile.canvas;
@@ -706,7 +744,7 @@ function createFallback(canvas, images) {
   function wetRow(k,i,n){
     return wet[k]&&(!i||wet[k-1])&&(i===n-1||wet[k+1]);
   }
-  function ripples(v,o,level,ellipse){
+  function ripples(v,o,level,solar){
     const film=level!==null,amp=o.waves*.01,glint=o.glint*.01;
     if(!amp&&(film||!glint))return;
     const {width:w,height:h}=canvas;
@@ -749,7 +787,7 @@ function createFallback(canvas, images) {
       }
     }
     const d=image.data;
-    const sx=film?0:ca*ellipse.u-sa*ellipse.w,sy=film?0:ca*ellipse.w+sa*ellipse.u;
+    const sx=film?0:ca*solar.x-sa*solar.y,sy=film?0:ca*solar.y+sa*solar.x;
     // Crossfade world-anchored octaves instead of sliding a screen-space
     // pattern under the camera on zoom.
     const footprint=Math.max(dx,dy),lod=Math.log2(.086/footprint);
@@ -842,12 +880,10 @@ function createFallback(canvas, images) {
     }
     // Keep the soft daytime glow separate from the ocean-only glint.
     // The existing twilight mask below attenuates both on the night side.
-    // The CPU camera has no ground pass, but its twilight transition
-    // follows the same scale as the WebGL flight.
     const local=o.atlas?smooth((Math.log2(v.flight.scale)+.28)/2.75):0;
     const overview=o.shading?1-local:0;
-    const ellipse=daylightEllipse(sky.sun,o.atlas),{u,w}=ellipse;
-    ripples(v,o,null,ellipse);
+    const solar=skyOrbit(sky.sun,o.atlas),{x:u,y:w}=solar;
+    ripples(v,o,null,solar);
     if(overview>0){
       ctx.save();
       ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
@@ -873,9 +909,11 @@ function createFallback(canvas, images) {
       }
       ctx.restore();
     }
-    if (o.shading) {
-      twilight(sky.sun, o, ellipse, local);
-      ctx.drawImage(night.canvas, -1,-1,2,2);
+    // The ice belongs under the same night mask as the central terrain.
+    ctx.drawImage(shelf??=paintShelf(),-shelfHalf,-shelfHalf,2*shelfHalf,2*shelfHalf);
+    if(o.shading){
+      twilight(sky,o,localBearingWeight(v.flight.scale));
+      ctx.drawImage(night.canvas,-shelfHalf,-shelfHalf,2*shelfHalf,2*shelfHalf);
     }
     if (o.atmosphere) {
       ctx.rotate(-a);
@@ -888,7 +926,6 @@ function createFallback(canvas, images) {
     }
     ctx.restore();
     ctx.save();ctx.translate(x,y);ctx.scale(r,r*Math.max(s,.001));ctx.rotate(a);
-    ctx.drawImage(shelf??=paintShelf(),-1.18,-1.18,2.36,2.36);
     if(o.outer){
       const half=.64/OUTER_RATIO;
       ctx.drawImage(secondIce??=paintShelf(true),-half,-half,2*half,2*half);
@@ -976,6 +1013,7 @@ function createFallback(canvas, images) {
       flatCellLights(ctx,v,o);
       if(o.nested&&o.shells)drawFlatShells(ctx,v,o);
     }
+    if(o.outer&&o.hive&&world.hive)drawValleys(v,o);
     if(lens){
       const w=canvas.width,h=canvas.height;
       const copy=draw.floor??=layer(w,h,true);

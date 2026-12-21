@@ -6,9 +6,33 @@ function framePacer(){
   const pixels=[4000000,3200000,2600000,2100000,1700000,1370000,1130000,950000,770000,620000,500000,400000,320000,255000,202000,161000,128000,102000];
   const initial=pixels.indexOf(950000),slowStart=pixels.indexOf(320000),lowest=pixels.indexOf(202000);
   let terrainLevel;
+  let debt=0,previous=0,older=0,period=0,clockRate=0;
   let level=initial,cost=30,count=0,msSince=0,pressure=0,first=0,last=pixels.length-1;
   return {
     get pixels(){return pixels[level]},
+    // At 3600× a one-second GPU stall would move the Sun by 15 degrees.
+    // Keep a rolling interval for mixed refresh rates. A median alone
+    // loses time when every third frame misses two refreshes.
+    resetClock(){debt=older=previous=period=clockRate=0},
+    clockStep(seconds,speed){
+      if(clockRate!==speed||seconds<=0){this.resetClock();clockRate=speed}
+      if(Math.abs(speed)<450||seconds<=0)return seconds;
+      const steady=Math.abs(seconds-previous)<.001&&(!older||Math.abs(seconds-older)<.001);
+      const late=Math.max(.09,1.35*period);
+      const sustained=seconds>late&&previous>late;
+      if(seconds>.4&&seconds>1.5*period&&!sustained){
+        debt=0;previous=seconds;return period||1/30;
+      }
+      if(!period)period=Math.min(seconds,1/30);
+      else if(steady||sustained)period=seconds;
+      else if(seconds<=late||debt>period*.2)period+=.15*(seconds-period);
+      older=previous;previous=seconds;
+      // Repay at most 35% extra per paint. Bound the outstanding time
+      // even if frames keep stalling while the browser is throttled.
+      const step=Math.min(seconds+debt,period+Math.min(.35*period,steady?debt:.14*debt));
+      debt=Math.min(.35,Math.max(0,debt+seconds-step));
+      return step;
+    },
     get preview(){return level>=Math.min(lowest,last)&&level>first},
     // Keep only one rung at either clamp. Otherwise long, slow flights
     // accumulate invisible steps that delay the next visible recovery.
