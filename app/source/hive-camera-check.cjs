@@ -16,7 +16,7 @@ const create=Function('Carto','innerWidth','innerHeight','reduced','renderer',[
     const cam={tx:7,ty:-6,yaw:858,tilt:70,zoom:.26},goal={...cam};
     const closePanel=()=>{},stage={setPointerCapture(){}},$=()=>({}),v=true,mode='hive';
     let dirty=false;
-  `,input,`return {cam,goal,stage,zoom,pan,turn,moveByKey,streetTarget,descend,landHere,hiveVisibility,
+  `,input,`return {cam,goal,stage,zoom,manualZoom,pan,turn,moveByKey,streetTarget,descend,landHere,hiveVisibility,
     getView,constrain,advanceCamera,cameraMoving,startingTilt,nearestYaw,set lens(value){streetLens=value}}`
 ].join('\n')).bind(null,require('../projection.js'));
 const near=(x,y)=>assert(Math.abs(x-y)<1e-8,x+' != '+y);
@@ -206,6 +206,14 @@ for(const [w,h] of [[960,600],[375,667]]){
   pole.stage.onpointermove({pointerId:1,clientX:90,clientY:120});
   assert.equal(pole.goal.zoom,mid.zoom,'grab the visible map during lift-off');
   near(pole.goal.yaw,mid.yaw);
+  for(const [target,factor] of [[.067,1.25],[limit,.8]]){
+    const wheel=create(w,h,false);
+    Object.assign(wheel.cam,{zoom:500,tx:.15,ty:-.12});
+    Object.assign(wheel.goal,{zoom:target,tx:0,ty:0});
+    for(let i=0;i<5;i++)wheel.manualZoom(factor);
+    near(wheel.goal.zoom,500*factor**5);
+    near(wheel.goal.tx,.15);near(wheel.goal.ty,-.12);
+  }
   const cross=create(w,h,false);
   Object.assign(cross.cam,{tx:0,ty:0,tilt:5,yaw:0,zoom:33554432});
   Object.assign(cross.goal,cross.cam,{tx:1,yaw:150});

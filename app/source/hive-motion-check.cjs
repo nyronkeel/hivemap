@@ -316,12 +316,17 @@ async function checkStream(early){
   }
   renderer.prepareHive(false);
   assert.equal(requests.length,0,'keep the first map frame free');
-  if(early)renderer.prepareHive(true);
+  if(early){
+    renderer.prepareHive(false,true,true);
+    assert(!renderer.animateHive(),'prefetch must not animate hidden cells');
+  }
   const first=fire(early);
   await new Promise(done=>setImmediate(done));
   assert.deepEqual(shown,['hive'],'draw the real plate before the rock arrives');
   assert(renderer.hivePending());
   if(early){
+    renderer.prepareHive(true);
+    assert(renderer.animateHive(),'visible rim should animate');
     renderer.prepareHive(false);renderer.prepareHive(true);
     assert.equal(timers.size,0,'reuse in-flight work');
     rock.reject(Error('interrupted'));await first;

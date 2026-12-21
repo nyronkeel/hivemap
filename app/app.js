@@ -265,7 +265,7 @@ function render(){
     scene.playbackPreview=o.playbackPreview;
   }
   const d=earth.width/innerWidth;
-  renderer.prepareHive?.(scene.hive||o.hive&&o.outer&&Math.min(cam.zoom,goal.zoom)<.96,o.hive&&o.outer);
+  renderer.prepareHive?.(scene.hive,o.hive&&o.outer,Math.min(cam.zoom,goal.zoom)<.96);
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
   // The resident plate covers four radii in 1536–2048 texels.
   // Skip redundant uploads while the current render size cannot resolve
@@ -565,6 +565,12 @@ function takeControl(){
     matchMode();
   }
 }
+function manualZoom(f,cx,cy){
+  // Keep accumulating wheel bursts, but reverse a long flight at the
+  // visible scale instead of stepping back from its distant endpoint.
+  if((goal.zoom-cam.zoom)*(f-1)<0)takeControl();
+  zoom(f,cx,cy);
+}
 function beginPinch(){
   takeControl();
   const [a,b]=pointers.values();
@@ -633,11 +639,11 @@ stage.onpointerup=e=>{
 stage.oncontextmenu=e=>e.preventDefault();
 stage.ondblclick=e=>{
   if(!tiled()||performance.now()-lastWorldTap<450)return;
-  closePanel(false);o.marker=false;zoom(2,e.clientX,e.clientY);
+  closePanel(false);o.marker=false;manualZoom(2,e.clientX,e.clientY);
 };
 stage.addEventListener('wheel',e=>{
   if(e.ctrlKey&&Math.abs(e.deltaY)>60)return;
-  e.preventDefault();zoom(Math.exp(-clamp(e.deltaY,-240,240)*.0016),e.clientX,e.clientY);
+  e.preventDefault();manualZoom(Math.exp(-clamp(e.deltaY,-240,240)*.0016),e.clientX,e.clientY);
 },{passive:false});
 let seeking=false,seekDay;
 scrub.onpointerdown=()=>{seeking=true;seekDay=Math.floor(time/DAY)*DAY};
@@ -653,8 +659,8 @@ $('#ticks').innerHTML='<i></i>'.repeat(97);
 $('#prev').onclick=()=>setTime(time-3600000);
 $('#next').onclick=()=>setTime(time+3600000);
 $('#play').onclick=()=>play(!playing);
-$('#plus').onclick=()=>zoom(1.25);
-$('#minus').onclick=()=>zoom(.8);
+$('#plus').onclick=()=>manualZoom(1.25);
+$('#minus').onclick=()=>manualZoom(.8);
 $('#compass').onclick=()=>{o.spin=0;turn(360*Math.round(goal.yaw/360),goal.tilt)};
 function homeView(){
   if(!o.dome&&!o.sun&&!o.moon&&!o.outer&&tiled()){
@@ -1087,12 +1093,13 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){if(active)closePanel();else if(Lookout.active())Lookout.exit();return}
   if(e.target.matches('input,select,textarea')||e.target.matches('button')&&[' ','Enter'].includes(e.key))return;
   if(Lookout.active()&&Lookout.key(e))return;
+  if(/^(?:Arrow(Left|Right|Up|Down)|[wasdцфыв])$/i.test(e.key))takeControl();
   switch(e.key){
     case 'g':case 'G':case 'п':Lookout.open('ground',!o.marker);break;
     case ' ':play(!playing);break;
     case 't':case 'T':case 'е':Telescope.open();break;
-    case '+':case '=':zoom(1.25);break;
-    case '-':zoom(.8);break;
+    case '+':case '=':manualZoom(1.25);break;
+    case '-':manualZoom(.8);break;
     case 'w':case 'W':case 'ц':moveByKey(0,1);break;
     case 's':case 'S':case 'ы':moveByKey(0,-1);break;
     case 'a':case 'A':case 'ф':moveByKey(1,0);break;

@@ -177,7 +177,7 @@ async function decodeHive(key,size,signal){
 // worker, shader links and rock material. No milestone owns the camera.
 function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
   let visible=false,enabled=false,loading=false,complete=false,failed=false;
-  let timer=0,releaseTimer=0,attempt=0,plateAt=null;
+  let timer=0,background=false,releaseTimer=0,attempt=0,plateAt=null;
   const current=()=>renderer===draw&&alive();
   // The last frame of the fade also needs to clear the shared overlay
   // when the simulation is paused or the browser missed a frame.
@@ -189,7 +189,7 @@ function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
   draw.animateHive=()=>visible&&!failed&&(!complete||cellAlpha>0);
   draw.hivePending=()=>!complete&&current();
   async function arrive(){
-    timer=0;
+    timer=0;background=false;
     if(!current()||!enabled||loading||complete)return;
     loading=true;
     const plate=async()=>{
@@ -224,22 +224,27 @@ function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
       rock?.close?.();bed?.close?.();loading=false;
     }
   }
-  draw.prepareHive=(show,allow=true)=>{
+  draw.prepareHive=(show,allow=true,approaching=false)=>{
     enabled=allow;
     if(show!==visible){
       visible=show;
       if(show){
         clearTimeout(releaseTimer);
         if(failed){failed=false;attempt=0}
-        if(!attempt){clearTimeout(timer);timer=0}
       }else if(complete&&release){
         // Keep the meshes and textures resident, reclaim view-sized targets.
         releaseTimer=setTimeout(()=>{if(current()&&!visible)release()},2200);
       }
     }
-    if(!enabled||timer||loading||complete||failed)return;
+    if(!enabled||loading||complete||failed)return;
+    const urgent=show||approaching;
+    if(timer){
+      if(!urgent||!background)return;
+      clearTimeout(timer);
+    }
     // Leave the first Earth frame alone. Prefetch without hover or input.
-    timer=setTimeout(arrive,show?0:450);
+    background=!urgent;
+    timer=setTimeout(arrive,urgent?0:450);
   };
 }
 
