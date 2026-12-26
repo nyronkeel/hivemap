@@ -232,7 +232,18 @@ function streetProgram(gl,batch,options){
     }
     p.z+=dot(p.xy,axis.yz);
     vec3 world=vec3(turn*p.xy,p.z)+base.xyz;
-    face=vec3(turn*(normal.xy-axis.yz*normal.z),normal.z);
+    vec3 n=normal;
+    // Keep curvature in car space when the street turns. Discriminate
+    // windscreens from the side glass and mirrors using the panel normal.
+    if(id==1.){
+      bool pane=abs(n.y)<.01&&abs(n.x)>.48;
+      decal=vec2(pane?sign(n.x):0.,axis.w);
+      if(pane){
+        n.y+=model.y*.31;
+        n.z+=(model.z-1.15)*.46;
+      }else n.xy+=vec2(.078*(model.x+.31),0.);
+    }else if(id==6.)decal.x=axis.w;
+    face=vec3(turn*(n.xy-axis.yz*n.z),n.z);
     float along=dot(world.xy,back);
     float w=-basis.w*along-basis.z*world.z;
     vec2 screen=vec2(dot(world.xy,side),-basis.z*along+basis.w*world.z);
@@ -291,6 +302,9 @@ function streetProgram(gl,batch,options){
     float key=max(0.,dot(n,solar.xyz))*exposure;
     vec3 fill=vec3(.56,.61,.695)+.24*n.z+key*vec3(.54,.44,.32);
     float spec=pow(max(0.,dot(reflected,solar.xyz)),85.)*exposure;
+    vec3 emission=vec3(0.);
+    float aa=max(.001,max(width.y,width.z));
+    float near=1.-smoothstep(.013,.079,aa);
     vec3 rgb;
     if(id==0.){
       rgb=paint*fill*(.52+.48*smoothstep(.16,.76,p.z))+sky*(.19+.52*fresnel)+spec;
@@ -303,25 +317,79 @@ function streetProgram(gl,batch,options){
         rgb*=1.-.68*(1.-smoothstep(.01,.024+aa*.3,handle))*(1.-smoothstep(.01,.07,aa));
         rgb+=.1*(1.-smoothstep(.0,.024,abs(p.z-.698)));
       }
-      if(p.x< -2.)rgb*=.49+.51*smoothstep(.216,.32,p.z);
+      if(p.x< -2.){
+        // Recess the plate and wrap the bumper under the hatch.
+        float cut=abs(max(p.y-.38,abs(p.z-.53)-.212));
+        float seam=1.-smoothstep(.0,.008+aa*.5,cut);
+        rgb*=.34+.66*smoothstep(.264,.31,p.z);
+        rgb*=1.-near*(.48*seam+.29*(1.-smoothstep(.0,.08,abs(p.z-.498))));
+        float trim=abs(p.z-.316+.015*p.y);
+        rgb+=.115*near*(1.-smoothstep(.0,.014+aa,trim));
+      }
     }
     else if(id==1.){
-      float tint=.43+.34*fresnel;
-      float glass=smoothstep(.0,.09,min(p.z-.84,1.4-p.z))*(1.-smoothstep(.595,.725,p.y));
-      if(p.x> .87||p.x< -1.13)tint*=.15+.85*glass;
-      rgb=sky*tint+vec3(.012,.038,.049)+spec;
+      // Dark seals sit on the actual taper of the frame. The reflected
+      // skyline slides across the curved glass independently of the seats.
+      float border=min(p.z-.91,1.35-p.z);
+      float cabin=.12;
+      if(abs(decal.x)>.5){
+        float rear=step(0.,-decal.x);
+        float h=(p.z-mix(.819,.93,rear))/mix(.601,.493,rear);
+        float edge=mix(mix(.81,.78,rear),.58,h)-p.y;
+        border=min(edge,min(h,1.-h)*.49);
+        float seat=length(vec2((abs(model.y+.095*dot(n,view))-.342)*4.9,(h-.358)*5.));
+        cabin=mix(.56,.08,smoothstep(.46,.93,h))*(.36+.64*smoothstep(.49,1.,seat));
+      }
+      float pane=smoothstep(.016-aa,.046+aa,border);
+      float angle=6.*atan(reflected.y,reflected.x);
+      float floors=clamp(.24+.18*sin(angle)+.11*sin(3.*angle),.05,.63);
+      float wall=1.-smoothstep(floors-.075,floors+.075,z);
+      vec3 mirror=mix(sky,buildings,wall*.86);
+      float gloss=.27+.093*decal.y+.48*fresnel+.13*smoothstep(.9,1.34,p.z);
+      vec3 glazing=vec3(.039,.075,.096)*cabin+gloss*mirror+spec;
+      rgb=mix(vec3(.016,.023,.034)+.09*mirror,glazing,pane);
     }
     else if(id==2.)rgb=vec3(.067,.074,.082)*fill;
     else if(id==3.)rgb=vec3(.39)*fill+.48*sky+spec;
-    else if(id==4.)rgb=vec3(.53,.58,.61)*fill+.38*sky;
-    else if(id==5.)rgb=mix(vec3(.22,.015,.013),vec3(.92,.072,.022),smoothstep(.32,.44,p.y))*fill+.068*sky;
-    else if(id==6.)rgb=vec3(.86,.854,.818)*fill;
+    else if(id==4.||id==5.){
+      // Headlamps, rear lenses and the narrow strip above the hatch.
+      bool head=id==4.;
+      float z0=head?.605:.78;
+      float y=p.y;
+      float inset=abs(p.z-z0+.04*(y-.52));
+      float lens=smoothstep(.432-aa,.461+aa,y)*(1.-smoothstep(.033-aa,.071+aa,inset));
+      float line=abs(inset-.034);
+      float strip=(1.-smoothstep(.004,.012+aa*.65,line))*lens;
+      if(p.z>1.3){lens=1.;strip=.6;}
+      vec3 tint=head?vec3(.84,.9,.98):vec3(.9,.057,.024);
+      float reflector=near*smoothstep(.60,.66,y)*(1.-smoothstep(.007,.023+aa,inset));
+      rgb=mix(vec3(.085,.056,.058),tint,lens*(.51+.42*strip))*fill+.13*sky;
+      rgb+=reflector*vec3(.39,.28,.18)*fill;
+      emission=tint*(head?1.72:.69)*(.54*lens+.82*strip);
+    }
+    else if(id==6.){
+      // Local, anonymous plate markings. Fade the strokes before they alias.
+      float h=p.x<0.?.1155:.1022;
+      vec2 uv=vec2(model.y/.486+.5,(p.z-(p.x<0.?.35975:.31835))/h);
+      vec2 edge=min(uv,1.-uv)*vec2(.486,h);
+      float rim=smoothstep(.005-aa,.009+aa,min(edge.x,edge.y));
+      float column=(uv.x-.138)*8.55;
+      float code=fract((floor(column)+decal.x)*42.376);
+      vec2 glyph=vec2(abs(fract(column)-.5),abs(uv.y-.5));
+      float line=max(glyph.x-.268,glyph.y-.24);
+      float ink=(1.-smoothstep(.0,.008+aa*.65,abs(line)*.14))*step(.115,uv.x)*step(uv.x,.941);
+      ink*=1.-step(.4,code)*step(code,.8)*step(.15,glyph.x)*step(.48,uv.y);
+      ink=max(ink,step(.52,code)*(1.-smoothstep(.0,.12,glyph.y))*step(glyph.x,.27));
+      vec3 tag=mix(vec3(.05,.19,.47),vec3(.9,.92,.89),smoothstep(.08,.11,uv.x));
+      rgb=mix(vec3(.048,.053,.058),tag*(1.-ink*.91),rim)*fill;
+      rgb=mix(vec3(.56)*fill,rgb,near);
+    }
     else if(id==7.)rgb=vec3(.21,.25,.27)*fill+.12*sky+spec;
     else rgb=vec3(.9,.89,.84)*fill;
     float haze=smoothstep(38.,210.,length(ray))*.05;
     rgb*=1.-vec3(.29,.25,.19)*shade;
     color=vec4(mix(rgb,vec3(.65,.71,.83),haze)*light.rgb+
-      (id==8.?solar.w*vec3(2.,1.43,.78):vec3(0.)),opacity);
+      solar.w*(id==8.?vec3(2.,1.43,.78):emission),opacity);
   }`);
   return job.program;
 }

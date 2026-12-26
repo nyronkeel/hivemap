@@ -230,8 +230,7 @@ for(const reverse of [false,true]){
     }
   }
 }
-// Blender parts are checked in. Exercise both instanced fixtures and the
-// serialized worker with no dependency on Blender or an online model loader.
+// Exercise the packed fixtures and the serialized worker without a model loader.
 {
   const lot=[[.32,.42],[.346,.418],[.348,.435],[.323,.437]];
   const tower={rings:[lot],height:65};

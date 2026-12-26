@@ -11,6 +11,18 @@ function cityWorker(){
     walk:'#b1aa98',ocean:null,water:'#396779'
   };
   const major=new Set(['motorway','trunk','primary','secondary','tertiary']);
+  // Preserve the actual carriageways before flattening paths for camera
+  // snapping. One bit per terrain cell, including roads on an adjacent
+  // dry tile. A bridge does not cut a roadbed into the river bank.
+  function markRoad(cells,a,b){
+    const x=a[0]*64,y=a[1]*64,dx=b[0]*64-x,dy=b[1]*64-y;
+    const steps=Math.min(192,Math.max(1,Math.ceil(2*Math.max(Math.abs(dx),Math.abs(dy)))));
+    for(let k=0;k<=steps;k++){
+      const i=Math.floor(x+dx*k/steps),j=Math.floor(y+dy*k/steps);
+      if(i>=0&&i<64&&j>=0&&j<64)cells[2*j+(i>>5)]|=1<<(i&31);
+    }
+    return steps+1;
+  }
   async function unpack(bytes){
     const src=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
     if(src[0]!==31||src[1]!==139)return src;
@@ -28,6 +40,95 @@ function cityWorker(){
     let offset=0;
     for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.length}
     return data;
+  }
+
+  function inRing(ring,u,v){
+    let hit=false,a=ring.at(-1);
+    for(const b of ring){
+      if((a[1]>v)!==(b[1]>v)&&u<(b[0]-a[0])*(v-a[1])/(b[1]-a[1])+a[0])hit=!hit;
+      a=b;
+    }
+    return hit;
+  }
+  // Only lift whole spans crossing mapped inland water. A clipped way, a
+  // grade separation on land, or a tight bend retains the ground fallback.
+  function bridgeDecks({roads,areas},span){
+    if(!roads.some(r=>r.bridge))return;
+    const water=areas.filter(a=>a.kind==='water');
+    if(!water.length)return;
+    const candidates=[],decks=[],lifted=new Map();
+    let budget=262144;
+    for(const road of roads){
+      if(!road.bridge||road.kind==='rail'||road.path.length<2||road.path.length>32)continue;
+      const [x,y]=road.path[0],[u,v]=road.path.at(-1),length=Math.hypot(u-x,v-y)*span;
+      if(!(length>=18&&length<=260&&Math.min(x,y,u,v,1-x,1-y,1-u,1-v)>0))continue;
+      const dx=(u-x)*span/length,dy=(v-y)*span/length;
+      if(road.path.some(([a,b])=>Math.abs((a-x)*dy-(b-y)*dx)*span>.8))continue;
+      const foot=road.kind==='path',tram=road.kind==='transit';
+      if(tram&&road.subclass!=='tram')continue;
+      candidates.push({road,x,y,u,v,dx,dy,length,foot,tram});
+      if(candidates.length>96)return;
+    }
+    // Side paths and parallel tram tracks belong to the same structure.
+    // Test both ends so a crossing street cannot widen a bridge.
+    candidates.sort((a,b)=>(a.tram-b.tram)||(a.foot-b.foot)||b.road.width-a.road.width);
+    if(candidates.length*water.length>32768)return;
+    for(const c of candidates){
+      const {x,y,u,v,dx,dy,length,foot,tram,road}=c;
+      let host,offset,distance=Infinity;
+      for(const d of decks){
+        if(d.foot||Math.abs(dx*d.dx+dy*d.dy)<.99||length<d.length*.82)continue;
+        // A broad crossing may have a cycle track and another footway
+        // outside it. Join carriageways only if their aprons overlap.
+        const margin=foot?d.lane+Math.min(10,4+d.length*.04):d.half+road.width*.5+1.55;
+        const ax=(x-d.x)*span,ay=(y-d.y)*span,bx=(u-d.x)*span,by=(v-d.y)*span;
+        const s=ax*d.dx+ay*d.dy,t=bx*d.dx+by*d.dy;
+        const left=ay*d.dx-ax*d.dy,right=by*d.dx-bx*d.dy;
+        if(Math.min(s,t)< -6||Math.max(s,t)>d.length+6||
+           Math.max(Math.abs(left),Math.abs(right))>margin)continue;
+        const shift=((y+v-2*d.y)*d.dx-(x+u-2*d.x)*d.dy)*span*.5;
+        if(Math.abs(shift)<distance){host=d;offset=shift;distance=Math.abs(shift)}
+      }
+      if(host){
+        if(tram)host.tram=true;
+        else if(foot)host.half=Math.max(host.half,distance+road.width*.5+.22);
+        else{
+          // Re-centre a pair of opposed one-way carriageways. Never
+          // stack two nearly coplanar surfaces or railings across a lane.
+          const lo=Math.min(-host.lane,offset-road.width*.5),hi=Math.max(host.lane,offset+road.width*.5);
+          const move=.5*(lo+hi)/span;
+          host.x-=move*host.dy;host.y+=move*host.dx;
+          host.lane=.5*(hi-lo);host.half=host.lane+1.55;
+        }
+        lifted.set(road,host);
+        continue;
+      }
+      if(tram||decks.length>=12)continue;
+      const wet=water.some(({rings})=>{
+        let hit=false;
+        for(const ring of rings){
+          if((budget-=ring.length)<0)return false;
+          if(inRing(ring,(x+u)*.5,(y+v)*.5))hit=!hit;
+        }
+        return hit;
+      });
+      if(budget<0)return;
+      if(!wet)continue;
+      const lane=foot?0:road.width*.5,half=foot?Math.max(1.46,road.width*.5+.2):lane+1.55;
+      decks.push({x,y,dx,dy,length,lane,half,foot,tram:false});
+      lifted.set(road,decks.at(-1));
+    }
+    // A side lane can push the parapet into the next tile even when
+    // both endpoints are inside. Fall back as a group, including tracks.
+    const whole=decks.filter(d=>{
+      const w=d.half/span,du=Math.abs(d.dy*w),dv=Math.abs(d.dx*w);
+      for(const s of [0,d.length/span]){
+        const u=d.x+s*d.dx,v=d.y+s*d.dy;
+        if(u<du||u>1-du||v<dv||v>1-dv)return false;
+      }
+      return true;
+    });
+    if(whole.length)return {decks:whole,roads:roads.filter(r=>!whole.includes(lifted.get(r)))};
   }
 
   // Every block is addressed in the same wrapped Mercator lattice. Shared
@@ -49,15 +150,6 @@ function cityWorker(){
       return [(i+.52*Math.sin(v*.37)+.33*Math.sin(v*.63+bend)+.13*noise(u,v,1))/nx,
               (j+.70*Math.sin(bend*6)+.28*Math.sin(bend*9+v*.45)+.12*noise(u,v,2))/ny];
     }
-    function inside({left,right,top,bottom,ring},u,v){
-      if(u<left||u>right||v<top||v>bottom)return false;
-      let hit=false,a=ring.at(-1);
-      for(const b of ring){
-        if((a[1]>v)!==(b[1]>v)&&u<(b[0]-a[0])*(v-a[1])/(b[1]-a[1])+a[0])hit=!hit;
-        a=b;
-      }
-      return hit;
-    }
     function road(a,b,i,j,horizontal){
       const id=((j+3)*32+i+3)*2+Number(horizontal);
       if(edges.has(id))return;
@@ -72,7 +164,7 @@ function cityWorker(){
       if(u<-.08||u>1.08||v<-.08||v>1.08)continue;
       let density=-1,city;
       for(const region of districts){
-        if(!inside(region,u,v))continue;
+        if(u<region.left||u>region.right||v<region.top||v>region.bottom||!inRing(region.ring,u,v))continue;
         const distance=Math.hypot(u-region.x,v-region.y)/region.radius;
         const weight=Math.min(1,Math.sqrt(region.population/360000))/(1+4*distance*distance);
         if(weight>density){density=weight;city=region}
@@ -155,38 +247,88 @@ function cityWorker(){
     return data;
   }
 
-  // Sample the sea at the block planner's probes or reserve it in the
-  // finer lot occupancy grid. Paired crossings preserve island holes.
-  function surveyCoast(areas,grid){
-    if(!areas.some(a=>a.kind==='ocean'))return;
-    const size=grid?160:13,scale=grid?128:8,offset=grid?15.5:2;
-    const mask=grid||new Uint8Array(size*size).fill(1);
+  // Use the same polygon coverage for the coast probes and individual
+  // lots. Pair crossings on each row to preserve islands and inner courts.
+  function fillArea(rings,mask,size,scale,offset,value){
     const limit=x=>Math.max(0,Math.min(size,Math.ceil(scale*x+offset)));
-    for(let row=0;row<size;row++){
+    let top=Infinity,bottom=-Infinity;
+    for(const [,v] of rings[0]){top=Math.min(top,v);bottom=Math.max(bottom,v)}
+    const cuts=[];
+    for(let row=limit(top),end=limit(bottom);row<end;row++){
       const y=(row-offset)/scale;
-      for(const {kind,rings} of areas){
-        if(kind!=='ocean')continue;
-        const cuts=[];
-        for(const ring of rings){
-          let a=ring[ring.length-1];
-          for(const b of ring){
-            if((a[1]>y)!==(b[1]>y))cuts.push(a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]));
-            a=b;
-          }
-        }
-        cuts.sort((a,b)=>a-b);
-        for(let i=1;i<cuts.length;i+=2){
-          mask.fill(grid?1:0,row*size+limit(cuts[i-1]),row*size+limit(cuts[i]));
+      cuts.length=0;
+      for(const ring of rings){
+        let a=ring[ring.length-1];
+        for(const b of ring){
+          if((a[1]>y)!==(b[1]>y))cuts.push(a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]));
+          a=b;
         }
       }
+      cuts.sort((a,b)=>a-b);
+      for(let i=1;i<cuts.length;i+=2)
+        mask.fill(value,row*size+limit(cuts[i-1]),row*size+limit(cuts[i]));
     }
+  }
+  function surveyCoast(areas){
+    if(!areas.some(a=>a.kind==='ocean'))return;
+    const mask=new Uint8Array(169).fill(1);
+    for(const area of areas)if(area.kind==='ocean')fillArea(area.rings,mask,13,8,2,0);
     return mask;
+  }
+  const openSpace=new Set(['water','forest','park','grass','sports','parking','paved','sand','farm']);
+
+  // Image detections in a marina can include vessels. Never infer a
+  // ground-level house fully offshore from that layer alone. Test the
+  // detailed coastline, including island holes, not the coarse dry mask.
+  function reconcileFootprints(data,span,extra){
+    if(!data.survey?.source?.startsWith('Microsoft Global ML Building Footprints'))return;
+    const sea=data.areas.filter(a=>a.kind==='ocean');
+    if(!sea.length)return;
+    const margin=1.5/span; // shoreline simplification tolerance
+    data.buildings=data.buildings.filter(building=>{
+      if(building.minHeight)return true;
+      const ring=building.rings[0],[x,y]=ring[0];
+      let l=x,r=x,t=y,b=y;
+      for(const [u,v] of ring){
+        l=Math.min(l,u);r=Math.max(r,u);t=Math.min(t,v);b=Math.max(b,v);
+      }
+      // Check the actual footprint along a diagonal quay. Keep it if
+      // any segment could touch it within the shoreline tolerance.
+      function touches(path,pad,closed){
+        let a=closed?path.at(-1):path[0];
+        for(const p of path){
+          if(Math.min(a[0],p[0])<=r+pad&&Math.max(a[0],p[0])>=l-pad&&
+             Math.min(a[1],p[1])<=b+pad&&Math.max(a[1],p[1])>=t-pad){
+            const dx=p[0]-a[0],dy=p[1]-a[1];
+            const limit=pad*Math.hypot(dx,dy);
+            let low=Infinity,high=-Infinity;
+            for(const [u,v] of ring){
+              const cross=(u-a[0])*dy-(v-a[1])*dx;
+              low=Math.min(low,cross);high=Math.max(high,cross);
+            }
+            if(low<=limit&&high>=-limit)return true;
+          }
+          a=p;
+        }
+        return false;
+      }
+      if(!sea.some(({rings})=>{
+        let wet=false;
+        for(const coast of rings){
+          if(inRing(coast,x,y))wet=!wet;
+        }
+        return wet&&!rings.some(coast=>touches(coast,margin,true));
+      }))return true;
+      return data.roads.some(s=>touches(s.path,margin+.5*s.width/span,false))||
+        extra?.some(o=>touches(o.rings[0],margin,true)||inRing(o.rings[0],x,y));
+    });
   }
 
   // An import can cover just a few blocks. Reserve measured footprints
   // and rights of way first. Test whole procedural lots (including a
   // tower's podium), never clip a building at the survey boundary.
   function mergeSurvey(data,plan,span,extra){
+    reconcileFootprints(data,span,extra);
     const grid=new Uint8Array(160*160);
     const cell=u=>Math.max(0,Math.min(159,16+Math.floor(u*128)));
     function occupied(points,margin,mark=false){
@@ -205,24 +347,28 @@ function cityWorker(){
       data.survey.buildings=data.buildings.length;
       data.survey.roads=data.roads.length;
     }
-    if(surveyCoast(data.areas,grid)){
-      // Protect channels narrower than a grid cell. Split long edges
-      // before marking their bounds so diagonal shores keep their shape.
-      for(const area of data.areas)if(area.kind==='ocean')for(const ring of area.rings){
-        let a=ring[ring.length-1];
-        for(const b of ring){
-          const dx=b[0]-a[0],dy=b[1]-a[1];
-          const n=Math.max(1,Math.ceil(128*Math.max(Math.abs(dx),Math.abs(dy))));
-          let p=a;
-          for(let i=1;i<=n;i++){
-            const q=i===n?b:[a[0]+dx*i/n,a[1]+dy*i/n];
-            occupied([p,q],0,true);
-            p=q;
-          }
-          a=b;
+    // Reserve only the corridor a line crosses on each row. A long
+    // diagonal avenue must not empty the whole rectangle between its ends.
+    function reserve(path,margin,closed=false){
+      const d=margin/span;
+      for(let i=closed?0:1;i<path.length;i++){
+        let a=path[i?i-1:path.length-1],b=path[i];
+        if(a[1]>b[1]){const p=a;a=b;b=p}
+        const slope=b[1]===a[1]?0:(b[0]-a[0])/(b[1]-a[1]);
+        for(let y=cell(a[1]-d),end=cell(b[1]+d);y<=end;y++){
+          const low=(y-16)/128-d,high=(y-15)/128+d;
+          const u=low<=a[1]?a[0]:a[0]+slope*(low-a[1]);
+          const v=high>=b[1]?b[0]:a[0]+slope*(high-a[1]);
+          grid.fill(1,y*160+cell(Math.min(u,v)-d),y*160+cell(Math.max(u,v)+d)+1);
         }
       }
     }
+    function reserveArea(area){
+      fillArea(area.rings,grid,160,128,15.5,1);
+      // Include channels and verges narrower than one cell.
+      for(const ring of area.rings)reserve(ring,0,true);
+    }
+    for(const area of data.areas)if(area.kind==='ocean')reserveArea(area);
     for(const b of data.buildings)occupied(b.rings[0],1,true);
     // Keep survey footprints. Add only street-map buildings beyond
     // their bounds, then reserve both before filling procedural lots.
@@ -233,8 +379,13 @@ function cityWorker(){
         occupied(b.rings[0],1,true);
       }
     }
-    for(const r of data.roads)for(let i=1;i<r.path.length;i++)
-      occupied([r.path[i-1],r.path[i]],r.width*.5+2,true);
+    // Mapped buildings and bridges can stand within a park or over water.
+    // Apply land-use exclusions only to generated lots and streets.
+    if(plan.buildings.length||plan.roads.length){
+      for(const area of data.areas)if(openSpace.has(area.kind))reserveArea(area);
+      for(const river of data.rivers)reserve(river.path,river.width*.5+2);
+      for(const road of data.roads)reserve(road.path,road.width*.5+2);
+    }
     const kept=new Set();
     for(const b of plan.buildings){
       if(b.minHeight?!kept.has(b.id-1):occupied(b.rings[0],1.5))continue;
@@ -407,7 +558,7 @@ function cityWorker(){
 
   // Keep the accepted vertices and draw order intact. Each conservative
   // box encloses a contiguous run of whole triangles, including every
-  // roof vertex. The shadow pass always uses the uncut mesh.
+  // roof vertex. The camera and light test these bounds separately.
   function buildingGroups(mesh){
     const step=18*3,stride=8*step;
     const bounds=new Float32Array(5*Math.ceil(mesh.length/stride));
@@ -500,7 +651,7 @@ function cityWorker(){
 
   // Fit a closed course to actual opaque inland water, after roads and
   // bridge decks have cut the raster but before finish() tints it.
-  function waterRoute(pixels,span,size,buildings){
+  function waterRoute(pixels,span,size,buildings,decks=[]){
     const scale=size/span;
     const rgba=new Uint32Array(pixels.buffer,pixels.byteOffset,size*size);
     const water=new Uint32Array(Uint8Array.of(57,103,121,128).buffer)[0];
@@ -514,6 +665,13 @@ function cityWorker(){
         const r=radius*Math.sqrt(Math.max(0,1-(d/h)**2));
         const end=j*size+Math.floor(c+r-.5);
         for(let i=j*size+Math.ceil(c-r-.5);i<=end;i++)if(rgba[i]!==water)return false;
+      }
+      // Raised decks no longer interrupt the water paint. Reject a
+      // course if its envelope could bring the hull against a pier.
+      for(const d of decks){
+        const dx=x-d.x*size,dy=y-d.y*size;
+        const along=Math.max(0,Math.min(d.length*scale,dx*d.dx+dy*d.dy));
+        if(Math.hypot(dx-along*d.dx,dy-along*d.dy)<=a+d.half*scale)return false;
       }
       // Elevated building parts have no footprint in the colour raster.
       for(const building of buildings)if(building.minHeight>=1){
@@ -606,24 +764,48 @@ function cityWorker(){
         const network=roads.filter(r=>r.bridge===elevated&&r.kind!=='rail'&&r.kind!=='transit'&&
           r.kind!=='path'&&r.kind!=='track');
         // MVT paths sharing a vertex at the same grade form a junction.
-        // Break edge paint there. The tile does not specify crosswalks,
-        // turn arrows or lane counts, so lane widths are estimates only.
+        // Estimate paint from street widths. Never infer a crossing just
+        // because two projected lines intersect at different elevations.
         const nodes=new Map();
-        for(const {path,width} of network){
+        const urban=kind=>kind==='minor'||kind==='tertiary'||kind==='secondary'||kind==='primary';
+        for(const {path,width,kind} of network){
           for(let i=0;i<path.length;i++){
-            const key=path[i].join(','),node=nodes.get(key)??{degree:0,radius:0};
+            const key=path[i].join(','),node=nodes.get(key)??{degree:0,radius:0,walk:true};
             node.degree+=(i===0||i===path.length-1)?1:2;
             node.radius=Math.max(node.radius,width*.5+.5);
+            node.walk&&=urban(kind);
             nodes.set(key,node);
           }
         }
         const edge=new Path2D(),lane=new Path2D(),centre=new Path2D(),divider=new Path2D();
+        const stripes=new Path2D();
         for(const {path,kind,width:w} of network){
-          if(!major.has(kind)||w<4.8)continue;
+          if((!major.has(kind)&&kind!=='minor')||w<4.8)continue;
           const points=path.map(([x,y],i)=>{
             const node=nodes.get(path[i].join(','));
-            return {x:x*width,y:y*width,gap:node.degree>2?node.radius:0};
+            return {x:x*width,y:y*width,gap:node.degree>2?node.radius:0,
+              walk:!elevated&&node.walk&&node.degree===4&&node.radius>=4&&w<=19};
           });
+          // Anchor each bar to its junction in metres. Only the worker
+          // paints these, into the same fading inset as the lane markings.
+          for(let i=0;i<points.length;i++){
+            const a=points[i];
+            if(!a.walk)continue;
+            for(const b of [points[i-1],points[i+1]]){
+              if(!b)continue;
+              const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+              if(len<a.gap+b.gap+12)continue;
+              const ux=dx/len,uy=dy/len,n=Math.floor((w-.65)/.88);
+              for(let j=0;j<n;j++){
+                const shift=(j-(n-1)*.5)*.88;
+                const x=a.x+ux*(a.gap+.55)-uy*shift,y=a.y+uy*(a.gap+.55)+ux*shift;
+                stripes.moveTo(x*scale,y*scale);
+                stripes.lineTo((x+ux*2.85)*scale,(y+uy*2.85)*scale);
+              }
+            }
+          }
+          if(!major.has(kind))continue;
+          for(const p of points)if(p.walk)p.gap+=4.2;
           // Use a bounded miter at bends, so parallel stripes stay at a
           // constant distance from the road centre without long spikes.
           for(let i=0;i<points.length;i++){
@@ -653,6 +835,7 @@ function cityWorker(){
           parallel(w>=11.5?divider:centre,0);
         }
         ctx.lineCap='butt';
+        stroke(stripes,'#eee9d9cf',.45*scale);
         stroke(edge,'#e1decbba',.14*scale);
         stroke(divider,'#dedbca',.21*scale);
         ctx.setLineDash([3.8*scale,5.2*scale]);
@@ -665,13 +848,14 @@ function cityWorker(){
     return raster(patch,width,size);
   }
 
-  function finish(pixels,span,size,z,x,y,cutouts){
+  function finish(pixels,span,size,z,x,y,cutouts,measured){
     // Use the *visible* opaque vegetation colours as the planting mask
     // before tinting the ground. Roads, sports fields, courtyards, roofs,
     // water and even the antialiased edges of those features stay clear.
     const mask=new Uint8Array(size*size);
     let cover=0;
-    let seed=Math.imul(x,73856093)^Math.imul(y,19349663)^Math.imul(z,83492791);
+    const tile=Math.imul(x,73856093)^Math.imul(y,19349663)^Math.imul(z,83492791);
+    let seed=tile;
     function rand(){
       seed=(Math.imul(1664525,seed)+1013904223)|0;
       return (seed>>>0)/4294967296;
@@ -713,26 +897,40 @@ function cityWorker(){
         pixels[p]+=tint;pixels[p+1]+=tint;pixels[p+2]+=tint*.9;
       }
     }
-    if(!cover)return new Float32Array();
+    if(!cover)return measured||new Float32Array();
+    // Reserve measured trunks before planting parks, including neighbours
+    // at sub-pixel distances on the coarsest district paint.
+    if(measured){
+      const pad=Math.ceil(3*size/span);
+      for(let k=0;k<measured.length;k+=4){
+        const u=measured[k]*size|0,v=measured[k+1]*size|0;
+        for(let r=Math.max(0,v-pad);r<=Math.min(size-1,v+pad);r++)
+          mask.fill(0,r*size+Math.max(0,u-pad),r*size+Math.min(size,u+pad+1));
+      }
+    }
     // A jittered grid avoids dense clumps. Reservoir sampling preserves
     // coverage across the *whole* tile if a forest reaches the GPU budget.
-    const budget=18000,buffer=new Float32Array(budget*4);
-    const cells=Math.min(Math.ceil(span/7.6),Math.ceil(Math.sqrt(budget*255*size*size/cover)),size>>1);
+    const first=measured?measured.length/4:0,budget=18000-first,buffer=new Float32Array(18000*4);
+    if(first)buffer.set(measured);
+    const cells=Math.min(Math.ceil(span/7.6),256);
     let count=0;
     for(let j=0;j<cells;j++)for(let i=0;i<cells;i++){
+      // Planting decisions must not consume the paint RNG or depend on
+      // whether an earlier cell was rejected by a different raster size.
+      seed=tile^Math.imul(i,374761393)^Math.imul(j,668265263);
       const u=(i+.1+rand()*.8)/cells,v=(j+.1+rand()*.8)/cells;
       const col=Math.floor(u*size),r=Math.floor(v*size),p=r*size+col;
       const d=mask[p];
       if(!d||rand()*255>=d)continue;
       if((col&&!mask[p-1])||(col+1<size&&!mask[p+1])||(r&&!mask[p-size])||(r+1<size&&!mask[p+size]))continue;
-      const idx=count<budget?count:Math.floor(rand()*(count+1));
+      const sample=rand(),idx=count<budget?count:Math.floor(sample*(count+1));
       count++;
       if(idx>=budget)continue;
       const h=d===255?10+rand()*13:d===106?6+rand()*10:4+rand()*7;
-      const k=idx*4;
+      const k=(first+idx)*4;
       buffer[k]=u;buffer[k+1]=v;buffer[k+2]=h;buffer[k+3]=rand();
     }
-    return count<budget?buffer.slice(0,count*4):buffer;
+    return count<budget?buffer.slice(0,(first+count)*4):buffer;
   }
 
   function names(data,focus){
@@ -752,14 +950,14 @@ function cityWorker(){
     return {streets,labels};
   }
 
-  function streetProps(data,pixels,span,size,x,y,lamps=[]){
+  function streetProps(data,pixels,span,size,x,y,lamps=[],census){
     // Leave room inside the tile for a whole car, even at a pack boundary.
     // Candidate centres live in metre cells. Sweep intersecting roads and
     // building envelopes over them before committing a single instance.
     const roads=data.roads;
-    if(!roads.length||!(span>32&&span<=4096))return new Float32Array();
-    const scale=size/span,step=16,n=Math.ceil(span/step),limit=1536;
-    const heads=new Int32Array(n*n),next=new Int32Array(limit*2+1);
+    if((!roads.length&&!census)||!(span>32&&span<=4096))return new Float32Array();
+    const scale=size/span,step=16,n=Math.ceil(span/step),limit=census?census.byteLength/5:1536;
+    const heads=new Int32Array(n*n),next=new Int32Array((census?limit:limit*2)+1);
     const owner=new Int32Array(next.length),out=new Float32Array(next.length*4);
     // Bound the multiplicative work on unusually long buffered roads or
     // highly detailed coastlines. Never publish partially checked locations.
@@ -768,7 +966,7 @@ function cityWorker(){
       (r.kind==='minor'||r.kind==='primary'||r.kind==='secondary'||r.kind==='tertiary');
     const eligible=r=>r.width>=5.4&&street(r);
     const owners=new Map();
-    for(let i=0;i<roads.length;i++){
+    for(let i=0;!census&&i<roads.length;i++){
       if(street(roads[i]))owners.set(roads[i],-1-i);
       if(!eligible(roads[i]))continue;
       const path=roads[i].path;
@@ -777,8 +975,10 @@ function cityWorker(){
         available+=Math.max(0,span*Math.sqrt(dx*dx+dy*dy)-16);
       }
     }
-    if(!available&&!lamps.length)return new Float32Array();
-    const density=Math.min(1,14500/available);
+    if(!available&&!lamps.length&&!census)return new Float32Array();
+    // Reserve room for lamps and screened spaces near intersections.
+    // A dense district previously lost most of its cars before screening.
+    const density=Math.min(1,22000/available);
     const salt=Math.imul(x&16383,73856093)^Math.imul(y,19349663);
     let state;
     function rand(){
@@ -802,6 +1002,21 @@ function cityWorker(){
     // Keep poles on the bright side of the very same baked light samples.
     // Negative owners identify full paths, positive owners individual segments.
     state=salt;
+    if(census){
+      // NYC Parks records trunk diameter in inches, not tree height.
+      // Check the trunk, not the crown. Real street trees grow right next
+      // to the kerb and cast shade over traffic and the pavement.
+      const points=new DataView(census);
+      for(let i=0;i<census.byteLength;i+=5){
+        const u=points.getUint16(i,true)*span/65536,v=points.getUint16(i+2,true)*span/65536;
+        const cell=(u/step|0)+(v/step|0)*n;
+        // A trunk has no owning road. Reserve an ID outside all path IDs.
+        count++;next[count]=heads[cell];heads[cell]=count;owner[count]=-2147483648;
+        const p=count*4;
+        out[p]=u;out[p+1]=v;out[p+2]=Math.min(18,2+2.25*Math.sqrt(points.getUint8(i+4)));
+        out[p+3]=rand();
+      }
+    }
     for(let i=0;i<lamps.length;i++){
       const lamp=lamps[i],id=owners.get(lamp.road);
       if(!id)continue;
@@ -809,7 +1024,7 @@ function cityWorker(){
       place(lamp.x-lamp.uy*offset,lamp.y+lamp.ux*offset,lamp.ux,lamp.uy,id,2+rand());
     }
     let segment=0;
-    for(let i=0;i<roads.length;i++){
+    for(let i=0;!census&&i<roads.length;i++){
       const road=roads[i],path=road.path;
       if(!eligible(road)){segment+=path.length-1;continue}
       for(let j=1;j<path.length;j++){
@@ -818,18 +1033,22 @@ function cityWorker(){
         const d=Math.sqrt(dx*dx+dy*dy),length=span*d;
         if(length<22)continue;
         const ux=dx/d,uy=dy/d;
-        state=salt^Math.imul(segment,374761393);
+        // A supplemental road inserted before this segment must not
+        // reshuffle the vehicle colours and kerb assignments on it.
+        state=salt^Math.imul(Math.round(a[0]*65536),374761393)^
+          Math.imul(Math.round(a[1]*65536),668265263)^Math.imul(Math.round(b[1]*65536),15485863);
         const ticks=Math.max(1,Math.floor((length-12)/7.6));
         if((budget-=ticks)<0)return new Float32Array();
         const first=(length-(ticks-1)*7.6)*.5;
         let side=rand()<.5?-1:1;
         for(let k=0;k<ticks;k++){
-          if(rand()>=density*.39)continue;
-          if(rand()<.26)side=-side;
+          const chance=rand(),flip=rand(),shift=rand(),paint=rand();
+          if(flip<.26)side=-side;
+          if(chance>=density*.39)continue;
           const offset=(road.width*.5-1.16)*side;
-          const along=first+k*7.6+(rand()-.5)*.8;
+          const along=first+k*7.6+(shift-.5)*.8;
           const u=a[0]*span+along*ux-uy*offset,v=a[1]*span+along*uy+ux*offset;
-          place(u,v,ux*side,uy*side,segment,rand());
+          place(u,v,ux*side,uy*side,segment,paint);
         }
       }
     }
@@ -839,12 +1058,12 @@ function cityWorker(){
     const rivers=data.rivers||[];
     for(let i=0;i<roads.length+rivers.length;i++){
       const road=i<roads.length?roads[i]:rivers[i-roads.length],path=road.path;
-      if(road.kind==='path'||road.kind==='track'||road.bridge){segment+=path.length-1;continue}
+      if(!census&&(road.kind==='path'||road.kind==='track'||road.bridge)){segment+=path.length-1;continue}
       for(let j=1;j<path.length;j++){
         segment++;
         const a=path[j-1],b=path[j],ax=a[0]*span,ay=a[1]*span,bx=b[0]*span,by=b[1]*span;
         const dx=bx-ax,dy=by-ay,inv=1/Math.max(1e-8,dx*dx+dy*dy);
-        const guard=road.width*.5+4.15;
+        const guard=road.width*.5+(census ? .26 : 4.15);
         const x0=Math.max(0,(Math.min(ax,bx)-guard)/step|0),x1=Math.min(n-1,(Math.max(ax,bx)+guard)/step|0);
         const y0=Math.max(0,(Math.min(ay,by)-guard)/step|0),y1=Math.min(n-1,(Math.max(ay,by)+guard)/step|0);
         if(x1<x0||y1<y0)continue;
@@ -890,7 +1109,8 @@ function cityWorker(){
         const u=ring[j][0],v=ring[j][1];
         if(u<l)l=u;if(u>r)r=u;if(v<t)t=v;if(v>b)b=v;
       }
-      l=l*span-2.7;r=r*span+2.7;t=t*span-2.7;b=b*span+2.7;
+      const margin=census ? .52 : 2.7;
+      l=l*span-margin;r=r*span+margin;t=t*span-margin;b=b*span+margin;
       const x0=Math.max(0,l/step|0),x1=Math.min(n-1,r/step|0);
       const y0=Math.max(0,t/step|0),y1=Math.min(n-1,b/step|0);
       if(x1<x0||y1<y0)continue;
@@ -900,8 +1120,8 @@ function cityWorker(){
           if(--budget<0)return new Float32Array();
           if(!owner[k])continue;
           const x=out[k*4],y=out[k*4+1];
-          if(x>=l&&x<=r&&y>=t&&y<=b&&
-            touches(area.rings,x/span,y/span,(owner[k]<0?.66:2.7)/span))owner[k]=0;
+          const radius=census ? margin : owner[k]<0 ? .66 : 2.7;
+          if(x>=l&&x<=r&&y>=t&&y<=b&&touches(area.rings,x/span,y/span,radius/span))owner[k]=0;
           if(budget<0)return new Float32Array();
         }
       }
@@ -914,11 +1134,20 @@ function cityWorker(){
         for(let i=Math.max(0,a-1);i<=Math.min(n-1,a+1);i++)
           for(let t=heads[j*n+i];t>k;t=next[t]){
             const dx=out[t*4]-u,dy=out[t*4+1]-v;
-            if(dx*dx+dy*dy<(owner[t]<0?100:10.24))owner[t]=0;
+            if(dx*dx+dy*dy<(census?4:owner[t]<0?100:10.24))owner[t]=0;
           }
     }
-    let at=0;
-    for(let k=1;k<=count&&at<limit*4;k++)if(owner[k]){
+    // Spread a saturated budget over the whole pack instead of dropping
+    // the last blocks in source order. Census input already fits.
+    let remaining=0;
+    for(let k=1;k<=count;k++)if(owner[k])remaining++;
+    let at=0,credit=0;
+    for(let k=1;k<=count;k++)if(owner[k]){
+      if(remaining>limit){
+        credit+=limit;
+        if(credit<remaining)continue;
+        credit-=remaining;
+      }
       out[at++]=out[k*4]/span;out[at++]=out[k*4+1]/span;
       out[at++]=out[k*4+2];out[at++]=out[k*4+3];
     }
@@ -936,9 +1165,13 @@ function cityWorker(){
       catch{continue}
       if(tile.survey)continue; // Private pack metadata is local only.
       if(!remote){remote=tile;continue}
-      for(const key of ['buildings','roads','streets','areas','rivers','labels']){
+      for(const key of ['buildings','roads','streets','rivers','labels']){
         if(!remote[key].length)remote[key]=tile[key];
       }
+      // Land use can be present without hydrography, or vice versa.
+      // Keep every polygon in a missing class, never duplicate a class.
+      const covered=new Set(remote.areas.map(a=>a.kind));
+      for(const area of tile.areas)if(!covered.has(area.kind))remote.areas.push(area);
     }
     const regions=infill||districts||[];
     const roads=local?.roads.length||remote?.roads.length;
@@ -963,6 +1196,16 @@ function cityWorker(){
         plan.buildings=[];plan.areas=[];
       }
       mergeSurvey(data,plan,span,extra);
+    }else if(!buildings&&!roads&&!data.rivers.length){
+      // Empty and label-only responses need the same ground mask as
+      // a missing tile, both in flight and in the street inset.
+      if(!data.areas.length)data.dry=dry;
+      else if(data.areas.every(a=>a.kind==='ocean')){
+        // Cut the mapped sea out of land so islands and banks survive
+        // even in the absence of other land-use polygons.
+        data.land=true;
+        data.surveyGround=true;
+      }
     }
     return data;
   }
@@ -983,8 +1226,10 @@ function cityWorker(){
           core.rings=core.rings.map(r=>r.map(([a,b])=>[.30064+(a-.30064)*.89,.37935+(b-.37935)*.89]));
         }
       }
+      const bridges=bridgeDecks(data,span);
+      const surface=bridges?{...data,roads:bridges.roads}:data;
       if(patch){
-        const {pixels,opaque}=streetPatch(data,span,1024,focus,width);
+        const {pixels,opaque}=streetPatch(surface,span,1024,focus,width);
         const {mesh,contact,groups}=refine?structures(data,span,focus,southSpan,size):{};
         self.postMessage({id,patch:true,pixels,opaque,mesh,contact,groups},mesh?[pixels.buffer,mesh.buffer,contact.buffer,groups.bounds.buffer]:[pixels.buffer]);
         return;
@@ -993,29 +1238,44 @@ function cityWorker(){
         survey:data.survey,
         water:!!data.rivers.length||data.areas.some(a=>a.kind==='water'||a.kind==='ocean'),
         tallest:data.buildings.reduce((h,b)=>Math.max(h,b.height),z===14&&x===8848&&y===5550?69.5:0)};
-      const lamps=[],{pixels}=raster(data,span,size,lamps);
+      const lamps=[],{pixels}=raster(surface,span,size,lamps);
       const props=streetProps(data,pixels,span,size,x,y,lamps);
       if(counts.water)counts.riverEdges=riverEdges(pixels,size);
-      const route=data.areas.some(a=>a.kind==='water')?waterRoute(pixels,span,size,data.buildings):undefined;
+      const route=data.areas.some(a=>a.kind==='water')?waterRoute(pixels,span,size,data.buildings,bridges?.decks):undefined;
       counts.cutouts=new Uint16Array(16);
-      const trees=finish(pixels,span,size,z,x,y,counts.cutouts);
+      const census=job.census;
+      const measured=census?.byteLength&&census.byteLength<=30000&&census.byteLength%5===0
+        ?streetProps(data,pixels,span,size,x,y,[],census):undefined;
+      const trees=finish(pixels,span,size,z,x,y,counts.cutouts,measured);
       const {mesh,contact,groups}=structures(data,span,focus,southSpan,size);
       const {streets,labels}=names(data,focus);
-      // Procedural streets are unnamed, but still provide navigation paths.
-      const paths=data.survey||!data.streets.length?data.roads:data.streets;
+      // Label paths can be simplified or come from a different provider.
+      // Snap the camera to the same centre lines painted on the ground.
+      const paths=data.roads;
       let coordinates=0;
       for(const s of paths)if(s.kind!=='rail'&&s.kind!=='transit')
         coordinates+=Math.max(0,s.path.length-1)*4;
       const lines=new Float32Array(Math.min(80000,coordinates));
-      let k=0;
+      let k=0,roadBudget=262144;
       for(const s of paths){
         if(s.kind==='rail'||s.kind==='transit')continue;
-        for(let i=1;i<s.path.length&&k<lines.length;i++){
+        // Paths for camera snapping have a separate length limit. Do not
+        // truncate a bridge mask just because that buffer is full.
+        const street=roadBudget>0&&(s.kind==='minor'||major.has(s.kind));
+        const key=s.bridge?'bridgeCells':'roadCells';
+        const cells=street?(counts[key]??=new Uint32Array(128)):null;
+        for(let i=1;i<s.path.length&&(k<lines.length||cells&&roadBudget>0);i++){
           const a=s.path[i-1],b=s.path[i];
+          if(cells&&roadBudget>0)roadBudget-=markRoad(cells,a,b);
+          if(k===lines.length)continue;
           lines[k++]=a[0];lines[k++]=a[1];lines[k++]=b[0];lines[k++]=b[1];
         }
       }
-      self.postMessage({id,mesh,trees,pixels,contact,groups,streets,labels,counts,route,paths:lines,props},
+      if(roadBudget<=0){
+        // Discard incomplete coverage on pathologically dense input.
+        delete counts.roadCells;delete counts.bridgeCells;
+      }
+      self.postMessage({id,mesh,trees,pixels,contact,groups,streets,labels,counts,route,decks:bridges?.decks,paths:lines,props},
         [mesh.buffer,trees.buffer,pixels.buffer,lines.buffer,props.buffer,contact.buffer,groups.bounds.buffer]);
     }catch(error){self.postMessage({id,error:String(error.message||error)})}
   };

@@ -78,15 +78,18 @@ async function check(mode){
     moveTo(){this.n=1}
     lineTo(){this.n++}
   }
-  const screen=()=>new Proxy({
-    canvas:new EventTarget(),getTransform:()=>({a:1}),
+  let arrived,stamps=0,islands=0;
+  const screen=(width,height)=>new Proxy({
+    canvas:Object.assign(new EventTarget(),{width,height}),getTransform:()=>({a:1}),
+    drawImage(){stamps++},
     stroke(p){assert(p.n>=2);strokes++}
   },{get:(obj,k)=>obj[k]??(()=>{})});
   const env={
     AbortSignal,atob,Path2D,console:{warn(){}},location:{protocol:mode==='file'?'file:':'http:'},
     performance:{now:()=>now},dirty:false,document:{},navigator:{deviceMemory:8},
     innerWidth:1100,innerHeight:675,OUTER_RATIO:Carto.OUTER_RATIO,Hive:{span:4},gpu:false,
-    layer:screen,createPyramid:()=>({draw(){},clear(){}}),
+    layer:screen,createPyramid:fn=>{arrived??=fn;return {draw(){},clear(){}}},
+    paintRareIslands(){islands++},
     fetch:async url=>{
       files.push(url);
       if(failed||mode==='blocked')return {ok:false};
@@ -168,6 +171,28 @@ async function check(mode){
   const detailed=uploads;
   pole(830);
   assert.equal(uploads,detailed+1,'a wide zoom-out must retire cached borders');
+  // The atlas is quantized in map space. Neither a camera turn nor an
+  // arriving tile changes the source coordinates of its transparent ink.
+  function flight(angle,borders=true,extra=true){
+    atlas.update({...view,a:angle,r:1850},true,{width:540,height:330},renderer,extra,null,borders,true,false,true);
+  }
+  flight(0);
+  const painted=strokes,blits=stamps;
+  assert.equal(islands,1);
+  arrived({id:'2/2/2',z:2,x:2,y:2});
+  flight(.3);
+  assert.equal(stamps,blits+1);
+  assert.equal(strokes,painted);
+  assert.equal(islands,1);
+  flight(.3,false);
+  assert.equal(islands,2,'remove country paths without losing islands');
+  flight(.3,true,false);
+  assert(strokes>painted,'restore paths without stale islands');
+  assert.equal(islands,2);
+  flight(.3);
+  assert.equal(islands,3);
+  atlas.clear();flight(.3);
+  assert.equal(islands,4,'a cleared atlas has no stale ink');
   const bin='terrain/base/lines.bin',js='terrain/base/lines.js';
   assert.deepEqual(files,{file:[js],http:[bin],embedded:['lines'],blocked:[bin,js],retry:[bin,js,bin]}[mode]);
 }

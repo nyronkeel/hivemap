@@ -2,17 +2,19 @@
 // Optional browser benchmark. Only local app files are served. Measures
 // renderer submissions during travel, not the display refresh or video FPS.
 // --tour runs the Kyiv and hive circuit. HIVE_TOUR_VIDEO=1 records a
-// separate visual check in the OS temp directory, outside the checkout.
+// separate visual check for either tour or descent in the OS temp directory.
 // --movement measures turns, drags and stops on each layer. Add --short
 // for one reversal on a smaller sample at 960 x 540 instead of 1280 x 720.
 // --gestures drives trusted mouse and touch input from the default Earth
 // view. --short rotates the gesture mix across layers at 960 x 540.
 // --touch exercises the portrait layout, including parallel two-finger tilt.
+// --descent starts in the hive and follows the first approach to Kyiv
+// and street level. Use --short for 960x540 or --touch for portrait.
 // --pan crosses district seams and tests a shallow drag over terrain.
 // Add --touch for one finger in portrait mode.
 const {chromium}=require('playwright'),path=require('node:path');
 const root=path.resolve(__dirname,'..');
-async function fly({tour,movement,short,gestures,portrait,panRoute}){
+async function fly({tour,movement,short,gestures,portrait,panRoute,descent}){
   const gl=sceneCanvas.getContext('webgl2');
   if(!gpu||!gl||reduced)throw Error('Requires WebGL2 and motion enabled');
   const ext=!movement&&gl.getExtension('EXT_disjoint_timer_query_webgl2');
@@ -90,7 +92,7 @@ async function fly({tour,movement,short,gestures,portrait,panRoute}){
         const prior=frames.at(-1);
         const moving=axis?phase.input>0&&axis.some((v,i)=>v!==(prior?.area===phase.name?prior.axis[i]:0)):activeDraw;
         frames.push({area:phase.name,at,ms:at-previous,w:earth.width,h:earth.height,
-          bytes,yaw:cam.yaw,moving,axis});
+          bytes,yaw:cam.yaw,moving,axis,alt:v.flight.alt*radius});
         // A pointer held still can keep activeDraw set. Keep the entire
         // gap until a new pose actually reaches the renderer.
         if(!axis||moving)previous=at;
@@ -233,9 +235,13 @@ async function fly({tour,movement,short,gestures,portrait,panRoute}){
 
   async function manoeuvres(city,map,steer){
     const lat=50.44718881,lon=30.53636760;
-    // Face north just west of each tile edge. Even a narrow portrait
-    // viewport crosses it, first in the Kyiv pack, then in procedural London.
-    const layers=panRoute?[
+    const neighbourhood=()=>[
+      ['district',city(0,lat,lon,145,112,38)],
+      ['street',city(0,lat,lon,1.8,130,5)]
+    ];
+    // Face north just west of each tile edge on the pan route. Even a
+    // narrow portrait viewport crosses it in Kyiv and procedural London.
+    const layers=descent?neighbourhood():panRoute?[
       ['kyiv',city(0,lat,CityGeo.geo(9582-.007,0)[1],145,0,38)],
       ['london',city(0,51.515,CityGeo.geo(8187-.007,0)[1],145,0,38)],
       ['shallow',map(0,8192,5,37,45.83,6.86)]
@@ -257,11 +263,10 @@ async function fly({tour,movement,short,gestures,portrait,panRoute}){
         ['seam',city(0,46.42,30.78369140625,145,0,38)]
       ]:[]),
       ['water',city(0,46.42,30.8,22,121,18)],
-      ['district',city(0,lat,lon,145,112,38)],
-      ['street',city(0,lat,lon,1.8,130,5)],
+      ...neighbourhood(),
       ['sky',null]
     ];
-    const segments=[],start=performance.now(),leg=short?650:1100;
+    const segments=[],leg=short?650:1100;
     const settled=()=>stop()&&!Lookout.adjusting()&&!dirty;
     const districtReady=()=>{
       const s=renderer.cityStats();
@@ -360,10 +365,15 @@ async function fly({tour,movement,short,gestures,portrait,panRoute}){
         measure=null;element.removeEventListener(event,input);
       }
     }
+    if(descent){
+      await wait(()=>!renderer.hivePending()&&stop(),36000);
+      if(Math.abs(cam.zoom-.067)>.00001)throw Error('Missing hive departure');
+    }
+    const departure=performance.now();
     play(true);
     for(const [i,[name,p]] of layers.entries()){
       begin('to-'+name);
-      const district=panRoute&&name!=='shallow';
+      const district=descent||panRoute&&name!=='shallow';
       if(p&&(district||['coast','district','street'].includes(name))){
         const [x,y]=CityGeo.tile(...CityGeo.fromDisk(p.tx,p.ty)).map(Math.floor);
         phase.keys=[];
@@ -393,6 +403,14 @@ async function fly({tour,movement,short,gestures,portrait,panRoute}){
       if(!p&&!v.flight.street?.weight)throw Error('Missing observer lens');
       if(!p&&!gestures&&!(streetLens?.pitch>70))throw Error('Sky camera still below the rooftops');
       phase.end=performance.now();
+      if(descent){
+        if(!i&&!phase.cavern)throw Error('Missing hive geometry on departure');
+        if(phase.loaded!==9||!(Math.hypot(v.flight.tx-p.tx,v.flight.ty-p.ty)*radius<1))
+          throw Error('Missed Kyiv destination in '+name);
+        if(name==='street'&&(cam.zoom!==maxZoom()||!(Math.abs(v.flight.alt*radius-1.8)<.01)))
+          throw Error('Street height not reached');
+        continue;
+      }
       if(gestures){
         const mix=panRoute?[portrait?'finger':'left']:portrait?(p?['finger','pinch','tilt']:['finger','pinch']):
           short?(i%2?['finger','right','wheel']:['left','pinch']):
@@ -448,14 +466,15 @@ async function fly({tour,movement,short,gestures,portrait,panRoute}){
     }
     phase=false;play(false);
     return {device:dev&&gl.getParameter(dev.UNMASKED_RENDERER_WEBGL),frames,segments,peakBytes,
-      seconds:(performance.now()-start)/1000};
+      departure:descent?departure:undefined,seconds:(performance.now()-departure)/1000};
   }
 }
-function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs,segments,seconds}){
+function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs,segments,seconds,departure}){
   const round=v=>Math.round(v*10)/10;
   const quantile=(values,p)=>values.slice().sort((a,b)=>a-b)[Math.ceil(values.length*p)-1];
   console.log(device,'ready ms',round(readyMs),'peak tracked ground + city MiB',round(peakBytes/1048576));
   if(segments){
+    if(departure)console.log('Hive departure ms',round(departure),'street arrival ms',round(segments.at(-1).end));
     console.log('Movement',round(seconds),'s. Times in ms, renderer submissions only. Memory tracks ground + city.');
     for(const s of segments){
       const all=frames.filter(f=>f.area===s.name),part=all.filter(f=>f.moving);
@@ -468,6 +487,10 @@ function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs,segme
         'p50/p95/peak',[quantile(dt,.5),quantile(dt,.95),Math.max(...dt)].map(round).join('/'),
         'gaps >50/>100',dt.filter(t=>t>50).length+'/'+dt.filter(t=>t>100).length,
         'min/median/max',dims.join('/'),'peak MiB',peak);
+      if(departure){
+        const worst=part.reduce((a,b)=>a.ms>b.ms?a:b);
+        console.log('  Largest frame gap at',round(worst.alt),'m');
+      }
       if(s.destination)console.log('  Destination tile evictions',s.evictions,'cancellations',s.cancelled,
         'window',s.loaded+'/9',s.resident?'at '+round(s.resident.ms)+' ms, '+round(s.resident.alt)+' m':'');
       if(s.delay)console.log('  gesture reversal',s.delay.map(round).join('/'),'release to rest',round(s.rest-s.release));
@@ -554,12 +577,15 @@ async function run(){
   const tour=process.argv.includes('--tour');
   const portrait=process.argv.includes('--touch');
   const panRoute=process.argv.includes('--pan');
-  const gestures=panRoute||portrait||process.argv.includes('--gestures');
-  const movement=gestures||process.argv.includes('--movement'),short=movement&&process.argv.includes('--short');
-  if(tour&&movement)throw Error('Use --tour separately from --movement, --gestures, --pan or --touch');
+  const descent=process.argv.includes('--descent');
+  if(descent&&(panRoute||process.argv.includes('--gestures')||process.argv.includes('--movement')))
+    throw Error('Use --descent separately from movement and gesture routes');
+  const gestures=!descent&&(panRoute||portrait||process.argv.includes('--gestures'));
+  const movement=descent||gestures||process.argv.includes('--movement'),short=movement&&process.argv.includes('--short');
+  if(tour&&movement)throw Error('Use --tour separately from --descent, --movement, --gestures, --pan or --touch');
   const viewport=portrait?{width:391,height:802}:short?{width:960,height:540}:{width:1280,height:720};
   let recordVideo;
-  if(tour&&process.env.HIVE_TOUR_VIDEO==='1'){
+  if((tour||descent)&&process.env.HIVE_TOUR_VIDEO==='1'){
     const fs=require('node:fs'),tmp=fs.realpathSync(require('node:os').tmpdir());
     const repo=path.dirname(root);
     if(tmp===repo||tmp.startsWith(repo+path.sep))throw Error('Use a temp directory outside the repository');
@@ -567,7 +593,7 @@ async function run(){
   }
   const browser=await chromium.launch({executablePath:process.env.CHROME,args:['--enable-gpu','--use-angle=gl']});
   try{
-    const page=await browser.newPage({viewport,hasTouch:gestures,isMobile:portrait,reducedMotion:'no-preference',serviceWorkers:'block',recordVideo});
+    const page=await browser.newPage({viewport,hasTouch:gestures||portrait,isMobile:portrait,reducedMotion:'no-preference',serviceWorkers:'block',recordVideo});
     if(gestures)await bindGestures(page,short,panRoute);
     let cpu,start;
     if(tour){
@@ -590,8 +616,8 @@ async function run(){
     });
     await page.goto('http://127.0.0.1/index.html?demo=1&lang=en#'+(tour?'city-kyiv':gestures?'':'hive'));
     await page.waitForFunction(()=>typeof ready!=='undefined'&&ready,null,{timeout:60000});
-    const readyMs=await page.evaluate(()=>performance.now());
-    const result=await page.evaluate(fly,{tour,movement,short,gestures,portrait,panRoute});
+    const readyMs=await page.evaluate(()=>window.atlasStartup().readyMs);
+    const result=await page.evaluate(fly,{tour,movement,short,gestures,portrait,panRoute,descent});
     if(tour)result.cpuMs=1000*((await cpu())-start);
     result.readyMs=readyMs;
     if(recordVideo){

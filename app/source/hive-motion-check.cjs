@@ -260,18 +260,22 @@ for(let i=0;i<3;i++){
 }
 console.log('Full-size hive tiles registered, chart errors',diff.map((d,i)=>(d/num[i]).toFixed(2)));
 
-// A narrow viewport can link the shaders before its first gesture without
-// allocating the mesh. Hover, entry and retries must share the same work.
-async function checkEntrance(){
+function entrance(precompute,link){
   const source=read('surface');
   const prepare=source.slice(source.indexOf('async function prepareHiveScene('),source.indexOf('async function linkHive('));
-  let builds=0,links=0,finish;
-  const enter=Function('precomputeScene','linkHive',`
+  return Function('precomputeScene','linkHive',`
     const prepared={pending:true,regionSize:128},makeCellSkies=()=>({}),basinZones=a=>a;
     let linked,neighbours;
     ${prepare}
     return prepareHiveScene;
-  `)((_,state)=>{
+  `)(precompute,link);
+}
+
+// A narrow viewport can link the shaders before its first gesture without
+// allocating the mesh. Hover, entry and retries must share the same work.
+async function checkEntrance(){
+  let builds=0,links=0,finish;
+  const enter=entrance((_,state)=>{
     builds++;
     state.ready=new Promise(done=>{finish=done});
   },async()=>{if(++links===1)throw Error('link failure')});
@@ -287,43 +291,53 @@ async function checkEntrance(){
   assert.equal(links,2);
 }
 
-// Hold the rock image back while the real plate is already available.
-// Run a background Canvas load and a WebGL approach before the idle timer.
-async function checkStream(early){
-  const renderer={},timers=new Set(),requests=[],shown=[];
-  let rock;
+function streamFixture(load,callbacks,startup=false){
+  const renderer={},timers=new Set();
   const state={
-    window:{},location:{},URLSearchParams,renderer,performance,reduced:true,dirty:false,
+    window:{},location:{},URLSearchParams,draw:renderer,renderer:startup?null:renderer,performance,reduced:true,dirty:false,
     setTimeout(fn,ms){const task={fn,ms};timers.add(task);return task},
     clearTimeout(task){timers.delete(task)},
-    load(key){
-      requests.push(key);
-      if(key==='ledge')return new Promise((resolve,reject)=>{rock={resolve,reject}});
-      return Promise.resolve(key);
-    },
-    callbacks:{
-      alive:()=>true,preview:image=>shown.push(image),
-      prepare:early?async()=>{}:undefined,finish:image=>shown.push(image)
-    }
+    load,callbacks
   };
-  require('node:vm').runInNewContext(read('resources')+'\nhiveImage=load;streamHive(renderer,callbacks)',state);
-  function fire(immediate){
+  require('node:vm').runInNewContext(read('resources')+'\nhiveImage=load;streamHive(draw,callbacks)',state);
+  function fire(ms){
     assert.equal(timers.size,1,'a single pending load');
     const [task]=timers;
-    assert.equal(task.ms===0,immediate,'zoom should bypass the background delay');
+    assert.equal(task.ms,ms);
     timers.delete(task);
     return task.fn();
   }
+  return {renderer,state,timers,fire};
+}
+
+// Hold the rock image back while the real plate is already available.
+// Run a background Canvas load and a WebGL approach before the idle timer.
+async function checkStream(early,startup=false){
+  const requests=[],shown=[];
+  let rock;
+  const {renderer,state,timers,fire}=streamFixture(key=>{
+    requests.push(key);
+    if(key==='ledge')return new Promise((resolve,reject)=>{rock={resolve,reject}});
+    return Promise.resolve(key);
+  },{
+    starting:startup?()=>state.renderer===null:undefined,
+    alive:()=>true,preview:image=>shown.push(image),
+    prepare:early?async()=>{}:undefined,finish:image=>shown.push(image)
+  },startup);
   renderer.prepareHive(false);
   assert.equal(requests.length,0,'keep the first map frame free');
   if(early){
     renderer.prepareHive(false,true,true);
     assert(!renderer.animateHive(),'prefetch must not animate hidden cells');
   }
-  const first=fire(early);
+  const first=fire(early?0:450);
   await new Promise(done=>setImmediate(done));
   assert.deepEqual(shown,['hive'],'draw the real plate before the rock arrives');
   assert(renderer.hivePending());
+  if(startup){
+    state.renderer=renderer;
+    assert(renderer.hivePending(),'direct link must retain the in-flight request after startup');
+  }
   if(early){
     renderer.prepareHive(true);
     assert(renderer.animateHive(),'visible rim should animate');
@@ -331,7 +345,7 @@ async function checkStream(early){
     assert.equal(timers.size,0,'reuse in-flight work');
     rock.reject(Error('interrupted'));await first;
     assert(renderer.hivePending());
-    const retry=fire(false);
+    const retry=fire(3000);
     rock.resolve('ledge');await retry;
   }else{
     rock.resolve('ledge');await first;
@@ -342,5 +356,120 @@ async function checkStream(early){
   assert.deepEqual(shown,['hive','ledge']);
   assert.deepEqual(requests,early?['hive','ledge','basin','ledge','basin']:['hive','ledge']);
 }
-checkEntrance().then(()=>checkStream(false)).then(()=>checkStream(true))
-  .catch(error=>{console.error(error);process.exitCode=1});
+
+// Exercise the real stream and preparation handshake with a controlled
+// clock. A pending promise alone would let Node exit without a verdict.
+async function checkDeferred(mode){
+  const requests=[],closed=[],shown=[];
+  let builds=0,links=0,alive=true;
+  const prepare=entrance((_,mesh)=>{
+    builds++;mesh.ready=Promise.resolve();
+  },async()=>{
+    links++;
+    if(mode==='retry'&&links===1)throw Error('link failure');
+  });
+  const {renderer,state,timers,fire}=streamFixture(async key=>{
+    requests.push(key);
+    return {key,close:()=>closed.push(key)};
+  },{
+    alive:()=>alive,prepare,preview:image=>shown.push(image.key),
+    finish:(rock,bed)=>shown.push(rock.key,bed.key)
+  });
+  const update=renderer.prepareHive;
+  update(false,true,false,true);
+  fire(450);
+  await new Promise(done=>setImmediate(done));
+  assert.deepEqual(requests,['hive','ledge','basin']);
+  assert.deepEqual(shown,['hive']);
+  assert.equal(builds,1,'start the worker before granting the link');
+  assert.equal(links,0);
+  assert.equal(timers.size,0,'keep linking deferred throughout motion');
+  assert(renderer.hivePending());
+  update(false);
+  assert.equal(timers.size,1);
+  update(false,true,false,true);
+  assert.equal(timers.size,0,'cancel idle on resumed motion');
+  await new Promise(done=>setImmediate(done));
+  assert.equal(links,0,'resuming motion must not grant the permit');
+  update(false);
+  if(mode==='terrain'){
+    renderer.terrainLinks=1;renderer.cancelHiveIdle();
+    assert.equal(timers.size,0,'starting a link invalidates a previous idle deadline');
+    update(false);
+    assert.equal(timers.size,0);
+    await new Promise(done=>setImmediate(done));
+    assert.equal(links,0,'avoid queuing a hidden link behind a terrain pass');
+    renderer.terrainLinks=0;
+    update(false);fire(1200);
+  }else if(mode==='idle')fire(1200);
+  else if(mode==='visible')update(true,true,false,true);
+  else if(mode==='lost'){alive=false;fire(1200)}
+  else if(mode==='disabled'||mode==='reactivate'){
+    update(false,false);
+    if(mode==='reactivate')update(true); // Reactivate before cancellation settles.
+  }else update(false,true,true,true);
+  await new Promise(done=>setImmediate(done));
+  assert.deepEqual(closed.sort(),['basin','hive','ledge']);
+  if(mode==='lost'||mode==='disabled'||mode==='reactivate'){
+    assert.equal(links,0);
+    assert.deepEqual(shown,['hive']);
+    assert.equal(timers.size,0);
+    if(mode==='lost')return;
+    if(mode==='reactivate')assert(state.dirty,'request a fresh frame after rapid reactivation');
+    update(true);fire(0);
+  }else if(mode==='retry'){
+    assert.equal(links,1);
+    assert.deepEqual(shown,['hive']);
+    fire(3000);
+  }
+  await new Promise(done=>setImmediate(done));
+  assert.equal(timers.size,0,'no stale wakeup after promotion');
+  assert.equal(builds,1,'retain the original mesh across retries');
+  assert.equal(links,mode==='retry'?2:1);
+  assert.deepEqual(shown,['hive','ledge','basin']);
+  assert.deepEqual(closed.sort(),requests.sort());
+  assert(!renderer.hivePending());
+}
+
+// A later failure must free programs linked at earlier checkpoints.
+// Group boundaries must not initialize a half-ready scene or poll twice.
+async function checkShaderGroups(){
+  const gl={getExtension:()=>null,VERTEX_SHADER:1,flush(){},getAttachedShaders:()=>[],
+    getProgramInfoLog:()=>'test failure',getProgramParameter(job){job.polls++;return job.ok}};
+  const materials=new Map(),initialized=[];
+  const renderer={compile(){},properties:{get:m=>({currentProgram:{program:m}})}};
+  class Material{
+    constructor({name}){this.name=name;this.ok=true;this.polls=0}
+    dispose(){this.disposed=true}
+  }
+  const shader=read('shader'),src=shader.slice(shader.indexOf('function releaseMapProgram('));
+  const batch=Function('mapEngines','THREE','gl',src+';return createShaderBatch(gl)')(
+    new Map([[gl,{renderer,mesh:{},materials}]]),{RawShaderMaterial:Material},gl);
+  const add=name=>{
+    const job=batch.begin(name);
+    job.shader(1,'vertex');job.shader(2,'fragment');
+    batch.afterLink(()=>initialized.push(name));
+    return job.program;
+  };
+  const rock=add('rock');
+  await batch.checkpoint();
+  const sea=add('water');
+  await batch.checkpoint();
+  assert.equal(rock.polls,1);
+  assert.equal(sea.polls,1);
+  assert.deepEqual(initialized,[]);
+  const mist=add('mist');
+  mist.ok=false;
+  await assert.rejects(batch.ready(),/test failure/);
+  assert.equal(materials.size,0);
+  assert(rock.disposed&&sea.disposed&&mist.disposed);
+  assert.deepEqual(initialized,[]);
+}
+
+async function checkLoading(){
+  await checkShaderGroups();
+  await checkEntrance();
+  await checkStream(false);await checkStream(true);await checkStream(true,true);
+  for(const mode of ['idle','terrain','visible','approach','lost','disabled','reactivate','retry'])await checkDeferred(mode);
+}
+checkLoading().catch(error=>{console.error(error);process.exitCode=1});

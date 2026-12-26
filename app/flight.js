@@ -74,7 +74,7 @@ async function readElevation(img,relief){
     return height+cover*(glacierHeight(sx,sy)-height);
   }
   const w=img.width,h=img.height,a=await heightChannel(img);
-  return (x,y,lat,lon)=>{
+  return (x,y,lat,lon,source)=>{
     let d=Math.hypot(x,y);
     // Match chartPoint in the surface shader. Keep the surveyed latitudes
     // untouched and resolve both height fields in the same source frame.
@@ -91,7 +91,7 @@ async function readElevation(img,relief){
     const u=(lon/360+1.5)*w-.5,v=clamp((.5-lat/180)*h-.5,0,h-1.001);
     const i=Math.floor(u)%w,j=(v|0)*w,t=u-Math.floor(u),s=v-(v|0),k=(i+1)%w;
     const coarse=((1-s)*(a[i+j]*(1-t)+a[k+j]*t)+s*(a[i+j+w]*(1-t)+a[k+j+w]*t))/255;
-    let elevation=dem?.sample(lon,lat,coarse)??coarse;
+    let elevation=dem?.sample(lon,lat,coarse,source)??coarse;
     if(d<.062){
       const island=polarRelief.sample(x,y);
       if(island>0)elevation=Math.max(elevation,island*(.84+.23*ridgesAt(x,y)));

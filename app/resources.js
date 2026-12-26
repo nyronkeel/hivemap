@@ -175,10 +175,11 @@ async function decodeHive(key,size,signal){
 // All presentations share the same two milestones. As soon as the real
 // basin plate arrives it replaces the wireframe, independently of the
 // worker, shader links and rock material. No milestone owns the camera.
-function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
+function streamHive(draw,{compact,starting,alive,preview,prepare,finish,release}){
   let visible=false,enabled=false,loading=false,complete=false,failed=false;
+  let defer=false,resume,idleTimer=0;
   let timer=0,background=false,releaseTimer=0,attempt=0,plateAt=null;
-  const current=()=>renderer===draw&&alive();
+  const current=()=>alive()&&(renderer===draw||starting?.());
   // The last frame of the fade also needs to clear the shared overlay
   // when the simulation is paused or the browser missed a frame.
   let cellAlpha=1;
@@ -188,6 +189,13 @@ function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
   };
   draw.animateHive=()=>visible&&!failed&&(!complete||cellAlpha>0);
   draw.hivePending=()=>!complete&&current();
+  // A terrain pass can start after prepareHive in the same frame and
+  // block the event loop past the idle deadline. Invalidate it on submit.
+  draw.cancelHiveIdle=()=>{clearTimeout(idleTimer);idleTimer=0};
+  function promote(){
+    draw.cancelHiveIdle();
+    resume?.(enabled&&current());resume=null;
+  }
   async function arrive(){
     timer=0;background=false;
     if(!current()||!enabled||loading||complete)return;
@@ -202,13 +210,16 @@ function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
         if(visible)dirty=true;
       }finally{image.close?.()}
     };
-    // Initiate network reads before the first driver call. An async link
-    // can still serialize subsequent GL calls on some mobile drivers.
+    // Fetch the images and start the mesh worker even during a descent.
+    // On some drivers linking the hidden hive blocks every subsequent
+    // draw, even with KHR. Wait only for that step, never for the plate.
+    const permit=prepare&&defer?new Promise(resolve=>{resume=resolve}):null;
     const results=await Promise.allSettled([plate(),hiveImage('ledge',compact?512:1024),
-      ...(prepare?[hiveImage('basin',2048),prepare()]:[])]);
+      ...(prepare?[hiveImage('basin',2048),prepare(true,permit)]:[])]);
     const rock=results[1].value,bed=results[2]?.value;
     try{
-      if(!current())return;
+      if(!current()||!enabled)return;
+      if(results[3]?.value===false){dirty=true;return}
       const error=results.find(r=>r.status==='rejected');
       if(error)throw error.reason;
       finish(rock,bed);
@@ -221,11 +232,20 @@ function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
         if(visible)notice(tr("Couldn’t load the hive"));
       }
     }finally{
+      if(resume)promote();
       rock?.close?.();bed?.close?.();loading=false;
     }
   }
-  draw.prepareHive=(show,allow=true,approaching=false)=>{
+  draw.prepareHive=(show,allow=true,approaching=false,moving=false)=>{
     enabled=allow;
+    const urgent=show||approaching;
+    defer=enabled&&(moving||draw.terrainLinks>0)&&!urgent;
+    if(resume){
+      if(!enabled||urgent)promote();
+      else if(defer)draw.cancelHiveIdle();
+      else if(!idleTimer)idleTimer=setTimeout(promote,1200);
+    }
+    if(!enabled&&timer){clearTimeout(timer);timer=0}
     if(show!==visible){
       visible=show;
       if(show){
@@ -237,7 +257,6 @@ function streamHive(draw,{compact,alive,preview,prepare,finish,release}){
       }
     }
     if(!enabled||loading||complete||failed)return;
-    const urgent=show||approaching;
     if(timer){
       if(!urgent||!background)return;
       clearTimeout(timer);
@@ -261,9 +280,12 @@ async function loadSurfaceImages(small,webgl=true){
   }
   const cache=location.protocol==='file:'?null:surfaceBlobs;
   const width=small?2048:4096;
-  const images={},queue=['ice','moon','lights','land','elevation','day','overview'];
+  const images={},queue=['day','elevation','ice','lights','land','overview'];
   // Canvas never reads the height mask or the fine detail sampler.
   if(webgl)queue.push('realms','materials');
+  // Lunar albedo needs a synchronous pixel read. Decode the large maps
+  // first so waiting for a GPU-backed bitmap cannot stall their requests.
+  queue.push('moon');
   function source(k){
     if(typeof textures==='undefined')return surfacePath(k);
     return k==='realms'?reliefData:(textures[k]??chartTextures[k]);

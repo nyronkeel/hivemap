@@ -46,7 +46,35 @@ function createAtlas(invalidate){
   // The fleet samples the shared shoreline without a canvas readback.
   const buffer=layer(1,1);
   buffer.canvas.addEventListener('contextrestored',()=>refresh());
-  let destination='',anchor=null;
+  let destination='',anchor=null,ink=null,inkKey='';
+  // An incoming ground tile cannot change the shoreline glow or borders.
+  // Rasterize them once per small, axis-aligned atlas window. Keeping the
+  // blur and path tessellation off the GPU avoids blocking the next frame.
+  function chartInk(id,v,width,height,islands,contour,gpu,region){
+    if(!islands&&!contour)return;
+    // At most one 4 MiB layer. Larger maps and the perspective fallback
+    // keep the clipped vector pass on their original drawing surface.
+    let ctx=buffer;
+    if(gpu&&width<=1024&&v.r<=2304){
+      if(!ink||ink.canvas.width!==width||ink.canvas.height!==height){
+        ink=layer(width,height,true);
+        inkKey='';
+        ink?.canvas.addEventListener('contextrestored',()=>{inkKey='';refresh()});
+      }
+      if(ink&&!ink.isContextLost?.()){
+        if(inkKey===id){
+          if(contour&&!countryLines.version)prepareCountryPaths();
+          buffer.drawImage(ink.canvas,0,0);
+          return;
+        }
+        ink.clearRect(0,0,width,height);
+        ctx=ink;
+      }
+    }
+    if(islands)paintRareIslands(ctx,v);
+    if(contour)countryLines(ctx,v,width,height,ctx===buffer?region:null);
+    if(ctx===ink){inkKey=id;buffer.drawImage(ink.canvas,0,0)}
+  }
   function prefetch(v){
     const f=v?.flight;
     if(!v||!v.adjusted||Math.hypot(f.tx,f.ty)>.87||f.scale<1){
@@ -68,7 +96,7 @@ function createAtlas(invalidate){
   function clear(){
     pyramid.clear();ring.clear();hive.clear();
     buffer.canvas.width=buffer.canvas.height=1;
-    destination=key='';visible=ringVisible=hiveVisible=false;
+    destination=key=inkKey='';ink=null;visible=ringVisible=hiveVisible=false;
     changes=null;changed=true;anchor=null;
   }
   function update(v,enabled,earth,renderer,extraIslands,ringView,borders,gpu,neighbors,moving=false){
@@ -142,13 +170,15 @@ function createAtlas(invalidate){
     if(!enabled){
       if(visible){
         pyramid.clear();renderer.setAtlas?.(null);key=destination='';
+        ink=null;inkKey='';
         buffer.canvas.width=buffer.canvas.height=1;
       }
       visible=false;
       return null;
     }
     visible=true;
-    const id=[contour,contour&&countryLines.version,extraIslands,v.x,v.y,v.r,v.a,v.s,ringVisible,hiveVisible,
+    const islands=extraIslands&&distance<1.1;
+    const id=[contour,contour&&countryLines.version,islands,v.x,v.y,v.r,v.a,v.s,ringVisible,hiveVisible,
       ringView?.x,ringView?.y,ringView?.r,ringView?.a,ringView?.s,
       width,height,gpu?0:innerWidth,gpu?0:innerHeight].join('/');
     if(!changed&&id===key)return buffer.canvas;
@@ -216,8 +246,7 @@ function createAtlas(invalidate){
       if(!gpu)buffer.restore();
     }
     pyramid.draw(buffer,v,region);
-    if(extraIslands&&distance<1.1)paintRareIslands(buffer,v);
-    if(contour)countryLines(buffer,v,width,height,region);
+    chartInk(id,v,width,height,islands,contour,gpu,region);
     if(region)buffer.restore();
     renderer.setAtlas?.(canvas,output,region);
     return canvas;

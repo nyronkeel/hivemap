@@ -162,6 +162,34 @@ function repairCityDem(bytes){
   pixels:for(let i=0;i<bytes.length;i+=4){
     if(bytes[i]>=128||read(i)>=sea-16*256)continue;
     const x=(i>>2)&255,y=i>>10,z=read(i);
+    // Some coastal voids span two samples, each hundreds of metres
+    // below a shallow shoreline. Require a complete near-sea ring around
+    // the pair. A longer channel or a clipped ring is not evidence.
+    if(z<sea-100*256&&x>0&&x<255&&y>0&&y<255){
+      let mate=-1;
+      for(let v=y-1;v<=y+1;v++)for(let u=x-1;u<=x+1;u++){
+        const index=4*(u+256*v);
+        if(index!==i&&read(index)<sea-100*256){
+          if(mate!==-1)continue pixels;
+          mate=index;
+        }
+      }
+      if(mate!==-1){
+        const a=(mate>>2)&255,b=mate>>10;
+        if(!a||a===255||!b||b===255)continue;
+        sample.length=0;
+        for(let v=Math.min(y,b)-1;v<=Math.max(y,b)+1;v++)
+          for(let u=Math.min(x,a)-1;u<=Math.max(x,a)+1;u++){
+            const index=4*(u+256*v);
+            if(index===i||index===mate)continue;
+            if(Math.abs(read(index)-sea)>=16*256)continue pixels;
+            if(Math.abs(u-x)<=1&&Math.abs(v-y)<=1)sample.push(read(index));
+          }
+        sample.sort((a,b)=>a-b);
+        pending.push(i,sample[sample.length>>1]);
+        continue;
+      }
+    }
     sample.length=0;
     for(let v=Math.max(0,y-1);v<=Math.min(255,y+1);v++)
       for(let u=Math.max(0,x-1);u<=Math.min(255,x+1);u++){
@@ -181,6 +209,12 @@ function repairCityDem(bytes){
   }
 }
 
+// Distinguish the world DEM from the stream's Terrarium parent cache.
+function cityReliefSource(){
+  // A direct link can lose a parent tile before the base DEM is decoded.
+  // Rebuild those placeholders when even the coarse map becomes available.
+  return typeof dem==='undefined'||!dem?null:dem.reliefSource?.()??'';
+}
 function cityStream(accept,discard,heights,detail){
   const tiles=new Map(),dem=new Map();
   // Five open requests in total. Overlap the worker's current job with
@@ -188,6 +222,7 @@ function cityStream(accept,discard,heights,detail){
   const maxRequests=5,maxAhead=3,cacheLimit=6*1024*1024;
   const cache=new Map();
   const pendingHeights=[];
+  let reliefSource='';
   let grid='',worker,active,anchor,queue=[],serial=0,demReady=false;
   let closeRequest,workerTimeout,cacheBytes=0,stitchPending=false;
   const cooldown=new Map();
@@ -311,8 +346,10 @@ function cityStream(accept,discard,heights,detail){
     t.layers=layers;
     t.supplement=false;
   }
-  async function bytes(key,signal){
+  async function bytes(key,signal,trees=false){
     if(!CityGeo.seeds.has(key))fail('missing');
+    const limit=trees?30000:12e6;
+    if(trees)key+='.trees';
     if(typeof atlasAsset==='function'||location.protocol==='file:'){
       let str;
       if(typeof atlasAsset==='function')str=atlasAsset('city-'+key);
@@ -321,20 +358,21 @@ function cityStream(accept,discard,heights,detail){
         str=globalThis.citySeeds[key];delete globalThis.citySeeds[key];
       }
       if(!str)fail('missing');
+      if(trees&&str.length>40000)fail('decode');
       if(Uint8Array.fromBase64)return Uint8Array.fromBase64(str).buffer;
       const raw=atob(str),b=new Uint8Array(raw.length);
       for(let i=0;i<b.length;i++)b[i]=raw.charCodeAt(i);
       return b.buffer;
     }
-    const url='terrain/city/'+key+(key.startsWith('14/')?'.pbf.gz':'.png');
+    const url='terrain/city/'+key+(trees?'':key.startsWith('14/')?'.pbf.gz':'.png');
     const r=await fetch(url,{signal,credentials:'omit',mode:'same-origin'});
-    if(!r.ok||+r.headers.get('content-length')>12e6){
+    if(!r.ok||+r.headers.get('content-length')>limit){
       await r.body?.cancel();
       fail(r.ok?'decode':'missing');
     }
     const data=await r.arrayBuffer();
     if(!data.byteLength)fail('missing');
-    if(data.byteLength>12e6)fail('decode');
+    if(data.byteLength>limit)fail('decode');
     return data;
   }
   function releaseWorker(){
@@ -409,10 +447,12 @@ function cityStream(accept,discard,heights,detail){
       const span=t.span??=metres(y);
       t.southSpan??=metres(y+1);
       if(close)close.span=span;
-      const infill=CityGeo.extensions.has(t.key)?CityGeo.regions(x,y):undefined;
+      // Reuse the same catalogue snapshot for the street inset, even if
+      // more districts have become available while walking this tile.
+      if(CityGeo.extensions.has(t.key))t.infill??=CityGeo.regions(x,y);
       worker.postMessage({id,bytes:buffer,z:14,x,y,focus,size:anchor.size,span,southSpan:t.southSpan,
-        layers:t.layers,canFill:t.canFill&&!close,
-        districts:t.districts,infill,dry:t.districts||infill?t.dry:undefined,patch:!!close,width:close?.width,refine},[buffer]);
+        layers:t.layers,canFill:t.canFill&&!close,census:close?undefined:t.census,
+        districts:t.districts,infill:t.infill,dry:t.dry,patch:!!close,width:close?.width,refine},[buffer]);
     }catch{finish()}
     finally{t.buffer=null}
   }
@@ -448,11 +488,14 @@ function cityStream(accept,discard,heights,detail){
   // Sample the same height field as the world. Nine shared vertices per
   // edge are enough for the native DEM; interpolate at Terrarium texel centres.
   function relief(t){
+    t.reliefSource=cityReliefSource();
     const ground=new Float32Array(81);
     if(typeof heightAt==='function'){
       for(let y=0;y<=8;y++)for(let x=0;x<=8;x++){
         const [lat,lon]=CityGeo.geo((t.x+x/8+16384)%16384,t.y+y/8);
-        ground[y*9+x]=heightAt(...Carto.xy(lat,lon),lat,lon)*20800;
+        // Same 25 m per level as the skyline. The overview's vertical
+        // exaggeration must never meet metre-scale Terrarium streets.
+        ground[y*9+x]=heightAt(...Carto.xy(lat,lon),lat,lon,t.reliefSource)*(255*25);
       }
     }
     const p=new Uint8Array(64*64*4);
@@ -475,26 +518,104 @@ function cityStream(accept,discard,heights,detail){
     }
     return mask;
   }
-  function stitch(){
+  // Only extend the measured border. An isolated return at its very
+  // edge would otherwise be repeated along an entire row, concealing
+  // the spike from the road/water check on the stitched samples.
+  function border(p,x,y,dx,dy){
+    const src=new Uint8Array(p.buffer,p.byteOffset,p.byteLength);
+    const read=i=>src[4*i]*65536+src[4*i+1]*256+src[4*i+2];
+    const words=new Uint32Array(dx&&dy?1:64),bytes=new Uint8Array(words.buffer);
+    for(let k=0;k<words.length;k++){
+      const u=(x&3)*64+(dx?dx>0?0:63:k),v=(y&3)*64+(dy?dy>0?0:63:k);
+      const i=u+v*256,h=read(i);
+      words[k]=p[i];
+      let low=Infinity,high=-Infinity,sum=0,n=0;
+      for(let b=Math.max(0,v-1);b<=Math.min(v+1,255);b++)
+        for(let a=Math.max(0,u-1);a<=Math.min(u+1,255);a++){
+          if(a===u&&b===v)continue;
+          const z=read(a+256*b);
+          low=Math.min(low,z);high=Math.max(high,z);sum+=z;n++;
+        }
+      if(high-low<=4*256&&(h>=high+10*256||h<=low-10*256)){
+        const z=Math.round(sum/n);
+        bytes[4*k]=z>>16;bytes[4*k+1]=z>>8;bytes[4*k+2]=z;
+      }
+    }
+    return words;
+  }
+  // Blend on the coarse side only. A 64² child touches at most three
+  // other DEM parents. Retain their narrow profiles on this child when
+  // its neighbours pan out of view, without retaining whole rasters.
+  function joinRelief(out,t){
+    const side=i=>(i&3)===0?-1:(i&3)===3?1:0;
+    const dx=side(t.x),dy=side(t.y);
+    function include(a,b){
+      const x=t.x+a,y=t.y+b,key='12/'+(((x+16384)%16384)>>2)+'/'+(y>>2);
+      const p=dem.get(key)?.pixels||cache.get(key);
+      if(!p)return;
+      const samples=border(p,x,y,a,b);
+      (t.edges??=new Map()).set(key,{a,b,bytes:new Uint8Array(samples.buffer)});
+    }
+    if(dx)include(dx,0);
+    if(dy)include(0,dy);
+    if(dx&&dy)include(dx,dy);
+    if(!t.edges)return;
+    const edges=[...t.edges.values()],radius=32;
+    const read=(p,i)=>p[i]*65536+p[i+1]*256+p[i+2];
+    const base=64*((t.y-anchor.top)*192+t.x-anchor.left);
+    for(let y=0;y<64;y++)for(let x=0;x<64;x++){
+      let sum=0,total=0,blend=0;
+      for(const {a,b,bytes} of edges){
+        const u=a<0?x+1:a>0?64-x:0,v=b<0?y+1:b>0?64-y:0;
+        const d2=u*u+v*v;
+        if(d2>=radius*radius)continue;
+        const w=(radius-Math.sqrt(d2))/(radius-1),fade=w*w*(3-2*w);
+        const weight=fade/d2;
+        sum+=weight*read(bytes,4*(!a?x:!b?y:0));total+=weight;blend=Math.max(blend,fade);
+      }
+      if(!total)continue;
+      const i=4*(base+x+192*y),z=Math.round(read(out,i)*(1-blend)+sum/total*blend);
+      out[i]=z>>16;out[i+1]=z>>8;out[i+2]=z;
+    }
+  }
+  function stitch(carried=false){
     stitchPending=false;
     if(!grid)return;
+    // A prefetched grid can span multiple frames. Reconcile all fallback
+    // tiles before publishing it, leaving measured parents untouched.
+    reliefSource=cityReliefSource();
+    for(const t of tiles.values())if(t.relief&&t.reliefSource!==reliefSource)relief(t);
     const center=[...tiles.values()].find(t=>t.x===anchor.left+1&&t.y===anchor.top+1);
-    if(!center||!center.relief&&!dem.get(center.parent)?.pixels)return;
+    if(!center||!carried&&!demReady&&!center.relief&&!dem.get(center.parent)?.pixels)return;
+    const available=[...tiles.values()].filter(t=>t.relief||dem.get(t.parent)?.pixels);
+    if(!available.length)return;
     const out=new Uint8Array(192*192*4);
     const words=new Uint32Array(out.buffer);
-    const available=[...tiles.values()].filter(t=>t.relief||dem.get(t.parent)?.pixels);
+    for(const t of available){
+      const p=t.relief||dem.get(t.parent).pixels;
+      for(let j=0;j<64;j++){
+        const src=t.relief?j*64:((t.y&3)*64+j)*256+(t.x&3)*64;
+        const dst=((t.y-anchor.top)*64+j)*192+(t.x-anchor.left)*64;
+        words.set(p.subarray(src,src+64),dst);
+      }
+    }
+    for(const t of available)if(t.relief)joinRelief(out,t);
     for(const t of tiles.values()){
+      if(t.relief||dem.get(t.parent)?.pixels)continue;
       // Extend the closest measured edge while a neighbouring DEM is in
       // flight. Keep the relief on all tiles that survived a pan.
       const score=u=>(t.x-u.x)**2+(t.y-u.y)**2;
       const near=available.reduce((a,b)=>score(a)<score(b)?a:b);
-      const p=near.relief||dem.get(near.parent).pixels;
+      const edge=near.relief?null:border(dem.get(near.parent).pixels,near.x,near.y,near.x-t.x,near.y-t.y);
       for(let j=0;j<64;j++){
         const row=near.y===t.y?j:near.y>t.y?0:63;
-        const src=near.relief?row*64:((near.y&3)*64+row)*256+(near.x&3)*64;
+        const src=((near.y-anchor.top)*64+row)*192+(near.x-anchor.left)*64;
         const dst=((t.y-anchor.top)*64+j)*192+(t.x-anchor.left)*64;
-        if(near.x===t.x)words.set(p.subarray(src,src+64),dst);
-        else words.fill(p[src+(near.x>t.x?0:63)],dst,dst+64);
+        if(edge){
+          if(near.x===t.x)words.set(edge,dst);
+          else words.fill(edge[near.y===t.y?j:0],dst,dst+64);
+        }else if(near.x===t.x)words.copyWithin(dst,src,src+64);
+        else words.fill(words[src+(near.x>t.x?0:63)],dst,dst+64);
       }
     }
     demReady=true;heights(out);dirty=true;
@@ -549,19 +670,58 @@ function cityStream(accept,discard,heights,detail){
     const ctrl=t.ctrl=new AbortController(),signal=ctrl.signal;
     const stopTimer=networkDeadline(()=>ctrl.abort('timeout'),vector?10500:9500);
     const current=()=>t.ctrl===ctrl&&(vector?tiles:dem).get(t.key)===t;
+    let data;
     try{
-      // The camera needs the same shore mask on either side of a pack
-      // boundary. Only generated blocks use it for mesh construction.
-      if(vector)t.dry??=coastline(t);
-      let data=recall(t.key);
+      // The camera and worker need the same shore mask on either side
+      // of a pack boundary, including empty responses.
+      const coast=anchor.coast;
+      if(vector&&!t.dry){
+        if(!coast)t.dry=coastline(t);
+        else coast.then(()=>{
+          if(tiles.get(t.key)!==t||t.dry)return;
+          t.dry=coastline(t);
+          if(t.dry?.includes(0))t.water=true;
+        });
+      }
+      data=recall(t.key);
       if(vector){
-        if(!data&&CityGeo.seeds.has(t.key)){
+        if(!data&&!t.districts&&CityGeo.seeds.has(t.key)){
           try{data=await bytes(t.key,signal)}
-          catch(error){if(!anchor.online||signal.aborted)throw error}
+          catch(error){if(t.born||!anchor.online||signal.aborted)throw error}
           if(!current())return;
           if(data)keep(t.key,data);
         }
-        if(!data)t.districts=CityGeo.regions(t.x,t.y);
+        // A bundled city link can already decode its measured footprints
+        // while the place index loads. Only infill needs its outlines.
+        if(coast&&(!data||CityGeo.extensions.has(t.key))){
+          await Promise.all([CityCatalog.ready,coast]);
+          if(!current())return;
+          signal.throwIfAborted();
+        }
+        if(!data)t.districts??=CityGeo.regions(t.x,t.y);
+        // Same local supplement in online, file:// and standalone builds.
+        // Do not fetch it for a street refinement or another district.
+        if(t.key==='14/4824/6159'&&!t.born&&t.census===undefined){
+          const key=t.key+'.trees';
+          t.census=recall(key);
+          if(!t.census){
+            // The street pack is ready. Give the optional tree census its
+            // own short deadline, linked to cancellation of the parent tile.
+            const trees=new AbortController(),cancel=()=>trees.abort();
+            signal.addEventListener('abort',cancel,{once:true});
+            const stop=networkDeadline(cancel,750);
+            try{
+              signal.throwIfAborted();
+              t.census=await bytes(t.key,trees.signal,true);
+            }catch{t.census=null}
+            finally{
+              stop();
+              signal.removeEventListener('abort',cancel);
+            }
+            if(!current())return;
+            if(t.census)keep(key,t.census);
+          }
+        }
         if(anchor.online&&(!data||CityGeo.extensions.has(t.key)))await vectors(t,signal);
         if(!current())return;
         t.buffer=data||new ArrayBuffer(0);
@@ -577,10 +737,11 @@ function cityStream(accept,discard,heights,detail){
     }catch(error){
       if(!current())return;
       t.issue=signal.reason==='timeout'?'timeout':error.issue||'missing';
-      if(anchor.online&&vector){
-        // Even a completely unresponsive host must leave a navigable map.
-        t.districts=CityGeo.regions(t.x,t.y);
-        t.layers=[];t.supplement=t.canFill=false;t.buffer=new ArrayBuffer(0);
+      if(anchor.online&&vector&&!t.born){
+        // A missing supplement must not discard a measured pack or earlier
+        // provider. Never put a different street plan over a resident mesh.
+        if(!data)t.districts??=CityGeo.regions(t.x,t.y);
+        t.layers??=[];t.supplement=t.canFill=false;t.buffer=data||new ArrayBuffer(0);
         return;
       }
       if(!vector){
@@ -635,9 +796,13 @@ function cityStream(accept,discard,heights,detail){
         const count=f.ahead?Math.min(3,pendingHeights.length):pendingHeights.length;
         for(let i=0;i<count;i++)relief(pendingHeights.pop());
         if(!pendingHeights.length)stitch();
+      }else if(reliefSource!==cityReliefSource()){
+        reliefSource=cityReliefSource();
+        for(const t of tiles.values())if(t.relief){stitch();break}
       }
       return;
     }
+    const carried=demReady;
     grid=key;cancelDetail();demReady=false;
     if(discover&&![...tiles.values()].some(t=>t.ctrl&&t.x>=f.left&&t.x<f.left+3&&t.y>=f.top&&t.y<f.top+3)){
       discover.ctrl.abort();discover=null;
@@ -650,10 +815,11 @@ function cityStream(accept,discard,heights,detail){
         t.ctrl?.abort();discard(t);tiles.delete(k);
       }else slots.delete(t.slot);
     }
+    const overlap=carried&&tiles.size>0;
     for(let x=f.left;x<f.left+3;x++)for(let y=f.top;y<f.top+3;y++){
       const i=(x+16384)%16384,k='14/'+i+'/'+y,parent='12/'+(i>>2)+'/'+(y>>2);
       if(f.online||CityGeo.seeds.has(parent))parents.add(parent);
-      // stitch() needs the centre parent before it can expose any heights.
+      // Prioritize the centre on a cold start.
       if(x===f.left+1&&y===f.top+1&&parents.has(parent)&&!dem.has(parent))dem.set(parent,{key:parent});
       let t=tiles.get(k);
       if(!t){
@@ -671,7 +837,7 @@ function cityStream(accept,discard,heights,detail){
     // Publish a carried-over window before returning to the WebGL pass.
     if(!f.ahead||parents.size||!pendingHeights.length){
       while(pendingHeights.length)relief(pendingHeights.pop());
-      stitch();
+      stitch(overlap);
     }
     pump();
   }

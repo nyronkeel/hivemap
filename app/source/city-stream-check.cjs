@@ -39,8 +39,8 @@ function fetch(url,{signal,credentials}){
 class Worker{
   constructor(){workers++}
   terminate(){workers--}
-  postMessage({id,bytes,x,y,z,patch,focus,size}){
-    jobs.push({key:Buffer.from(bytes).toString(),x,y,z,patch,focus,size});
+  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry}){
+    jobs.push({key:Buffer.from(bytes).toString(),x,y,z,patch,focus,size,census,dry});
     maxJobs=Math.max(maxJobs,++running);
     queueMicrotask(()=>{running--;this.onmessage({data:{id,pixels:new Uint8Array(4)}})});
   }
@@ -107,9 +107,14 @@ async function test(){
   for(let y=0;y<256;y++)for(let x=0;x<256;x++)set(x,y,x<32?-90:1.75);
   for(let y=0;y<256;y++)set(42,y,-23);
   set(165,74,-751.0546875);set(0,0,-103);set(255,255,-105);set(144,230,-12);
+  set(72,68,-589);set(72,69,-154);
+  set(87,41,-314);set(88,41,-746);
+  set(160,20,-314);set(160,21,-746);set(160,22,-302);
+  set(115,38,-180);set(116,38,-360);set(117,38,25);
   const corrected=dem.slice();
   ctx.repairCityDem(corrected);
   set(165,74,1.75);set(255,255,1.75);
+  set(72,68,1.75);set(72,69,1.75);set(87,41,1.75);set(88,41,1.75);
   assert.equal(corrected.findIndex((v,i)=>v!==dem[i]),-1,'repair isolated coastal pits and retain continuous low terrain');
   assert(!/fetch\s*\(/.test(fs.readFileSync(__dirname+'/../city-ui.js','utf8')));
   assert.equal(g.seeds.size,44);
@@ -121,12 +126,26 @@ async function test(){
     near(lat2,lat);near(lon2,lon);
     assert.deepEqual(Array.from(xy,Math.floor),centres[name]);
     const f=frame(lat,lon);
-    stream.update(f);await next();
+    let shoreReady;
+    if(name==='nyc'){
+      const coast=new Promise(resolve=>{shoreReady=resolve});
+      stream.update({...f,ahead:true,coast});
+    }else stream.update(f);
+    await next();
     checkGrid(f);checkOrder(f,accepted.slice(-9));
     if(name==='nyc'){
       const tile=stream.tiles.get('14/4825/6157');
+      assert(!tile.dry,'measured streets can load before the coast index');
+      const completed=jobs.length;
+      shoreReady();await next();
+      stream.update(f);await next();
+      assert.equal(jobs.length,completed,'direct links reuse the prepared meshes');
+      assert(tile.water,'the late coast mask enables water on a prepared tile');
       assert.equal(tile.dry?.[6*13+10],1,'dry boundary in the measured tile');
       assert.equal(tile.dry[6*13+11],0,'wet gutter over the procedural neighbor');
+      assert(stream.refine(4825.5,6157.5,88));await next();
+      assert.deepEqual(jobs.at(-1).dry,tile.dry,'the street inset receives the measured shore mask');
+      assert.equal(patches.length,1);patches.length=0;
       delete ctx.CityCatalog;
     }
   }
@@ -134,6 +153,12 @@ async function test(){
   assert.deepEqual(new Set(local),new Set([...g.seeds].map(k=>'city-'+k)));
   assert.equal(workers,1);
   stream.reset();assert.equal(workers,0);assert.equal(stream.tiles.size,0);
+  register(4824,6159);
+  stream.update(at(4824,6159));await next();
+  assert.deepEqual(jobs.filter(j=>j.census).map(j=>j.key),['14/4824/6159']);
+  assert.equal(local.filter(id=>id.endsWith('.trees')).length,1);
+  assert.equal(requests.length,0);
+  stream.reset();
 
   // Priority follows the lens within the same 3×3 window. The eye job
   // has already been submitted when a 180° reversal reorders the rest.
@@ -198,10 +223,15 @@ async function test(){
   const count=requests.length;
   // Outside the measured packs, derive relief locally and create jobs
   // without any network requests, including on a fine street inset.
+  // Start without a base DEM, as on a direct link with a missing parent.
+  ctx.heightAt=()=>0;
+  stream.update(at(3141,5926));await next();
+  assert.equal(maps.at(-1)[1],0);
+  ctx.dem={reliefSource:()=>''};
   ctx.heightAt=()=>.005;
   stream.update(at(3141,5926));await next();
   assert.equal(requests.length,count);assert(stream.demReady());
-  assert.equal(maps.at(-1)[0],128);assert.equal(maps.at(-1)[1],104);
+  assert.deepEqual([...maps.at(-1).slice(0,4)],[128,31,224,255]); // .005 × 6375 m
   assert([...stream.tiles.values()].every(t=>t.born&&!t.error));
   assert(stream.refine(3141.5,5926.5,194));await next();
   assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'');
@@ -243,6 +273,10 @@ async function test(){
   stream.update(a);await next();
   assert.equal(pending.size,3);assert(stream.demReady());
   assert(Buffer.from(maps.at(-1)).equals(raster(a.left*64,a.top*64,192,127)));
+  // The new centre is waiting on a different parent. The retained corner
+  // must still render at its previous elevation in this very frame.
+  stream.update(b);assert(stream.demReady());
+  assert(Buffer.from(maps.at(-1)).equals(raster(b.left*64,b.top*64,192,63)));
   const before=maps.length;
   hold=key=>key==='12/1500/1750';
   stream.update(at(6003,7003));await next();
@@ -262,6 +296,41 @@ async function test(){
   }
   stream.reset();
   assert(peak<=5);assert.equal(vectorPeak,3);assert.equal(maxJobs,1);
+  // Measured terrain must meet a lower-resolution neighbour without a
+  // vertical step, even where one measured corner meets three coarse tiles.
+  const mixed=at(3003,4003);
+  ctx.heightAt=()=>6/255;
+  OffscreenCanvas.prototype.getImageData=()=>({data:Buffer.alloc(256*256*4,Buffer.from([128,100,0,255]))});
+  const z=(x,y)=>maps.at(-1)[(y*192+x)*4+1]+maps.at(-1)[(y*192+x)*4+2]/256;
+  g.seeds.add('12/750/1000');
+  stream.update(mixed);await next();
+  for(let y=0;y<192;y++)for(let x=0;x<192;x++){
+    const h=z(x,y);
+    if(x<128&&y<128)assert.equal(h,100);
+    if(x>=159||y>=159)assert.equal(h,150);
+    if(x)assert(Math.abs(h-z(x-1,y))<2.5);
+    if(y)assert(Math.abs(h-z(x,y-1))<2.5);
+  }
+  assert.equal(z(128,87),100);assert.equal(z(91,128),100);
+  stream.reset();
+  g.seeds.add('12/751/1000');g.seeds.add('12/750/1001');
+  stream.update(mixed);await next();
+  assert.equal(z(128,128),100);assert.equal(z(191,191),150);
+  assert.equal(z(127,191),100);assert.equal(z(191,127),100);
+  stream.reset();
+  // The border sample is a spike. Do not copy it down a row, or erase
+  // the original before late road/bridge masks can make the decision.
+  const edge=Buffer.alloc(256*256*4,Buffer.from([128,100,0,255]));
+  edge[(255+94*256)*4+1]=160;
+  OffscreenCanvas.prototype.getImageData=()=>({data:edge});
+  g.seeds.add('12/1000/1250');
+  stream.update(at(4004,5002));await next();
+  assert.equal(z(63,30),160);assert.equal(z(64,30),100);
+  const transition=z(79,30);
+  assert(transition>100&&transition<150);
+  stream.update(at(4005,5002));await next();
+  assert.equal(z(15,30),transition,'retained coarse tile keeps the measured join');
+  stream.reset();
   console.log('OK — city projection, 44 seeds, DEM seams, priority, cache, cancellation, offline mode');
 }
 test().catch(error=>{console.error(error);process.exitCode=1});

@@ -35,12 +35,6 @@ const solarGLSL=`
 
 `;
 const skyVolumeGLSL = `
-  struct FlightCloud {
-    vec3 profile;
-    vec2 flow;
-    float mask;
-  };
-
   ${solarGLSL}
   // The outer worlds have no terrestrial coordinates. Their cloud deck
   // and vortex use only the static 3D noise volume, even during GFS uploads.
@@ -71,6 +65,12 @@ const skyVolumeGLSL = `
     return eye*sat(mist+.78*arms+.55*turbulence+.37*cirrus)*(1.-smoothstep(.28,1.28,radius));
   }
 
+  #if !defined(AIR_SOURCE) && !defined(SURVEY_PASS)
+  struct FlightCloud {
+    vec3 profile;
+    vec2 flow;
+    float mask;
+  };
   FlightCloud flightCloudAt(vec2 xy, float age, float blend) {
     float r2=dot(xy,xy);
     float edge=smoothstep(.94*.94,1.,r2);
@@ -98,8 +98,7 @@ const skyVolumeGLSL = `
     vec3 profile = levels.rgb+.09;
     profile /= dot(profile,vec3(1.));
     vec2 velocity = vec2(wind.x,-wind.y)*vec2(.5/max(.18,sin(PI*uv.y)),1.)/20015115.;
-    float mask = mix(cover(uv-velocity*age),
-                     cover(uv+velocity*(2400.-age)),blend);
+    float mask = advectedCover(uv-velocity*age,uv+velocity*(2400.-age),blend);
     // Differential of the equal-area disk radius sin(colatitude / 2).
     vec2 radial = xy/max(length(xy),1.e-8);
     vec2 east = vec2(radial.y,-radial.x);
@@ -111,9 +110,12 @@ const skyVolumeGLSL = `
 
   // Two phases let advected features wrap at 2400 seconds without jumping.
   vec4 flightTurbulence(vec3 p, vec2 flow, float age, float blend) {
-    vec3 a = p-vec3(flow*age,0.);
-    return mix(textureLod(vaporNoise,a*92.,0.),
-               textureLod(vaporNoise,(a+vec3(flow*2400.,0.))*92.,0.),blend);
+    // Tilt the periodic 3D field off the map axes. Broad vertical
+    // correlation lets the cloud crowns grow out of the lower layer.
+    const mat3 basis=mat3(.8,0.,-.6, -.36,.8,-.48, .48,.6,.64);
+    vec3 a=basis*vec3((p.xy-flow*age)*167.,p.z*76.);
+    vec3 shift=basis*vec3(flow*(2400.*167.),0.);
+    return advectedNoise(a,a+shift,blend);
   }
 
   vec3 volumeFlight(vec3 origin, vec3 direction, float farDistance,
@@ -144,7 +146,8 @@ const skyVolumeGLSL = `
     vec3 endPoint = origin+direction*farDistance;
     // A ray above the horizon can still hit the uphill side of a valley.
     // A direction test here cast a hard horizontal stripe across the ridge.
-    if(!sky && endPoint.z >= -.0001 && endPoint.z < top
+    // The shared air pass uses negative mode in transit and positive near the ground.
+    if(met.w>=0. && !sky && endPoint.z >= -.0001 && endPoint.z < top
        && dot(endPoint.xy,endPoint.xy) < radius2) {
       vec3 light = flightSun(endPoint.xy);
       float sunlit = mix(1.,smoothstep(-.04,.22,light.z),sun.w);
@@ -153,7 +156,7 @@ const skyVolumeGLSL = `
       if(sunlit > .001 && dot(caster,caster) < radius2) {
         FlightCloud shadow = flightCloudAt(caster,age,blend);
         float above = 1.-smoothstep(bottom,top,endPoint.z);
-        base *= 1.-.33*shadow.mask*above*sunlit*amount;
+        base *= 1.-.39*shadow.mask*above*sunlit*amount;
       }
     }
     #endif
@@ -176,7 +179,7 @@ const skyVolumeGLSL = `
     // when the eye passes through the layer. Keep the same lighting model.
     const int steps = 1;
     #else
-    int steps = met.z <= 1. ? 1 : (met.z <= 3. ? 6 : (met.z <= 5. ? 10 : 16));
+    int steps = met.w < 0. || met.z <= 1. ? 1 : (met.z <= 3. ? 6 : (met.z <= 5. ? 10 : 16));
     #endif
     // Use one lookup site for the centre and both endpoints. Inlining
     // three copies can spill the forecast and wind state on integrated GPUs.
@@ -194,24 +197,37 @@ const skyVolumeGLSL = `
     vec3 light = flightSun(middle.xy);
     float day = mix(1.,smoothstep(-.18,.12,light.z),sun.w);
     float lowSun = exp(-abs(light.z)*6.)*sun.w;
-    vec3 ambient = mix(vec3(.075,.12,.21),vec3(.69,.78,.9),day);
-    vec3 direct = day*mix(vec3(1.,.98,.94),vec3(1.,.57,.26),lowSun);
+    vec3 ambient = mix(vec3(.064,.094,.16),vec3(.595,.687,.814),day);
+    vec3 direct = day*mix(vec3(1.,.977,.921),vec3(1.,.54,.21),lowSun);
     float angle = clamp(dot(direction,light),-1.,1.);
     float phase = min(4.,.72*scatter(angle,.57)+.28*scatter(angle,-.23));
     vec3 radiance = vec3(0.);
     float transmittance = 1.;
     float slices=float(steps);
-    #ifdef GROUND_PASS
+    #if defined(GROUND_PASS) || defined(AIR_RESOLVE)
     // A ridge can clip the cloud to a fraction of a single noise cell.
     // Aim for four samples per coarse cell (1 / (92 * 32) map radii),
     // keeping the full budget across a deck. Integrate the last partial
     // interval at its own midpoint so the opacity stays continuous.
-    slices=min(slices,max(2.,distanceInCloud*max(11500.,slices/span)));
+    if(met.w>0.)slices=min(slices,max(2.,distanceInCloud*max(11500.,slices/span)));
     #endif
+    // Suppress unresolved erosion on long slant rays. A single-slice
+    // flight still follows the advected shape at the layer midpoint.
+    float broad=smoothstep(.00028,.0018,distanceInCloud/slices);
+    vec4 shape=mix(vec4(.57,.30,.13,-.09),vec4(.65,.29,.06,0.),broad);
+    float slant=1./max(.37,abs(light.z));
+    float integral=steps==1?smoothstep(.14,.66,abs(last.z-first.z)/span):0.;
+    float extinction=2.96*distanceInCloud/(span*slices);
+    float micro=.67-.53*broad;
+    // Bias long, grazing rays towards the eye inside the cloud. The
+    // Jacobian below keeps the integrated path length exactly unchanged.
+    float bias=steps==1?0.:.84*broad*(1.-smoothstep(.0,span,enter));
     for(int i=0;i<steps;i++) {
       float width=min(1.,slices-float(i));
       if(width<=0.)break;
       float t = (float(i)+.5*width)/slices;
+      width*=1.+bias*(2.*t-1.);
+      t*=1.-bias*(1.-t);
       vec3 p = first+direction*(distanceInCloud*t);
       float z = clamp((p.z-bottom)/span,0.,1.);
       float edge = smoothstep(0.,.10,z)*smoothstep(0.,.13,1.-z);
@@ -223,29 +239,47 @@ const skyVolumeGLSL = `
       vec2 flow = mix(mid.flow,side.flow,w);
       vec3 h = (vec3(z)-vec3(.18,.49,.82))/vec3(.195,.29,.145);
       float vertical = dot(profile,exp(-h*h)*vec3(2.85,2.1,3.55));
-      float density = mask*edge, shade = 0.;
-      if(steps > 1) {
-        vec4 n = flightTurbulence(p,flow,age,blend);
-        float loft = dot(n,vec4(.50,.29,.15,.06));
-        float billow = smoothstep(.1,.77,loft+.28*(mask-.5)-.14*(n.w-.5));
-        density *= vertical*(.08+1.52*billow);
-        if(steps >= 10 && density > .015) {
-          vec3 q = p+light*min(.00063,.36*span);
-          vec4 s = flightTurbulence(q,flow,age,blend);
-          shade = smoothstep(.18,.78,dot(s,vec4(.5,.3,.15,.05)))*mask*(1.-z);
-        } else shade = mask*(1.-z)*.5;
-      } else {
-        // A single integral for the low-power setting, including partial rays.
-        density *= mix(1.,vertical,1.-smoothstep(.14,.66,abs(last.z-first.z)/span));
+      vertical=mix(vertical,1.,integral);
+      vec4 n=flightTurbulence(p,flow,age,blend);
+      float loft=dot(n-.5,shape);
+      // Skip unresolved erosion in the single-sample motion pass.
+      // Carry the secondary eddies along with the same wind as the mass.
+      float relief=0.;
+      if(steps>1){
+        vec3 curl=vec3((p.yx-flow.yx*age)*462.,p.z*309.)+.096*n.zxy;
+        vec4 eddy=advectedNoise(curl,curl+vec3(flow.yx*(2400.*462.),0.),blend)-.5;
+        float plume=dot(eddy.xy,vec2(.36,.19));
+        float erosion=dot(abs(eddy.zw),vec2(.21,.105))-.052;
+        relief=micro*(plume-erosion);
       }
-      float mass = 1.85*density*distanceInCloud*width/(span*slices);
-      float opacity = 1.-exp(-mass);
-      vec3 lit = ambient*(.65+.25*z)+direct*(.20+.22*z+.105*phase*exp(-density));
-      lit *= 1.-.32*shade;
+      float threshold=.158*(.76-mask)+.105*(1.-vertical);
+      float crown=smoothstep(-.115,.126,loft+relief-threshold);
+      float density=mask*edge*vertical*mix(.021+2.21*crown,.35+1.19*crown,integral);
+      // The forecast supplies the whole column. Estimate optical depth
+      // towards the Sun from the remaining layer and the local gradient.
+      float cover=.17+.66*crown;
+      if(steps>=10&&density>.015){
+        vec3 q=p+light*min(.00046,.3*span);
+        vec4 nSun=flightTurbulence(q,flow,age,blend);
+        float toward=dot(nSun-.5,shape);
+        cover=mix(cover,smoothstep(-.13,.14,toward-threshold),.76);
+      }
+      // Protruding lobes catch more sunlight than recessed pockets.
+      // Let multiple scattering soften the cool lower shadow in thick cloud.
+      float exposure=clamp(.53+2.9*relief+.64*(crown-cover),0.,1.);
+      float thickness=mask*(1.09-z)*cover;
+      float sunbeam=exp2(-3.06*slant*thickness);
+      float opacity=1.-exp(-density*extinction*width);
+      vec3 lit=ambient*(.48+.32*z-.13*thickness+.16*exposure)+direct*
+        (sunbeam*(.235+.22*exposure+.113*phase)+.065);
+      // Roll off sunlit crowns without clipping all three channels.
+      vec3 crest=max(vec3(.0),lit-.77);
+      lit-=crest*crest/(crest+.23);
       radiance += transmittance*opacity*lit;
       transmittance *= 1.-opacity;
       if(transmittance < .018) break;
     }
     return clamp(mix(base,base*transmittance+radiance,amount*haze),0.,1.);
   }
+  #endif
 `;

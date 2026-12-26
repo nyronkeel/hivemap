@@ -15,6 +15,18 @@ const weatherGLSL=`
     vec2 clouds=textureLod(windMap,forecastUV(uv),0.).ba;
     return mix(clouds.y,clouds.x,world.w*(1.-frustum.y));
   }
+  // The wind phase is uniform across a frame. At either smoothstep
+  // plateau sample only the active field, keeping every ray step intact.
+  float advectedCover(vec2 a,vec2 b,float blend){
+    float first=cover(blend>=1.?b:a);
+    if(blend<=0.||blend>=1.)return first;
+    return mix(first,cover(b),blend);
+  }
+  vec4 advectedNoise(vec3 a,vec3 b,float blend){
+    vec4 first=textureLod(vaporNoise,blend>=1.?b:a,0.);
+    if(blend<=0.||blend>=1.)return first;
+    return mix(first,textureLod(vaporNoise,b,0.),blend);
+  }
   // In expanded ocean corridors distribute fine structure
   // in isotropic world space to avoid long stripes along the parallel.
   float oceanCloud(vec2 xy){
@@ -44,7 +56,7 @@ const weatherGLSL=`
     float shade=cover(uv+shift*.0009);
     vec2 slope=vec2(0.,eye.y/max(.16,eye.x))*met.y;
     vec2 centre=geography(point+.52*slope);
-    float observed=mix(cover(centre-d*t),cover(centre+d*(1.-t)),blend);
+    float observed=advectedCover(centre-d*t,centre+d*(1.-t),blend);
     if(max(shade,observed)<.01&&levels.w<.04)return ground;
     float thickness=min(2.6,1./max(eye.x,.2));
     float depth=0.,skyLight=0.;
@@ -66,7 +78,7 @@ const weatherGLSL=`
         float z=1.-(float(i)+.5)/float(steps);
         vec2 st=geography(point+z*slope);
         float mask=observed;
-        if(eye.x<.97)mask=mix(observed,mix(cover(st-d*t),cover(st+d*(1.-t)),blend),.86);
+        if(eye.x<.97)mask=mix(observed,advectedCover(st-d*t,st+d*(1.-t),blend),.86);
         vec3 h=(vec3(z)-vec3(.18,.49,.82))/vec3(.195,.29,.145);
         float weight=dot(profile,exp(-h*h)*vec3(2.85,2.1,3.55));
         // Advect periodic noise without a discontinuity at the longitude seam.
@@ -74,8 +86,7 @@ const weatherGLSL=`
         vec2 flow=localWind;
         float scale=12.;
         vec3 q=vec3((location-flow*age)*scale,z*.051);
-        vec4 n=mix(textureLod(vaporNoise,q,0.),
-                   textureLod(vaporNoise,q+vec3(flow*scale*2400.,0.),0.),blend);
+        vec4 n=advectedNoise(q,q+vec3(flow*scale*2400.,0.),blend);
         float loft=dot(n,vec4(.50,.29,.15,.06));
         float erosion=(n.z-.5)*(.62-.34*z)+.17*(n.w-.5);
         float density=mask*weight*clamp(1.+2.04*(loft-.50)-erosion,.02,1.6);
@@ -99,7 +110,7 @@ const weatherGLSL=`
   }`;
 
 // Precompute four octaves in one short, repeating 3D texture.
-// The GPU then performs a single trilinear read per step.
+// The GPU then performs one trilinear read per active wind phase.
 function noiseVolume(){
   const n=32,out=new Uint8Array(n**3*4);
   let seed=86613;
