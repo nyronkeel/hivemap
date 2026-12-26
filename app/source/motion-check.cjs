@@ -58,7 +58,27 @@ reducedFade.hold(frame);reducedFade.reveal();
   const compact=make(gl,draw,true);
   compact.finish();assert(draw.busy());compact.release();
 }
+// Do not reallocate the screen, depth and colour targets to save
+// less than 4% at the viewport ceiling. A clean run restores full size.
+{
+  const pressure=framePacer();
+  pressure.fit(128000,960*540);
+  for(let i=0;i<6;i++)pressure.update(34,true);
+  assert.equal(pressure.pixels,400000);
+  for(let i=0;i<16;i++)pressure.update(1000/60,false);
+  assert(pressure.pixels>=960*540);
+  pressure.begin();
+  for(let i=0;i<45;i++)pressure.update(1000/30,false);
+  assert(pressure.pixels>=960*540,'stable display cadence is not a GPU backlog');
+}
 const p=framePacer();
+{
+  const pressure=framePacer(),start=pressure.pixels;
+  for(let i=0;i<6;i++)pressure.update(i===5?50:1000/30,i===5);
+  assert.equal(pressure.pixels,start,'a single missed refresh keeps the current detail');
+  for(let i=0;i<5;i++)pressure.update(38,true);
+  assert(pressure.pixels<start,'sustained GPU pressure reacts within the next five frames');
+}
 p.begin(true);
 for(let i=0;i<180;i++)p.update(70,false);
 assert.equal(p.pixels,202000);

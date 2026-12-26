@@ -115,6 +115,7 @@ const folder=path.join(__dirname,'../terrain/city'),bytes=read(folder,x,y);
 // Count IDs once, even when a footprint is inside several tile gutters.
 for(const [region,x0,x1,total,estimated] of [['Odesa',9589,9591,10693,10693],['Monaco',8529,8530,901,4]]){
   const heights=new Map();
+  const visible=new Map();
   for(const key of geo.extensions){
     const [,i,j]=key.split('/').map(Number);
     if(i<x0||i>x1)continue;
@@ -129,9 +130,18 @@ for(const [region,x0,x1,total,estimated] of [['Odesa',9589,9591,10693,10693],['M
       if(prev)assert.equal(prev.height,b.height,'unstable cross-tile roof');
       heights.set(b.id,b);
     }
+    if(region==='Monaco'){
+      const merged=mergeSurvey(tile,{buildings:[],areas:[],roads:[]},1768);
+      for(const b of merged.buildings)visible.set(b.id,b);
+      assert(!merged.buildings.some(b=>b.id===6607585267477479),'isolated marine detection, including the tile gutter');
+    }
   }
   assert.equal(heights.size,total);
   assert.equal([...heights.values()].filter(b=>b.estimated).length,estimated);
+  if(region==='Monaco'){
+    assert.equal(visible.size,total-1);
+    assert(visible.has(1846193093073157),'contact within the shore tolerance is ambiguous');
+  }
 }
 const data=decode(bytes,x,y);
 assert.match(data.survey.source,/5zhs-2jue.*inkn-q76z/);
@@ -168,11 +178,17 @@ cityMesh(merged.buildings,span,focus,span,ground);
 assert.equal(ground.filter(b=>!b.parcel).length,677,'every measured footprint survives the mixed mesh budget');
 assert(ground.some(b=>b.parcel));
 
-class Path{moveTo(){}lineTo(){}closePath(){}}
+let crossings=[];
+class Path{
+  points=[];
+  moveTo(x,y){this.points.push([x,y])}
+  lineTo(){}closePath(){}
+}
 class Canvas{
   constructor(width){this.canvas={width}}
   getContext(){return this}
-  resetTransform(){} clearRect(){} fillRect(){} stroke(){} fill(){} setLineDash(){}
+  resetTransform(){} clearRect(){} fillRect(){} fill(){} setLineDash(){}
+  stroke(path){if(this.strokeStyle==='#eee9d9cf')crossings.push(...path.points)}
   save(){} restore(){} translate(){} scale(){}
   getImageData(x,y,w,h){return {data:new Uint8ClampedArray(w*h*4)}}
 }
@@ -189,5 +205,19 @@ Function('self','Path2D','OffscreenCanvas','decodeCity','cityMesh',source('city-
   assert.equal(counts.roads,merged.roads.length);
   assert(streets.some(s=>s.name==='PRINCE ST'));
   assert(paths.length>4*138&&mesh.length>0&&mesh.length<=65536*24&&mesh.every(Number.isFinite));
+  // Compare only the shared central junction in metres. The larger
+  // street inset may contain additional intersections at its edges.
+  const [ax,ay]=geo.tile(40.7242430,-73.9977865);
+  async function corner(width){
+    crossings=[];
+    await self.onmessage({data:{z:14,x,y,span,southSpan:span,size:512,bytes,infill,dry,
+      focus:{x:ax-x,y:ay-y},patch:true,width}});
+    assert(!message.error,message.error);
+    return crossings.map(p=>p.map(c=>Math.round((c/1024-.5)*width*100)))
+      .filter(([x,y])=>Math.hypot(x,y)<1700).sort();
+  }
+  const prince=await corner(88);
+  assert(prince.length>=8,'missing Broadway crossing');
+  assert.deepEqual(await corner(194),prince,'crossings moved when the street inset changed');
   console.log('OK — NYC survey, mixed worker, courtyard, four seams, protected originals,',counts.buildings,'buildings');
 })().catch(err=>{console.error(err);process.exitCode=1});

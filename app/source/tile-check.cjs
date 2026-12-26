@@ -65,15 +65,20 @@ const advance=()=>{const [id,fn]=jobs.entries().next().value;jobs.delete(id);fn(
 const offscreen={canvas:{width:1,height:1},drawImage(){},getImageData(){
   reads++;return {data:new Uint8Array(600*600*4).fill(reads)}
 }};
+let now=0;
+const frames=new Map();
 const elevation=Function('Image','layer','Carto','location','requestIdleCallback','cancelIdleCallback',
-  'const RAD=Math.PI/180,clamp=(x,l,h)=>Math.max(l,Math.min(h,x)),ease01=x=>Math.max(0,Math.min(1,x));\n'+
+  'performance','requestAnimationFrame','cancelAnimationFrame',
+  'const RAD=Math.PI/180,clamp=(x,l,h)=>Math.max(l,Math.min(h,x));\n'+read('flight')+'\n'+
   read('arctic')+'\n'+read('elevation')+'\nreturn elevationPatch')(
-    FakeImage,()=>offscreen,Carto,{protocol:'http:'},idle,id=>jobs.delete(id));
-let result;
-const dem=elevation({setHeight(data){uploads++;result=data}},()=>{});
-const target=(lat,lon)=>{
+    FakeImage,()=>offscreen,Carto,{protocol:'http:'},idle,id=>jobs.delete(id),
+    {now:()=>now},fn=>{frames.set(++seq,fn);return seq},id=>frames.delete(id));
+let result,weight=0;
+const renderer={setHeight(data){uploads++;result=data},setHeightBlend(w){weight=w}};
+const dem=elevation(renderer,()=>{});
+const target=(lat,lon,scale=18)=>{
   const [tx,ty]=Carto.xy(lat,lon);
-  return {adjusted:true,flight:{tx,ty,scale:18}};
+  return {adjusted:true,flight:{tx,ty,scale}};
 };
 const nepal=target(28,84),italy=target(42,12);
 function finish(){
@@ -99,19 +104,98 @@ assert.deepEqual(cell(599,599),[1,2,3,4]);
 assert.deepEqual(cell(598,599),[1,1,3,3]);
 assert.deepEqual(cell(599,598),[1,2,1,2]);
 assert.deepEqual(cell(1198,1198),[4,4,4,4]);
-assert(Math.abs(dem.sample(10,40,0)-2.5/255)<1e-10);
+// A late tile must not move the camera by the full height difference
+// in its first frame, even when the map clock is paused.
+function settle(patch,view,lon,lat,raw){
+  const coarse=.64;
+  assert.equal(patch.sample(lon,lat,coarse),coarse);
+  for(let i=0;i<12;i++){
+    assert.equal(frames.size,1);
+    const [id,fn]=frames.entries().next().value;
+    frames.delete(id);now+=30;fn();
+    const prev=weight;
+    assert(patch.update(view),'camera must follow the GPU relief in the same frame');
+    assert(weight>prev&&weight-prev<.13);
+    assert(Math.abs(patch.sample(lon,lat,coarse)-(coarse+(raw/255-coarse)*weight))<1e-10);
+    const source=patch.reliefSource();
+    assert.equal(!!source,weight===1);
+    assert(Math.abs(patch.sample(lon,lat,coarse,source)-(source?raw/255:coarse))<1e-10);
+  }
+  assert.equal(weight,1);
+  assert.equal(frames.size,0);
+}
+settle(dem,italy,10,40,2.5);
 assert.equal(started.length,requests,'landing must reuse the pending DEM');
+for(const scale of [18,15,12.001,12,11.999,12.001,15,18]){
+  dem.update(target(42,12,scale));
+  assert(Math.abs(dem.sample(10,40,0)-weight*2.5/255)<1e-10);
+  if(scale<=12.001)assert(weight<1e-6);
+  if(scale===15)assert.equal(weight,.5);
+  if(scale===18)assert.equal(weight,1);
+}
+assert.equal(uploads,1,'moving through the blend must not upload another DEM');
+assert.equal(started.length,requests);
 dem.prefetch(nepal);finish();dem.dispose();assert.equal(jobs.size,0);
 // Reversing the read order must never overwrite the neighbouring channels.
-const reversed=elevation({setHeight(data){result=data}},()=>{});
+const reversed=elevation(renderer,()=>{});
 reversed.prefetch(italy);
 for(const image of started.slice(-4).reverse()){
   image.naturalWidth=image.naturalHeight=600;
   image.onload();advance();reversed.update(italy);
 }
 assert.deepEqual(cell(599,599),[8,7,6,5]);
-assert(Math.abs(reversed.sample(10,40,0)-6.5/255)<1e-10);
+settle(reversed,italy,10,40,6.5);
 reversed.dispose();
+// Each 10° tile has a unique, repeatable height. Crossing into a new
+// window keeps the old weight in shared cells, including the 35/0 wrap.
+let value;
+offscreen.drawImage=img=>{
+  const [,x,y]=img.path.match(/height\/(\d+)\/(\d+)\.webp$/);
+  value=Number(x)*5+Number(y);
+};
+offscreen.getImageData=()=>({data:new Uint8Array(600*600*4).fill(value)});
+const pan=elevation(renderer,()=>{});
+function load(view){
+  pan.update(view);finish();
+  for(let i=0;i<4;i++)advance();
+  pan.update(view);
+}
+const east=target(42,179.9);
+load(east);
+settle(pan,east,179.9,42,179);
+const beforeWrap=started.length;
+pan.update(target(42,-179.9));
+assert.equal(started.length,beforeWrap,'the same date line window must be reused');
+const spot=()=>pan.sample(-175,42,.35);
+const beforePan=spot();
+// The whole visible strip must agree at the switch, including the two
+// peripheries outside the overlap at an oblique camera angle.
+const profile=()=>Array.from({length:121},(_,i)=>pan.sample((170+i*.25+180)%360-180,42,.35));
+pan.update(target(42,-175.1));
+const old=profile();
+load(target(42,-174.9));
+assert.equal(started.length,beforeWrap+4);
+assert.equal(weight,1);
+assert.equal(spot(),beforePan);
+profile().forEach((h,i)=>assert(Math.abs(old[i]-h)<1e-10));
+assert.equal(frames.size,0,'no second reveal over a resident ridge');
+// Keep the incoming 35/0 window pending while the camera crosses the
+// western edge of 0/1. Neither side of the resident strip may flip.
+pan.update(target(42,-179.9));
+const waiting=profile(),pending=started.length;
+pan.update(target(42,179.9));
+assert.equal(started.length,pending);
+assert.deepEqual(profile(),waiting,'a delayed western window must retain the outgoing flank');
+const edge=()=>pan.sample(-161.3,42,.35);
+pan.update(target(42,-161.3));
+const partial=edge();
+load(target(42,-161.3));
+assert(Math.abs(weight-.5)<1e-10);
+assert(Math.abs(edge()-partial)<1e-10,'retain partial coverage after a fast pan');
+load(nepal);
+assert.equal(weight,0,'a distant jump starts from the coarse surface');
+assert.equal(frames.size,1);
+pan.dispose();assert.equal(frames.size,0);
 // The GPU may filter one R32F channel or decode byte pairs. Check every
 // longitude and latitude, including the first and last column of each row.
 const bytes=Carto.textureFields().encoded,linear=Carto.textureFields(true).encoded;

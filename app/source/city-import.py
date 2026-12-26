@@ -12,6 +12,7 @@ buffer. --tile-range limits the output and SQLite staging to a z14 region.
 """
 import argparse
 import ast
+import csv
 import gzip
 import hashlib
 import json
@@ -53,6 +54,24 @@ def project(point):
         raise ValueError('Expected WGS84 longitude, latitude')
     return (round((lon + 180) * N * EXTENT / 360),
             round((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) * N * EXTENT / 2))
+
+
+def tree_pack(filename, x, y, output):
+    """Pack a filtered live-tree census. From app/source run
+    python3 -c "import runpy;runpy.run_path('city-import.py')['tree_pack']('trees.csv',4824,6159,'../terrain/city')"
+    """
+    records = set()
+    with open(filename, encoding='utf-8-sig', newline='') as source:
+        for row in csv.DictReader(source):
+            u, v = project((float(row['longitude']), float(row['latitude'])))
+            if u // EXTENT == x and v // EXTENT == y:
+                # Row-major order lets the renderer trim invisible rows.
+                records.add((v % EXTENT, u % EXTENT, min(255, max(0, int(row['tree_dbh'])))))
+    if not 0 < len(records) <= 6000:
+        raise ValueError('Expected 1 to 6000 street trees')
+    with (Path(output)/'14'/str(x)/f'{y}.trees').open('xb') as f:
+        for v, u, diameter in sorted(records):
+            f.write(struct.pack('<HHB', u, v, diameter))
 
 
 def path(points, polygon, hole):

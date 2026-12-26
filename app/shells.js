@@ -285,9 +285,6 @@ function shellVisible(batch,v,p){
   return p.visible(x,y,extent,extent,0,2.30);
 }
 
-function createChartCaps(gl,main,shaders){
-  return createShells(gl,main,null,shaders,true);
-}
 // Shared angular clearance for transparent films and aerial lights.
 // In scaled coordinates the Earth cap is the upper unit hemisphere.
 const skyClearanceGLSL=`
@@ -304,10 +301,10 @@ function setSkyClearance(gl,eyePosition,inverseRadius,v,o){
   gl.uniform2f(inverseRadius,r/f.ratio,h/f.ratio);
   gl.uniform3f(eyePosition,f.ex*r,f.ey*r,(f.z+f.D*v.s)*h);
 }
-function createShells(gl,main,preparedScene,shaders,chartOnly=false){
+function createShells(gl,main,preparedScene,shaders){
   // The vertex shader inverts screen Y. Keep the clockwise faces and
   // composite the transparent caps from the inside out in one draw.
-  const job=shaders.begin(chartOnly?'chart caps':'shells',{
+  const job=shaders.begin('shells',{
     side:THREE.BackSide,transparent:true,blending:THREE.NormalBlending,depthFunc:THREE.LessDepth
   });
   const {shader}=job;
@@ -324,10 +321,11 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
     uniform ivec3 bounds;
     uniform vec4 heights,weights;
     uniform vec4 eye;   // tilt sine & cosine, viewport dimensions
-    out vec3 N,toEye;
+    out vec3 N,site;
+    flat out vec3 observer;
     out float transmission;
     out float arc;
-    out vec3 wall;
+    out vec2 wall;
     void main(){
       mat2 rot=mat2(pose.x,pose.y,-pose.y,pose.x);
       int kind=gl_VertexID<bounds.x?0:gl_VertexID<bounds.y?1:gl_VertexID<bounds.z?2:3;
@@ -345,7 +343,10 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
       }
       vec2 px=frame.xy+frame.z*vec2(q.x,q.y*eye.x-z*eye.y);
       gl_Position=hiveClip(px,q.y*eye.y+z*eye.x,eye.zw,frame.z);
-      toEye=vec3((lens.xy-px)*lens.z,gl_Position.w);
+      // Undo the sky-clearance scaling. Keep the eye, reflected sky
+      // and the cliff aperture in the same fixed frame as the ice.
+      observer=eyePosition/inverseRadius.xxy;
+      site=vec3(position.xy*scale,z);
       transmission*=smoothstep(.08,.26,gl_Position.w);
       // The near wall of a neighbouring cell can span the chart as
       // the eye descends. Soften those panels before revealing the grid.
@@ -353,60 +354,84 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
         float distanceFromChart=skyDistance(vec3(position.xy,z));
         transmission*=mix(1.,smoothstep(1.22,2.02,distanceFromChart),frame.w);
       }
-      vec2 n=rot*(normal.xy*heights[kind]+elevation.yz)*(compression/scale);
-      N=normalize(vec3(n.x,n.y*eye.x-normal.z*eye.y,n.y*eye.y+normal.z*eye.x));
+      vec2 n=(normal.xy*heights[kind]+elevation.yz)*(compression/scale);
+      N=normalize(vec3(n,normal.z));
       arc=profile/120.;
-      wall=vec3(corner,eye.y,eye.x);
+      wall=vec2(corner,eye.y);
     }`);
   shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
-    in vec3 N,toEye;
+    uniform highp sampler3D vapor;
+    uniform vec3 weather;
+    in vec3 N,site;
+    flat in vec3 observer;
     in float transmission;
     in float arc;
-    in vec3 wall;
+    in vec2 wall;
     out vec4 color;
     void main(){
-      vec3 n=normalize(N),v=normalize(toEye);
-      // Interpolated normals can cross the eye plane within one facing
-      // triangle. Preserve a narrow glint instead of a solid white wedge.
+      vec3 n=normalize(N),v=normalize(observer-site);
       float incidence=dot(n,v);
       float mu=min(1.,abs(incidence));
       vec3 ray=2.*incidence*n-v;
-      // Grazing-angle reflection outlines the curved silhouette. Where
-      // neighbouring bubbles meet, catch a narrower glint along their
-      // actual roof edge, softened by the pixel footprint in distant views.
-      float g=1.-mu,g2=g*g;
-      float fresnel=.04+.96*g2*g2*g;
+      // Unpolarized air/glass Fresnel, IOR 1.5. Sum the internal
+      // reflections of the two faces as a single transparent sheet.
+      float cosT=sqrt(1.-.44444444*(1.-mu*mu));
+      vec2 ab=vec2(mu,1.5*mu),ba=vec2(1.5*cosT,cosT);
+      vec2 f=(ab-ba)/(ab+ba);
+      float F=.5*dot(f,f);
+      float fresnel=2.*F/(1.+F);
       float rim=1.-smoothstep(.0,.17+min(.32,fwidth(mu)),mu);
       float panel=smoothstep(1.,1.045,arc);
       float joint=1.-smoothstep(.0,.023+min(.13,1.32*fwidth(arc)),abs(arc-1.));
-      // Reconstruct the elevation of the reflected ray. Two soft bands
-      // suggest the ice cliffs and a skylight without a second scene pass.
-      // Preserve transmission through the middle even on moonless worlds.
-      float altitude=ray.z*wall.z-ray.y*wall.y;
-      float sky=smoothstep(-.48,.93,altitude-.18*ray.x);
-      float cool=clamp(.45-.51*n.y-.19*n.x,0.,1.);
       float shoulder=smoothstep(.42,.99,arc)*(1.-panel);
-      // Fold the angular spread of the normal into the reflection lobe.
-      // Stabilizes glints near the silhouette without blurring the terrain.
-      vec3 nx=dFdx(n),ny=dFdy(n);
-      float variance=min(.08,.35*(dot(nx,nx)+dot(ny,ny)));
-      float blur=min(sqrt(.0009+variance+pow(fwidth(altitude),2.)),.24);
-      float horizon=1.-smoothstep(.0,.24+blur,abs(altitude+.12));
-      float glint=(1.-smoothstep(.0,.18+blur,abs(altitude-.48+.24*ray.x)))*smoothstep(.0,.79,-ray.x);
-      vec3 tint=mix(vec3(.025,.092,.183),vec3(.28,.565,.79),sky);
-      float glow=.15*horizon+.22*glint+.14*sky*shoulder+.85*rim+.88*joint;
-      tint=mix(tint,vec3(.73,.917,1.),min(1.,glow));
-      float alpha=.044+.027*sky+.56*fresnel+.31*rim+
-                  (.074+.04*sky)*shoulder+.058*horizon+.08*glint;
-      alpha=alpha*mix(1.,.24,panel)+joint*(.51+.22*cool);
+      // Project the reflected ray through the same circular opening
+      // as the water pass, without dividing by the ray's elevation.
+      float lip=9.55*ray.z-length(site.xy*ray.z+(3.98-site.z)*ray.xy);
+      vec3 dx=dFdx(ray),dy=dFdy(ray);
+      float variance=dot(dx,dx)+dot(dy,dy);
+      float resolved=1.-smoothstep(.00035,.007,variance);
+      float width=.38+min(2.,.7*fwidth(lip));
+      float sky=smoothstep(-width,width,lip);
+      float snow=1.-smoothstep(.0,.53+width,abs(lip+.32));
+      // The broad octave of the actual cloud deck, filtered back to
+      // its mean when a small cap cannot resolve the moving clouds.
+      vec3 p=ray*vec3(.86,.86,1.92)-vec3(weather.y,0.,0.);
+      float bank=dot(textureLod(vapor,p,0.),vec4(.54,.27,.13,.06));
+      float cover=weather.x*mix(.45,smoothstep(.40,.58,bank),resolved);
+      vec3 skylight=mix(vec3(.86,.95,1.),vec3(.09,.29,.51),smoothstep(.06,.9,ray.z));
+      skylight=mix(skylight,vec3(.76,.88,.96),.85*cover);
+      // Evaluate the reflection in world space, even with the rock
+      // itself out of view. Filter detail by the reflected footprint.
+      vec3 cliffs=mix(vec3(.018,.056,.09),vec3(.13,.272,.36),smoothstep(-.8,.24,ray.z));
+      float streak=textureLod(vapor,ray*vec3(3.2,3.2,.82)+site*.045,0.).x;
+      float frost=smoothstep(.49,.74,streak)*resolved;
+      cliffs=mix(cliffs,vec3(.57,.77,.85),frost*smoothstep(-.72,.05,ray.z));
+      snow*=.6+.4*frost;
+      vec3 sun=${caveSunGLSL};
+      float beam=max(0.,dot(ray,sun));
+      skylight+=vec3(.66,.59,.46)*beam*beam*beam*beam;
+      vec3 tint=mix(cliffs,skylight,sky);
+      tint=mix(tint,vec3(.83,.94,1.),snow*.88);
+      // Widen the specular lobe with the pixel footprint while keeping
+      // its integrated energy. The cliff hides the light below its lip.
+      float delta=max(0.,1.-dot(ray,sun));
+      float spread=.0032+.125*variance;
+      float lobe=spread/(spread+delta);
+      float shine=lobe*lobe*(.0032/spread)*sky*weather.z*(1.-.65*cover);
+      float cool=clamp(.45+.54*dot(n,sun),0.,1.);
+      tint=mix(tint,vec3(.78,.932,1.),min(1.,.70*rim+.61*joint+.12*shoulder));
+      // Approximate the transfer from linear radiance to display
+      // light before the transparent pass blends onto a dark basin.
+      float alpha=.88*fresnel+.096*rim+.051*shoulder+.24*snow+.14*sky;
+      alpha=alpha*mix(1.,.24,panel)+joint*(.29+.17*cool);
       float w=min(.074,.66*fwidth(wall.x));
       float side=panel*smoothstep(.035,.46,wall.y);
       if(side>0.){
         float edge=1.-smoothstep(.002,.015+w,wall.x);
         float shoulder=1.-smoothstep(.0,.066+w,wall.x);
         float foot=smoothstep(1.70,1.98,arc);
-        float facing=smoothstep(-.83,.91,n.x-.23*n.y);
+        float facing=smoothstep(-.83,.91,dot(n,sun));
         float depth=smoothstep(1.08,1.94,arc);
         float facet=clamp(.23+.51*facing+.17*sky-.15*depth,.0,1.);
         vec3 film=mix(vec3(.016,.095,.205),vec3(.41,.736,.922),facet);
@@ -418,20 +443,27 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
       }
       // Optical path inside glass (IOR 1.5). The reinforced wall base has
       // a greater thickness. Use extinction without a costly scene copy.
-      float path=(.32+.51*side+.35*joint+.18*shoulder)*inversesqrt(1.-.44444*(1.-mu*mu));
+      float path=(.32+.51*side+.35*joint+.18*shoulder)/cosT;
       vec3 pass=exp(-path*vec3(.205,.071,.032));
       tint*=pass;
       alpha+=(1.-alpha)*(1.-pass.g)*(1.-fresnel);
+      tint=mix(tint,vec3(1.,.949,.827),min(1.,shine*2.6));
+      alpha+=(1.-alpha)*min(1.,1.62*shine);
       float coverage=min(.93,alpha)*transmission;
       if(coverage<.001)discard;
       color=vec4(tint,coverage);
     }`);
-  const {program,material}=job;
-  let frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius;
+  // Both layers use the same glass. Keep their geometry and draw order
+  // independent, but only link and look up the program once per context.
+  const uniforms={};
   shaders.afterLink(()=>{
-    [frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius]=
-      ['frame','pose','eye','bounds','heights','weights','lens','eyePosition','inverseRadius'].map(key=>gl.getUniformLocation(program,key));
+    for(const key of ['frame','pose','eye','bounds','heights','weights','lens','eyePosition','inverseRadius','weather','vapor'])
+      uniforms[key]=gl.getUniformLocation(job.program,key);
   });
+  return {chartCaps:shellLayer(gl,main,job,uniforms,null),caps:shellLayer(gl,main,job,uniforms,preparedScene)};
+}
+function shellLayer(gl,main,{program,material},uniforms,preparedScene){
+  const chartOnly=!preparedScene;
   let geometry,mesh,lastKey='';
   function upload(){
     mesh??=preparedScene?.shells??shellMesh(Hive.cells,chartOnly);
@@ -479,8 +511,11 @@ function createShells(gl,main,preparedScene,shaders,chartOnly=false){
       index.needsUpdate=true;
       lastKey=key;
     }
+    const {frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius}=uniforms;
     gl.useProgram(program);
     setSkyClearance(gl,eyePosition,inverseRadius,v,o);
+    gl.uniform1i(uniforms.vapor,12);
+    gl.uniform3f(uniforms.weather,o.clouds*.01,o.cloudShift,o.glint*.01);
     gl.uniform4f(frame,v.x,v.y,v.r,ease01((v.zoom-.30)/.31));
     gl.uniform4f(pose,p.ca,p.sa,p.opacity,p.innerRadius);
     gl.uniform3iv(bounds,mesh.bounds);gl.uniform4fv(weights,p.weights);gl.uniform4fv(heights,p.heights);

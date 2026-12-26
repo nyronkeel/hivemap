@@ -141,6 +141,8 @@ scripts=re.findall(script_pattern,pref,re.M)
 # the portable edition never has to request a script beside the HTML file.
 if 'city-data.js' not in scripts:
     scripts.insert(scripts.index('city-catalog.js'),'city-data.js')
+if 'water-data.js' not in scripts:
+    scripts.insert(scripts.index('city-catalog.js'),'water-data.js')
 if 'orloj-model.js' not in scripts:
     scripts.insert(scripts.index('orloj-tower.js'),'orloj-model.js')
 if not set(base_scripts)<=set(scripts) or scripts[-1]!='app.js':
@@ -214,6 +216,15 @@ def write_city_tiles(stream):
             helper=path.with_name(path.name[:-len(suffix)]+'.js')
             helper.write_text(f"globalThis.citySeeds??={{}};globalThis.citySeeds['{key}']='{value}';\n")
             asset(stream,'city-'+key,value)
+            # The survey is optional and separate from the vector snapshot.
+            trees=path.with_name(path.name[:-len(suffix)]+'.trees')
+            if level=='14' and trees.exists():
+                records=trees.read_bytes()
+                if not 0<len(records)<=30000 or len(records)%5:
+                    raise ValueError(f'Invalid tree survey: {key}')
+                value=base64.b64encode(records).decode('ascii')
+                trees.with_suffix('.trees.js').write_text(f"globalThis.citySeeds??={{}};globalThis.citySeeds['{key}.trees']='{value}';\n")
+                asset(stream,'city-'+key+'.trees',value)
 
 tmp=dst.with_suffix('.html.part')
 with tmp.open('w') as stream:

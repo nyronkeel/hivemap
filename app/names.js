@@ -355,34 +355,119 @@ function urbanGroup(f){
   return urbanGroup.cache={level,x:f.tx,y:f.ty,radius:radius/MODEL_RADIUS_KM,candidates,shapes};
 }
 
-// Use the former observation image slot. The same small red-channel texture
-// survives camera movement within the coverage margin, including nightfall.
+
+// Project each buffered Shortbread tile through the street camera's own
+// coordinate conversion once. Nonzero winding preserves islands even
+// where adjoining tiles repeat the same strip along a river.
+function waterPath(key,encoded){
+  const [tileX,tileY]=key.split('/').map(Number);
+  const bytes=atob(encoded),path=new Path2D();
+  let i=0,left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+  function read(){
+    let n=0;
+    for(let shift=0;shift<=28&&i<bytes.length;shift+=7){
+      const b=bytes.charCodeAt(i++);
+      n|=(b&127)<<shift;
+      if(b<128)return n>>>0;
+    }
+    throw Error('Invalid water data');
+  }
+  function delta(){const n=read();return (n>>>1)^-(n&1)}
+  while(i<bytes.length){
+    const count=read();
+    if(count<3||count>(bytes.length-i)/2)throw Error('Invalid shoreline');
+    let u=tileX*4096,v=tileY*4096;
+    for(let j=0;j<count;j++){
+      u+=delta();v+=delta();
+      const [x,y]=Carto.xy(...CityGeo.geo(u/128,v/128));
+      if(!j)path.moveTo(x,y);else path.lineTo(x,y);
+      left=Math.min(x,left);right=Math.max(x,right);
+      top=Math.min(y,top);bottom=Math.max(y,bottom);
+    }
+    path.closePath();
+  }
+  return {path,left,right,top,bottom};
+}
+
+// R holds settlement coverage, G holds fresh water. Reuse the same texture
+// unit on 16-sampler GPUs and refine its footprint without re-querying cities.
 const urbanCoverage=(()=>{
-  let paint,last,texture;
-  const frame=new Float32Array(4),size=768;
-  return function(gl,map,f,o){
-    frame[3]=0;
+  let paint,last,texture,data,request,regional,wet=false,cx,cy,radius,attempts=0;
+  const frame=new Float32Array(4),size=768,tiles=[];
+  // The destination is known before the city catalogue or the fine
+  // mosaics arrive. Only a flight near a bundled city needs the file.
+  function prefetch(x,y,margin=0){
+    if(globalThis.cityWater||request)return;
+    if(!CityGeo.samples?.some(([,,lat,lon])=>{
+      const [a,b]=Carto.xy(lat,lon);
+      return Math.hypot(x-a,y-b)<margin+180/MODEL_RADIUS_KM;
+    }))return;
+    attempts++;
+    request=atlasScript('water-data.js').then(()=>{dirty=true}).catch(error=>{
+      if(attempts<2)setTimeout(()=>{request=null;last=null;dirty=true},1500);
+      else console.warn('Regional water unavailable',error);
+    });
+  }
+  function prepareWater(group){
+    data=globalThis.cityWater;
+    if(!data)return prefetch(group.x,group.y,group.radius*1.5);
+    if(!tiles.length)for(const key of Object.keys(data)){
+      if(!data[key])continue;
+      const [u,v]=key.split('/').map(n=>(Number(n)+.5)*32);
+      const [x,y]=Carto.xy(...CityGeo.geo(u,v));
+      tiles.push({key,x,y});
+    }
+  }
+  function draw(gl,map,f,o){
+    frame[3]=0;draw.water=false;
     if(!o.districts||f.scale<32||f.scale>36000||Math.hypot(f.tx,f.ty)>.99)return frame;
     const group=urbanGroup(f);
-    if(!group?.candidates.length)return frame;
-    const span=.5/group.radius;
-    if(group!==last||map!==texture){
+    if(!group)return frame;
+    const refresh=group!==last||data!==globalThis.cityWater;
+    if(refresh){
+      prepareWater(group);
+      regional=tiles.some(t=>Math.hypot(t.x-group.x,t.y-group.y)<group.radius*1.5+85/MODEL_RADIUS_KM);
+    }
+    // Half-octaves bound shoreline blur. Outside the regional coverage
+    // retain the large settlement window even when moving at street scale.
+    if(!regional&&!group.candidates.length){last=group;return frame}
+    const level=Math.floor(2*Math.log2(f.scale))*.5;
+    const range=regional?Math.min(group.radius,Math.max(6,25000/2**level)/MODEL_RADIUS_KM):group.radius;
+    if(refresh||map!==texture||radius!==range||Math.hypot(cx-f.tx,cy-f.ty)>range*.24){
+      const step=2*range/size;
+      cx=Math.round(f.tx/step)*step;cy=Math.round(f.ty/step)*step;radius=range;
+      const span=.5/radius;
+      const visible=t=>t.right>=cx-radius&&t.left<=cx+radius&&t.bottom>=cy-radius&&t.top<=cy+radius;
       const g=paint??=layer(size,size);
       g.resetTransform();g.fillStyle='black';g.fillRect(0,0,size,size);
-      g.setTransform(size*span,0,0,size*span,size*(.5-group.x*span),size*(.5-group.y*span));
+      g.setTransform(size*span,0,0,size*span,size*(.5-cx*span),size*(.5-cy*span));
       for(const place of group.candidates){
         if(place.interior)continue;
-        g.fillStyle=place.measured?'white':'#aaa';g.fill(group.shapes.get(place.id).path);
+        g.fillStyle=place.measured?'#f00':'#a00';g.fill(group.shapes.get(place.id).path);
+      }
+      wet=false;
+      g.fillStyle='#0f0';
+      if(regional)for(const tile of tiles){
+        if(Math.hypot(cx-tile.x,cy-tile.y)>radius*1.5+85/MODEL_RADIUS_KM)continue;
+        if(tile.shape===undefined){
+          try{tile.shape=waterPath(tile.key,data[tile.key])}
+          catch(error){tile.shape=null;console.warn('Invalid water tile',tile.key,error)}
+        }
+        if(tile.shape&&visible(tile.shape)){g.fill(tile.shape.path);wet=true}
       }
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D,map);
-      if(map!==texture)gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,gl.RED,gl.UNSIGNED_BYTE,g.canvas);
-      else gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RED,gl.UNSIGNED_BYTE,g.canvas);
+      if(map!==texture)gl.texImage2D(gl.TEXTURE_2D,0,gl.RG8,gl.RG,gl.UNSIGNED_BYTE,g.canvas);
+      else gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RG,gl.UNSIGNED_BYTE,g.canvas);
       gl.generateMipmap(gl.TEXTURE_2D);
       last=group;texture=map;
     }
-    frame[0]=group.x;frame[1]=group.y;frame[2]=span;
+    if(!wet&&!group.candidates.length)return frame;
+    frame[0]=cx;frame[1]=cy;frame[2]=.5/radius;
     frame[3]=ease01((f.scale-32)/52)*(1-ease01((f.scale-23000)/13000));
+    draw.water=wet&&frame[3]>.01;
     return frame;
-  };
+  }
+  draw.prefetch=prefetch;
+  return draw;
 })();

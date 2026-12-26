@@ -23,6 +23,7 @@ function createOcean(gl,main,batch){
     ${waterGLSL}
     ${hiveSurfGLSL}
     uniform sampler2D scene,ice,grain;
+    uniform vec2 daylight;
     uniform highp sampler3D waves;
     out vec4 color;
     // Sample one drifting slab per warped cell. Keep a margin around
@@ -74,8 +75,8 @@ function createOcean(gl,main,batch){
       vec2 p=mat2(eye.x,-eye.y,eye.y,eye.x)*q;
       float reach=mix(length(hit.xy),r,smoothstep(.0,.44,eyeZ-sea.x));
       float amount=sea.z*(1.-smoothstep(8.53,9.68,reach))*smoothstep(.001,.08,toEye.z);
-      vec3 transmission=exp2(-min(3.8,path)*vec3(.21,.105,.057)*amount);
-      vec3 scattering=vec3(.012,.146,.235);
+      vec3 transmission=exp2(-min(3.8,path)*vec3(.38,.151,.072)*amount);
+      vec3 scattering=vec3(.009,.186,.265);
       vec3 base=original.rgb;
       float axial=q.y*eye.w+(above?sea.x:hit.z)*eye.z;
       float pitch=frame.z/max(.04,1.-(axial-lens.w)*frame.z*lens.z);
@@ -106,9 +107,9 @@ function createOcean(gl,main,batch){
       vec4 w=waveField(p*1.22,pitch*toEye.z/1.22,.91-.12*smoothstep(7.4,9.1,r));
       w+=waterImpact(p,footprint)*film;
       // Bright, narrow caustics on the submerged ice and dome roofs.
-      float focus=w.w*w.w+smoothstep(.16,.52,w.w)*.28;
-      vec3 caustic=vec3(.055,.24,.31)*focus*amount*exp2(-.39*path)*smoothstep(.0,.45,abs(eyeZ-sea.x));
-      base+=caustic;
+      float focus=w.w*w.w+smoothstep(.105,.4,w.w)*.34;
+      vec3 caustic=vec3(.103,.39,.45)*focus*amount*exp2(-.39*path)*smoothstep(.0,.45,abs(eyeZ-sea.x));
+      base=mix(scattering,base+caustic,transmission);
       if(film>0.){
         float t=frame.w*.014;
         // The ocean is a perspective plane. Its projected texel density
@@ -118,22 +119,26 @@ function createOcean(gl,main,batch){
         vec3 a=textureLod(waves,vec3(p*.119,t*.41),0.).rgb;
         vec3 b=textureLod(waves,vec3(p.yx*vec2(.34,.74)-a.rg*.055,t),0.).rgb;
         vec2 resolved=1.-smoothstep(vec2(.6),vec2(1.75),windSpan*vec2(.119,.74));
-        vec2 n=.72*w.xy+swell.y*((a.rg-.5)*(.28*resolved.x)+(b.gb-.5)*(.30*resolved.y));
+        // Filter short crosswind ripples separately from long swells.
+        vec2 n=.91*w.xy+swell.y*((a.rg-.5)*(.34*resolved.x)+(b.gb-.5)*(.42*resolved.y));
         float chop=textureLod(grain,p.yx*vec2(.52,1.32)+n*.025+t*.19,max(0.,log2(1.32*grainSpan))).r;
         n+=swell.y*vec2(.22,-.14)*(chop-.37);
         float edge=smoothstep(.0,.20,path);
         vec2 slope=mat2(eye.xy,-eye.y,eye.x)*n;
-        vec2 offset=pitch*min(2.,path)*.037*slope/size;
+        // Refraction bends the submerged image more at a grazing angle.
+        // Limit the near-wall footprint so waves never pull dry rock inward.
+        vec2 offset=pitch*min(2.,path)*.087*slope/size;
+        offset.y*=toEye.z;
         // Reject displacements onto dry rock and soften depth discontinuities.
         float other=textureLod(depthMap,uv+offset,0.).r;
         vec2 displaced=pixel+offset*vec2(size.x,-size.y);
         float otherZ=other<1.?hiveHit(displaced,other,frame.xyz,eye.zw).z:0.;
         float valid=smoothstep(.0,.14,sea.x-otherZ)*(1.-smoothstep(.095,.52,abs(hit.z-otherZ)));
         vec3 bent=mix(original.rgb,textureLod(scene,uv+offset,0.).rgb,valid)+caustic;
-        vec3 normal=normalize(vec3(.54*slope,1.));
+        vec3 normal=normalize(vec3(.79*slope,1.));
         float facing=clamp(dot(normal,toEye),0.,1.);
         float graze=1.-facing,g2=graze*graze;
-        float fresnel=.0204+.91*g2*g2*graze;
+        float fresnel=.0204+.9796*g2*g2*graze;
         // Intersect the reflected ray with a cylinder around the cavern.
         // A ray clearing the lip sees the sky. Reuse the scene already
         // captured for refraction, without a second geometry pass.
@@ -149,15 +154,28 @@ function createOcean(gl,main,batch){
         vec2 sampleUV=.5+.5*clip.xy/max(.04,clip.w);
         vec2 border=min(sampleUV,1.-sampleUV);
         float reflected=smoothstep(.0,.046,min(border.x,border.y))*(1.-smoothstep(3.75,4.24,z))*smoothstep(.04,.15,clip.w);
-        vec3 sky=mix(vec3(.72,.86,.95),vec3(.11,.35,.59),smoothstep(.0,.72,bounce.z));
-        vec3 reflection=mix(sky,textureLod(scene,sampleUV,0.).rgb,reflected);
+        // A broad overcast skylight reflected by the water surrounds the
+        // narrow highlight from the same world-space sun as the rock.
+        vec3 sun=${caveSunGLSL};
+        vec3 key=vec3(mat2(eye.xy,-eye.y,eye.x)*sun.xy,sun.z);
+        vec3 sky=mix(vec3(.82,.94,1.),vec3(.175,.425,.65),smoothstep(.0,.85,bounce.z));
+        float beam=max(0.,dot(key,bounce));
+        float horizon=1.-smoothstep(.02,.58,abs(bounce.z));
+        sky+=vec3(.73,.69,.58)*beam*beam*beam+.15*daylight.x*(1.-horizon);
+        vec3 reflection=mix(sky*daylight.y,textureLod(scene,sampleUV,0.).rgb,reflected);
         reflection=mix(scattering,reflection,smoothstep(-.105,.045,bounce.z));
-        vec2 source=mat2(eye.xy,-eye.y,eye.x)*vec2(-.16,.31);
-        float sun=dot(slope-source,slope-source);
-        float gleam=exp2(-.20*dot(p+vec2(3.3,3.6),p+vec2(3.3,3.6)));
-        float glint=swell.z*(.12+.41*gleam)*(exp2(-sun*14.)*.135+exp2(-sun*156.)*.38);
-        vec3 surface=mix(bent,reflection,fresnel)+glint*vec3(.88,.96,1.);
-        surface+=vec3(.016,.09,.11)*exp2(-path*3.);
+        // Broaden the microfacet lobe where capillaries are subpixel.
+        vec3 halfVector=normalize(key+toEye);
+        float nh=clamp(dot(normal,halfVector),0.,1.);
+        float rough=.003+.023*smoothstep(.018,.093,footprint);
+        float den=1.-nh*nh*(1.-rough);
+        float glint=smoothstep(.0,.32,9.55-length(p+sun.xy*((3.98-sea.x)/sun.z)))*swell.z*(1.-.73*daylight.x)*rough/max(.000001,den*den)*.008;
+        // Apply absorption to the transmitted light only. The reflected
+        // cliff and sky stay luminous even over deeper parts of the basin.
+        vec3 deep=mix(scattering,bent,transmission);
+        vec3 surface=sqrt(mix(deep*deep,reflection*reflection,fresnel)+glint*vec3(1.,.945,.84)*daylight.y);
+        surface+=vec3(.014,.095,.105)*exp2(-path*3.);
+        surface+=vec3(.011,.051,.056)*swell.y*max(0.,dot(normal.xy,key.xy));
         float crest=smoothstep(.27,.65,w.w+.60*(chop-.42));
         float foam=w.z*(.23+.46*chop)+swell.w*swell.y*.54*crest;
         surface=mix(surface,vec3(.79,.93,.97),min(.83,foam));
@@ -177,8 +195,14 @@ function createOcean(gl,main,batch){
           float crack=smoothstep(.69,.94,ridge)*smoothstep(.2,.48,1.-vein);
           float rim=1.-smoothstep(.0,.046+aa,field);
           float firn=smoothstep(.13,.96,.78*vein+.39*ridge+.08*chop);
-          vec3 frost=mix(vec3(.34,.58,.72),vec3(.91,.966,.985),firn);
-          frost-=vec3(.27,.17,.10)*(rim+.79*crack);
+          // Cold, waterlogged perimeter with a granular cap. The
+          // rim casts a broad shadow over the up-sun side of the ice.
+          float openSky=1.-smoothstep(6.7,9.3,dot(p,sun.xy)/length(sun.xy));
+          float crust=smoothstep(-aa,.085+aa,field);
+          vec3 frost=mix(vec3(.18,.39,.51),vec3(.80,.89,.92),firn*(.52+.48*crust));
+          frost*=mix(vec3(.55,.69,.82),vec3(.98,1.,1.),openSky)*(.73+.63*(ridge-.11));
+          frost+=vec3(.06,.10,.12)*smoothstep(.38,.82,chop)*crust;
+          frost=max(vec3(.04,.18,.27),frost-vec3(.23,.18,.14)*(rim+.79*crack));
           surface=mix(surface,vec3(.085,.51,.63),keel*.46);
           // Break against the moving ice margin, never across its top.
           if(field>-.17&&field<aa&&swell.w*swell.y>0.){
@@ -187,19 +211,18 @@ function createOcean(gl,main,batch){
           }
           surface=mix(surface,frost,cover);
           wallFoam*=1.-cover;
-          transmission=mix(transmission,vec3(1.),cover*film*amount*edge);
         }
         base=mix(base,surface,film*amount*edge);
         base=mix(base,vec3(.78,.93,.97),wallFoam*film*amount);
       }
-      color.rgb=mix(scattering,base,transmission);
+      color.rgb=base;
     }`);
   let target,depth,colour,width=0,height=0,unavailable=false;
   const bind=(slot,texture)=>{gl.activeTexture(gl.TEXTURE0+slot);gl.bindTexture(gl.TEXTURE_2D,texture)};
   batch.afterLink(()=>{
     gl.useProgram(sea.program);
     sea.u={};
-    for(const key of ['frame','eye','size','sea','swell','waterTap','lens'])
+    for(const key of ['frame','eye','size','sea','swell','waterTap','lens','daylight'])
       sea.u[key]=gl.getUniformLocation(sea.program,key);
     for(const [key,unit] of Object.entries({scene:0,ice:6,grain:14,waves:12,depthMap:13}))
       gl.uniform1i(gl.getUniformLocation(sea.program,key),unit);
@@ -238,6 +261,7 @@ function createOcean(gl,main,batch){
     gl.useProgram(sea.program);
     gl.uniform4f(u.frame,v.x,v.y,v.r,o.waveTime);
     gl.uniform4fv(u.lens,Hive.lens(v));
+    gl.uniform2f(u.daylight,o.clouds*.01,o.brightness*.01);
     setWater(gl,u.swell,o);
     setWaterTap(gl,u.waterTap,o,'ocean');
     gl.uniform4f(u.eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
@@ -246,7 +270,7 @@ function createOcean(gl,main,batch){
     renderMapPass(gl,sea.program);
     bind(0,day);gl.useProgram(main);
   }
-  return {begin,finish,release:discardTarget};
+  return {begin,finish,release:discardTarget,get framebuffer(){return target}};
 }
 
 function flatOcean(ctx,v,o,ripples){

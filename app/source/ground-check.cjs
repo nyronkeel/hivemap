@@ -7,18 +7,155 @@ const lib=Function('Carto',[read('scene'),read('flight'),read('cities'),read('su
   const o={terrain:105},gpu=true,tiled=()=>true;
   heightAt=(x,y)=>.45+.23*Math.sin(x*114)*Math.cos(y*112);
   let innerWidth,innerHeight;
-  return {screenToDisk,projectXY,terrainCamera,terrainCeilings,coastFrame,make(w,h,c,r){
+  return {screenToDisk,projectXY,terrainCamera,terrainCeilings,centralFootprint,innerFlight,coastFrame,setTerrainMarch,terrainRaySteps,make(w,h,c,r){
     innerWidth=w;innerHeight=h;
     const a=RAD*c.tilt;
     const v=viewFrame(c,w*.42,r,w/2,h/2,Math.sin(a),Math.cos(a));
     v.r*=r;return v;
   }};
 `)(Carto);
+// The sample lattice must not jump past a narrow ridge when the camera
+// starts or stops moving. Cover the entire 1,300 km terrain range, well
+// beyond the grazing-ray fog cut-off at 160 km.
+for(const quality of [.7,1,1.4]){
+  let probes;
+  for(const moving of [false,true]){
+    const gl={uniform3f(slot,stride,growth,tolerance){
+      assert.equal(tolerance,moving?.33:.10);
+      const distances=[];
+      let t=0;
+      for(let i=0;i<lib.terrainRaySteps;i++){
+        t+=stride;
+        distances.push(t);
+        stride*=growth;
+      }
+      assert(t>=.065);
+      if(probes)assert.deepEqual(distances,probes);
+      probes=distances;
+    }};
+    lib.setTerrainMarch(gl,null,quality,moving);
+    assert(probes);
+  }
+}
+// Match the float operations in rayGap. The early result need not have
+// the same magnitude, but a zero is a distinct hit on the sea plane.
+function testRaySign(){
+  const f=Math.fround;
+  const mix=(a,b,w)=>f(f(a*f(1-w))+f(b*w));
+  const ripples=[-.48*13.14,-2,0,3,.52*13.14].map(f);
+  let positive=0,negative=0,zeros=0,ambiguous=0;
+  function check(w,gap,alt,drop,rise,strength,eye,sample){
+    const level=f(alt+drop);
+    const displaced=f(rise+f(strength*f(sample-eye)));
+    const exact=mix(gap,f(level-displaced),w);
+    const centre=mix(gap,f(f(level-rise)+f(strength*eye)),w);
+    const radius=f(f(f(6.84)*strength)*w);
+    const pad=f(f(.000004)*f(Math.abs(gap)+Math.abs(alt)));
+    const bound=f(f(radius+f(.01))+pad);
+    const skip=w>0&&strength>0&&Math.abs(centre)>bound;
+    if(exact===0){
+      zeros++;
+      assert(!skip,'an exact hit must evaluate the ripple');
+    }else if(skip){
+      assert.equal(Math.sign(centre),Math.sign(exact));
+      if(exact>0)positive++;else negative++;
+    }else if(w>0&&strength>0)ambiguous++;
+  }
+  for(const w of [0,1e-6,.08,.5,.92,.999999,1].map(f)){
+    // Both local and blended exact hits, including negative slopes.
+    check(w,0,100,-120,-20,2,-2,-2);
+    check(w,0,100,-120,-30,2,-2,3);
+    check(w,-50,100,-70,-20,2,3,3);
+    for(const strength of [0,.001,.74,3.74].map(f))for(const eye of ripples)for(const sample of ripples){
+      for(const [alt,drop,rise] of [[1.8,-1.7,-.1],[145,-155,40],[1850,-1490,350],[64000,80,-125]]){
+        // Bracket cancellation between terrain and the local plane on
+        // both sides of the possible ripple displacement.
+        const centre=alt+drop-rise+strength*eye;
+        const cancel=w<1?-w*centre/(1-w):0;
+        for(const gap of [-22000,0,22000,cancel,cancel-6.84*strength,cancel+6.84*strength])
+          check(w,f(gap),f(alt),f(drop),f(rise),strength,eye,sample);
+      }
+    }
+  }
+  assert(positive&&negative&&zeros&&ambiguous);
+}
+testRaySign();
+function testCentralFootprint(){
+  const F=Math.fround;
+  // Bracket the last safe target for a ray fired radially outward.
+  // Cover the minimum ray length, the 9D cap, the
+  // tilted eye offset and a nadir view with no horizontal offset.
+  for(const [D,c,limit] of [[.0001,1,.7609],[.03,.8,.532],[.072,0,.178]]){
+    for(let i=0;i<16;i++){
+      const a=i*Math.PI/8,x=Math.sin(a),y=Math.cos(a);
+      const view=r=>({a,c,flight:{tx:r*x,ty:r*y,D}});
+      const v=view(limit-.00001);
+      assert(lib.centralFootprint(v),'safe chart should not require the rim');
+      assert(!lib.centralFootprint(view(limit+.00001)),'keep the float safety margin');
+      // Reconstruct the vertex shader eye and the envelope of possible
+      // hits in float precision. The rim starts warping at .835 radii.
+      const f=v.flight,reach=F(Math.max(F(.065),F(F(D)*9)));
+      const offset=F(F(c)*F(D));
+      const ex=F(F(f.tx)+F(F(Math.sin(F(a)))*offset));
+      const ey=F(F(f.ty)+F(F(Math.cos(F(a)))*offset));
+      for(let j=0;j<16;j++){
+        const angle=j*Math.PI/8;
+        const u=F(ex+F(reach*F(Math.sin(angle))));
+        const w=F(ey+F(reach*F(Math.cos(angle))));
+        assert(Math.hypot(u,w)<.835,'chart-only ray can reach the warped rim');
+      }
+    }
+  }
+  assert(!lib.centralFootprint({a:0,c:1,flight:{tx:0,ty:0,D:.09}}),
+    'a distant grazing view can leave the chart even when targeting the pole');
+}
+testCentralFootprint();
+function testInnerFlight(){
+  const w=392,h=800,R=w*12;
+  for(const ratio of [Carto.OUTER_RATIO,1]){
+    function view(tx,ty,tilt){
+      const v=lib.make(w,h,{tx,ty,yaw:0,tilt,zoom:R/(w*.42*ratio)},ratio);
+      v.flight.z=0;
+      return v;
+    }
+    // At nadir the sea plane has a known CSS radius R. Put exactly one
+    // off-axis corner just inside or outside the chart, in each quadrant.
+    for(const dpr of [.75,2])for(const sx of [-1,1])for(const sy of [-1,1]){
+      const canvas={width:w*dpr,height:h*dpr},x0=w*.37,y0=h*.42;
+      const dx=((sx>0?w:0)-x0)/R,dy=((sy>0?h:0)-y0)/R;
+      for(const edge of [.8259,.8261]){
+        const v=view(sx*edge*Math.SQRT1_2-dx,sy*edge*Math.SQRT1_2-dy,90);
+        Object.assign(v.flight,{x0,y0});
+        v.r*=dpr/ratio;
+        assert(!lib.centralFootprint(v),'the ray cap alone reaches the rim');
+        assert.equal(lib.innerFlight(v,canvas),edge<.826,
+          `off-axis corner ${sx},${sy} at ${edge}, DPR ${dpr}, ratio ${ratio}`);
+      }
+    }
+    const canvas={width:w,height:h};
+    const inward=view(0,.72,40);
+    // All four sea hits are safe, yet the elevated eye is outside. A
+    // nearer ridge can still intercept the ray before it enters the chart.
+    for(const x of [0,w])for(const y of [0,h])
+      assert(Math.hypot(...lib.screenToDisk(inward,x,y,false,0))<.826);
+    inward.r/=ratio;
+    assert(!lib.innerFlight(inward,canvas),'the eye must also be inside');
+    const low=view(0,0,4);
+    low.r/=ratio;
+    assert(!lib.innerFlight(low,canvas),'sky-facing corners have no sea hit');
+    const safe=view(0,0,60);
+    safe.r/=ratio;
+    assert(lib.innerFlight(safe,canvas),'a downward view can use the inland pass');
+    for(const patch of [{street:{}},{blend:0},{z:-.001}])
+      assert(!lib.innerFlight({...safe,flight:{...safe.flight,...patch}},canvas));
+  }
+}
+testInnerFlight();
 function testTerrainCeilings(){
   const {terrainCeilings}=lib,TAU=2*Math.PI,metres=20000000,F=Math.fround;
   // Synthetic DEM with a single narrow peak at a time. Use the same byte at
   // all four overlapping 2x2 footprints, including the two 600-cell seams.
-  const bytes=new Uint8Array(1200*1200*4),out=new Float32Array(3),atlas={atlas:true};
+  const bytes=new Uint8Array(1200*1200*4),out=new Float32Array(4),atlas={atlas:true};
   function peak(x,y,h){
     const i=4*(1200*y+x);
     bytes[i]=bytes[i-3]=bytes[i-4798]=bytes[i-4801]=h;
@@ -27,7 +164,7 @@ function testTerrainCeilings(){
     const [ex,ey]=Carto.xy(lat,lon),a=2.24,c=.99998,D=.003;
     const view={a,c,flight:{ex,ey,tx:ex-Math.sin(a)*c*D,ty:ey-Math.cos(a)*c*D,
       D,alt:740/metres,scale:350,gain:.00104}};
-    const win=new Float32Array([(Math.round(18+lon/10)-1)/36,(Math.round(9-lat/10)-1)/18,1]);
+    const win=new Float32Array([(Math.round(18+lon/10)-1)/36,(Math.round(9-lat/10)-1)/18,1,1]);
     return {view,win};
   }
   // Round the shader eye and interpolate the two independently quantized
@@ -44,7 +181,12 @@ function testTerrainCeilings(){
   }
   for(const [lat,lon] of [[46,8],[40,10],[72,179.999],[72,-179.999],[27,0],[55,-160]]){
     const {view,win}=fixture(lat,lon);
-    for(const [band,radius] of [1000,3000,8000].entries()){
+    const radii=[1000,3000,8000];
+    if(lat===40||lat===46){
+      view.flight.alt=14/metres;
+      radii.push(48000);
+    }
+    for(const [band,radius] of radii.entries()){
       for(let i=0;i<16;i++){
         const [x,y]=probe(view,win,radius-.01,i*TAU/16);
         for(let dx=0;dx<2;dx++)for(let dy=0;dy<2;dy++){
@@ -64,12 +206,27 @@ function testTerrainCeilings(){
   peak(600,600,15);
   terrainCeilings(out,bytes,win,view,atlas);
   assert(out[2]>15/255&&out[2]<16/255,'previous peak retained after DEM update');
-  function disabled(data,window,v=view,o=atlas){
+  // A stale peak must never shorten the search after a window change.
+  const cache={};
+  terrainCeilings(out,bytes,win,view,atlas,null,cache);
+  assert(out[3]>15/255&&out[3]<16/255);
+  const old=out[3];
+  terrainCeilings(out,bytes,win,view,atlas,null,cache);
+  assert.equal(out[3],old);
+  const copy=bytes.slice();
+  copy[4*(1200*600+629)]=238;
+  terrainCeilings(out,copy,win,view,atlas,null,cache);
+  assert(out[3]>=238/255&&out[2]===old);
+  terrainCeilings(out,copy,win,view,atlas,[.35,0],cache);
+  assert(out[2]>0&&out[3]===0,'edge only disables the far band');
+  function disabled(data,window,v=view,o=atlas,shift){
     out.fill(1);
-    terrainCeilings(out,data,window,v,o);
-    assert.deepEqual([...out],[0,0,0],'must clear all stale bounds');
+    terrainCeilings(out,data,window,v,o,shift);
+    assert.deepEqual([...out],[0,0,0,0],'must clear all stale bounds');
   }
   disabled(null,win);
+  for(const shift of [[.5,0],[-.5,0],[0,.5],[0,-.5]])disabled(bytes,win,view,atlas,shift);
+  disabled(bytes,[win[0],win[1],1,.999]); // coarse terrain can still exceed this DEM
   disabled(bytes,win,view,{atlas:false});
   disabled(bytes,fixture(40,60).win);
   disabled(bytes,[.527,.222,1]); // eye inside coarse/fine transition
@@ -77,11 +234,11 @@ function testTerrainCeilings(){
     const off=fixture(lat,10);
     disabled(bytes,off.win,off.view);
   }
-  for(const change of [{scale:31},{gain:0},{alt:99/metres}]){
+  for(const change of [{scale:31},{gain:0}]){
     disabled(bytes,win,{...view,flight:{...view.flight,...change}});
   }
   disabled(new Uint8Array(64),win);
-  console.log('OK — 1152 peak placements, wrapped longitude, seams, quantized latitude, DEM replacement and fallback');
+  console.log('OK — 1280 peak placements, wrapped longitude, seams, quantized latitude, DEM replacement and fallback');
 }
 testTerrainCeilings();
 // The shoreline at a plant root must remain anchored while the observer
@@ -161,6 +318,50 @@ for(const name of ['ground','ground-shape']){
   const helper='terrain/base/'+name;
   if(fs.existsSync(root+helper+'.js'))assert(read(helper).includes(data.toString('base64')));
 }
+// Reuse a single pair across resolution changes. Neither an allocation
+// failure nor an interrupted idle release may steal another pass's target.
+function testAirTarget(march){
+  const bindings=[],textures=new Set(),buffers=new Set(),pending=new Set(),ocean={};
+  let unit,frame,allocations=0,valid=true;
+  const gl={
+    drawingBufferWidth:753,drawingBufferHeight:413,TEXTURE0:0,FRAMEBUFFER_COMPLETE:1,
+    activeTexture:i=>unit=i,bindTexture:(_,tex)=>bindings[unit]=tex,
+    createTexture(){const tex={};textures.add(tex);return tex},
+    deleteTexture(tex){assert(textures.delete(tex))},
+    createFramebuffer(){allocations++;const fb={};buffers.add(fb);return fb},
+    bindFramebuffer:(_,next)=>frame=next,deleteFramebuffer(fb){assert(buffers.delete(fb))},
+    texParameteri(){},texStorage2D(){},framebufferTexture2D(){},drawBuffers(){},
+    checkFramebufferStatus:()=>Number(valid||march&&buffers.size===1)
+  };
+  const make=Function('setTimeout','clearTimeout',read('surface')+';return airTarget')(
+    fn=>{pending.add(fn);return fn},fn=>pending.delete(fn));
+  const target=make(gl,march);
+  assert(target.prepare('urban',ocean));assert.equal(frame,ocean);
+  assert.equal(target.bytes,768*448*(march?16:12));
+  assert.equal(bindings[3],'urban');
+  let hit;
+  if(march){
+    target.trace();hit=frame;
+    assert(buffers.has(hit));
+    target.sample();assert(textures.has(bindings[16]));
+  }
+  target.begin();assert(buffers.has(frame)&&frame!==hit);
+  target.read(ocean);assert.equal(frame,ocean);
+  assert(textures.has(bindings[3])&&textures.has(bindings[8])&&bindings[3]!==bindings[8]);
+  if(march)assert(bindings[16]!==bindings[3]&&bindings[16]!==bindings[8]);
+  target.end('urban','atlas');
+  assert.equal(bindings[3],'urban');assert.equal(bindings[8],'atlas');
+  target.idle();target.idle();assert.equal(pending.size,1);
+  gl.drawingBufferWidth=677;
+  assert(target.prepare('urban',ocean));assert.equal(pending.size,0);assert.equal(allocations,march?2:1);
+  gl.drawingBufferWidth=900;valid=false;
+  assert(!target.prepare('urban',ocean));assert.equal(frame,ocean);
+  assert.equal(target.bytes,0);assert.equal(textures.size,0);assert.equal(buffers.size,0);
+  valid=true;assert(target.prepare('urban',null));assert.equal(frame,null);
+  target.idle();pending.forEach(fn=>fn());
+  assert.equal(target.bytes,0);assert.equal(textures.size,0);assert.equal(buffers.size,0);
+}
+testAirTarget(false);testAirTarget(true);
 async function testCache(width,surfacePrefix=''){
   const tasks=new Set(),pending=[],textures=new Set(),bindings=[];
   let closed=0,unit,now=0;

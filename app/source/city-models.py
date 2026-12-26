@@ -1,17 +1,9 @@
-"""Bake Hive Map's original rooftop, hatch spoiler and street light meshes.
-
-Blender 4.5 LTS, built-in glTF 2.0 exporter. Check from the repository root:
-blender -b --factory-startup -t 1 --python-exit-code 1 -P app/source/city-models.py
-Append ' -- --write' to refresh only the marked literals. No runtime glTF loader.
-"""
+"""Pack the rooftop, hatch spoiler and street light meshes using Python 3."""
 
 import json
 from pathlib import Path
-import struct
-import sys
-import tempfile
 
-import bpy
+from model_geometry import export_obj, options, triangles
 
 
 class Part:
@@ -35,21 +27,20 @@ class Part:
                 self.face(material, (previous[i-1], previous[i], ids[i], ids[i-1]))
         return ids
 
-    def build(self, name):
-        mesh = bpy.data.meshes.new(name)
-        mesh.from_pydata([tuple(v / 1000 for v in p) for p in self.points], [], self.faces)
-        if mesh.validate():
-            raise ValueError(f"{name}: invalid mesh")
-        names = sorted(set(self.materials))
-        for value in names:
-            key = f"finish_{value}"
-            mesh.materials.append(bpy.data.materials.get(key) or bpy.data.materials.new(key))
-        for face, value in zip(mesh.polygons, self.materials, strict=True):
-            face.material_index = names.index(value)
-        mesh.update()
-        obj = bpy.data.objects.new(name, mesh)
-        bpy.context.scene.collection.objects.link(obj)
-        obj.select_set(True)
+    def build(self):
+        # Preserve material order and share points across material seams.
+        coords, faces = {}, []
+        for finish in sorted(set(self.materials)):
+            batch = [f for f, m in zip(self.faces, self.materials, strict=True) if m == finish]
+            ids = {i: coords.setdefault(self.points[i], len(coords))
+                   for i in sorted({i for face in batch for i in face})}
+            for face in batch:
+                for a, b, c in triangles(face):
+                    tri = ids[a], ids[b], ids[c]
+                    if len(set(tri)) != 3:
+                        raise ValueError("Collapsed city mesh triangle")
+                    faces.append([*tri, finish])
+        return list(coords), faces
 
 
 def penthouse():
@@ -88,7 +79,15 @@ def luminaire():
     edge = part.ring(rim(218, -1544, -731, 6620))
     for i in range(8):
         middle = {1: [left, right], 5: [back, far]}.get(i, [])
-        part.face(7, [glass[i-1], *middle, glass[i], edge[i], edge[i-1]])
+        a, b, c, d = glass[i-1], glass[i], edge[i], edge[i-1]
+        if middle:
+            # The spine splits a straight edge. Keep both seam vertices
+            # without a zero-area triangle along the glass.
+            p, q = middle
+            for tri in [(d, a, p), (q, b, c), (d, p, q), (q, c, d)]:
+                part.face(7, tri)
+        else:
+            part.face(7, [a, b, c, d])
     part.face(7, part.ring(rim(126, -1465, -770, 6740), edge, 7))
     return part
 
@@ -114,58 +113,16 @@ def spoiler():
     return part
 
 
-def unpack(path):
-    """Read the actual triangulated GLB. Strip per-material vertex duplicates."""
-    data = path.read_bytes()
-    magic, version, length, size, kind = struct.unpack_from("<4sIII4s", data)
-    assert (magic, version, length, kind) == (b"glTF", 2, len(data), b"JSON")
-    doc = json.loads(data[20:20+size])
-    assert data[24+size:28+size] == b"BIN\0"
-    binary = memoryview(data)[28+size:]
-
-    def read(index, vector=False):
-        a = doc["accessors"][index]
-        view = doc["bufferViews"][a["bufferView"]]
-        fmt = struct.Struct("<3f" if vector else {5121: "<B", 5123: "<H", 5125: "<I"}[a["componentType"]])
-        start = view.get("byteOffset", 0) + a.get("byteOffset", 0)
-        step = view.get("byteStride", fmt.size)
-        return (fmt.unpack_from(binary, start+i*step) for i in range(a["count"]))
-
-    for mesh in doc["meshes"]:
-        coords, triangles = {}, []
-        for p in mesh["primitives"]:
-            assert p.get("mode", 4) == 4
-            finish = json.loads(doc["materials"][p["material"]]["name"].removeprefix("finish_"))
-            indices = []
-            for xyz in read(p["attributes"]["POSITION"], True):
-                point = tuple(round(v*1000) for v in xyz)
-                indices.append(coords.setdefault(point, len(coords)))
-            values = [indices[i] for i, in read(p["indices"])]
-            for i in range(0, len(values), 3):
-                tri = values[i:i+3]
-                assert len(set(tri)) == 3
-                triangles.append([*tri, finish])
-        yield mesh["name"], list(coords), triangles
-
-
-def bake(directory):
-    bpy.ops.object.select_all(action="DESELECT")
-    penthouse().build("penthouse")
-    luminaire().build("luminaire")
-    spoiler().build("spoiler")
-    path = Path(directory) / "parts.glb"
-    bpy.ops.export_scene.gltf(
-        filepath=str(path), export_format="GLB", use_selection=True,
-        export_yup=False, export_normals=False, export_texcoords=False)
-    return {name: [v, f] for name, v, f in unpack(path)}
-
-
 def main():
     app = Path(__file__).resolve().parents[1]
-    write = sys.argv[-2:] == ["--", "--write"]
+    args = options(__doc__)
     files = {"city-mesh.js": ["penthouse"], "street-props.js": ["luminaire", "spoiler"]}
-    with tempfile.TemporaryDirectory() as directory:
-        parts = bake(directory)
+    parts = {make.__name__: make().build() for make in (penthouse, luminaire, spoiler)}
+    if args.obj:
+        for name, (vertices, faces) in parts.items():
+            metres = ((x/1000, y/1000, z/1000) for x, y, z in vertices)
+            export_obj(args.obj, name, metres, (tri[:3] for tri in faces))
+        return
     for filename, names in files.items():
         path = app / filename
         source = result = path.read_text(encoding="utf-8")
@@ -180,8 +137,8 @@ def main():
             result = left + start + literal + end + right
             print(f"{name}: {len(vertices)} vertices, {len(faces)} triangles, {len(literal)} bytes")
         if result != source:
-            if not write:
-                raise ValueError(f"{filename}: regenerate with -- --write")
+            if not args.write:
+                raise ValueError(f"{filename}: regenerate with --write")
             path.write_text(result, encoding="utf-8")
 
 

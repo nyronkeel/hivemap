@@ -100,6 +100,9 @@ function groundFrame(gl,frameLoc,detailLoc,fields,f){
   const phase=x=>x*radius-Math.round(x*radius/4096)*4096;
   let sx=0,sy=0;
   const proximity=ease01((Math.log2(f.scale)-8.5)/2.3);
+  gl.uniform4f(frameLoc,phase(f.ex),phase(f.ey),f.alt*radius,proximity);
+  // The atmosphere reuses the camera height but never needs the slope.
+  if(detailLoc==null)return;
   if(proximity&&f.gain){
     const d=250/radius;
     sx=(heightAt(f.ex+d,f.ey)-heightAt(f.ex-d,f.ey))*f.gain/(2*d);
@@ -107,7 +110,6 @@ function groundFrame(gl,frameLoc,detailLoc,fields,f){
     // Ease exaggerated cliffs into a walkable ledge immediately at the eye.
     const k=1/Math.sqrt(1+14*(sx*sx+sy*sy));sx*=k;sy*=k;
   }
-  gl.uniform4f(frameLoc,phase(f.ex),phase(f.ey),f.alt*radius,proximity);
   gl.uniform4f(detailLoc,sx,sy,fields[0].amount,fields[1].amount);
 }
 
@@ -140,6 +142,7 @@ const groundHeightGLSL=`
 const groundGLSL=`
   const float METRES=20000000.;
   uniform vec4 groundFrame, groundDetail;
+  #if !defined(AIR_RESOLVE) && !defined(SURVEY_PASS)
   ${groundHeightGLSL}
   float rayGap(vec3 ro,vec3 rd,float t,float ripple,float strength){
     float metres=t*METRES;
@@ -152,10 +155,21 @@ const groundGLSL=`
     if(w<=0.)return gap;
     vec2 offset=rd.xy*metres;
     float rise=dot(groundDetail.xy,offset);
-    if(strength>0.)rise+=strength*(groundRipple(groundFrame.xy+offset)-ripple);
+    if(strength>0.){
+      // The march uses only the sign and exact zeros. With normalized
+      // samples, |groundRipple| <= .52 * (11 + 1.9 + .24) = 6.8328 m.
+      // Include the eye ripple in the centre and bound only the unknown
+      // contribution. Pad for highp rounding, including near cancellation.
+      float centre=mix(gap,groundFrame.z+rd.z*metres-rise+strength*ripple,w);
+      float bound=6.84*strength*w+.01+.000004*(abs(gap)+abs(groundFrame.z));
+      if(abs(centre)>bound)return centre;
+      rise+=strength*(groundRipple(groundFrame.xy+offset)-ripple);
+    }
     return mix(gap,groundFrame.z+rd.z*metres-rise,w);
   }
+  #endif
 
+  #ifdef GROUND_PASS
   vec2 swatchUV(vec2 uv,vec2 cell,float mip){
     float gutter=.5*exp2(ceil(mip))/float(textureSize(hiveMap,0).x/2);
     return .5*(cell+clamp(fract(uv),gutter,1.-gutter));
@@ -270,6 +284,11 @@ const groundGLSL=`
       d=mix(d,shore.x,shore.y);
       surf=breakers(p,pixel,d,uphill,cover,land);
     }
+    // The local pass uses the same projected channel mask as the flight.
+    // Share its coverage with waves, highlights and the land compositor.
+    vec2 district=districtMask(xy,METRES/pixel);
+    float river=district.g*land;
+    land-=river;
     vec3 result=vec3(0.);
     if(land<1.){
       float shoal=max(.89*surf.x,smoothstep(.14,.46,waterBase.g-waterBase.r));
@@ -284,6 +303,7 @@ const groundGLSL=`
       float waterPixel=metres*max(.001,-rd.z)*max(drop,span)/(drop*drop);
       float offsetM;
       vec3 sea=mix(waterBase,vec3(.036,.16,.27),shore.y*(1.-blue));
+      sea=mix(sea,riverTint,river);
       result=closeWater(sea,p,metres,max(.0001,waterPixel),rd,light,shoal,offsetM);
       metres+=offsetM*(1.-land);
     }
@@ -349,7 +369,7 @@ const groundGLSL=`
       soil*=clamp(.97+(.21*macro+.26*rock+.13*grain)*(1.-.85*max(sand,snow)),.65,1.26);
       soil=mix(soil,base*(.68+.54*max(0.,dot(light,hill))),(.37-.21*cold*mineral)*smoothstep(80.,2900.,metres)*dryPlate);
       soil=regionalDetail(soil,xy,METRES/pixel,relief,snow,sand);
-      soil=settlement(soil,xy,METRES/pixel,1.-surf.y,rd.xy*metres);
+      soil=settlement(soil,xy,METRES/pixel,district.r*(1.-surf.y),rd.xy*metres);
       float wet=sat(surf.x*(surf.y+surf.z));
       soil*=1.-.44*wet;
       float sheen=1.-sat(dot(-rd,hill));
@@ -374,4 +394,5 @@ const groundGLSL=`
     if(day==1.)return result*material.z;
     return mix(nightSurface(result,n),result,day)*material.z;
   }
+  #endif
 `;

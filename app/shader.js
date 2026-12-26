@@ -119,8 +119,9 @@ function releaseMapProgram(gl,program){
   materials.delete(program);
 }
 
-// Submit every material before waiting for a link. In particular, do not
-// block on uniform lookups while other programs or images are still loading.
+// Submit materials before querying uniforms. A checkpoint waits for work
+// already submitted, but defers all initializers until the batch is ready.
+// Failed links release the whole batch, including previous groups.
 function createShaderBatch(gl){
   const {renderer,scene,camera,mesh,triangle,materials}=mapEngines.get(gl);
   const parallel=gl.getExtension('KHR_parallel_shader_compile');
@@ -156,12 +157,14 @@ function createShaderBatch(gl){
     }
     return job;
   }
-  async function link(){
+  let linked=0;
+  async function link(final=true){
     try{
       gl.flush();
       const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       await pause(0);
-      for(const {name,program} of jobs){
+      for(;linked<jobs.length;linked++){
+        const {name,program}=jobs[linked];
         while(parallel&&!gl.getProgramParameter(program,parallel.COMPLETION_STATUS_KHR)){
           if(gl.isContextLost())throw Error('WebGL context lost during linking');
           await pause(12);
@@ -171,17 +174,17 @@ function createShaderBatch(gl){
           throw Error(name+' '+(logs.filter(Boolean).join('\n')||'WebGL linking failed'));
         }
       }
-      for(const init of initializers)init();
+      if(final)for(const init of initializers)init();
     }catch(error){
       for(const job of jobs)releaseMapProgram(gl,job.program);
       throw error;
     }finally{
-      jobs.length=initializers.length=0;
+      if(final)jobs.length=initializers.length=0;
     }
   }
   function afterLink(init){
     if(promise)throw Error('Shader batch already submitted');
     initializers.push(init);
   }
-  return {begin,afterLink,ready:()=>promise??=link()};
+  return {begin,afterLink,checkpoint:()=>link(false),ready:()=>promise??=link()};
 }

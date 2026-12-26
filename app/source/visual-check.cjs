@@ -20,6 +20,25 @@ let check=Function('assert','Astronomy','Carto',code+`
   assert(mapAnchor(view,30,-8));assert.equal(mapAnchor(view,60,10),null);
 `)
 check(assert,require('../vendor/astronomy.js'),require('../projection.js'))
+// Toolbar credits can move the clock between two pointer events. A
+// round trip at grazing incidence must retain the eye and projection.
+const drag=Function('assert','innerWidth','innerHeight',code+`
+  const OUTER_RATIO=123/448,gpu=true, Lookout={flat:()=>false}, tiled=()=>true, matchMode=()=>{};
+  const o={outer:true,hive:true,radius:100,domeKm:16000,terrain:0};
+  const cam={tx:.03,ty:.247,yaw:37,tilt:5,zoom:8192},goal={...cam};
+  let layout,dirty=false,offset=6;
+  const $=selector=>({getBoundingClientRect:()=>selector==='.clock'?
+    {top:innerHeight-64-offset,height:64}:{bottom:54}});
+  const before=centralView(goal);
+  pan(0,-173);
+  offset=36;layout=null;
+  pan(0,173);
+  const after=centralView(goal);
+  assert(Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty)*before.r<1e-6,'camera drift on credit change');
+  assert.equal(after.r,before.r);
+  assert.equal(after.flight.y0,before.flight.y0);
+`);
+for(const [w,h] of [[960,540],[900,690],[391,802]])drag(assert,w,h);
 // Splitting the same physical point between two adjacent city windows
 // must preserve every phase, including at the extremes of the tile grid.
 const origin=Function(read('waves')+';return setWaterOrigin')();

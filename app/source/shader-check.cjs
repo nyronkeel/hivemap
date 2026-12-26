@@ -3,11 +3,27 @@
 const fs=require('node:fs'),{spawnSync}=require('node:child_process');
 const read=f=>fs.readFileSync(__dirname+'/../'+f+'.js','utf8');
 const Hive=require('../hive.js');
+const terrainRanges=['flight','inland','detail','center','rim','ground'];
+const surveys=new Set();
 const check={
   begin(name){
     return {shader(stage,input){
+      if(stage==='frag'&&name==='earth'){
+        if(!/^#define SURVEY_PASS$/m.test(input))throw Error('Missing survey shader');
+        surveys.add(/^#define SURVEY_RAY$/m.test(input));
+      }
+      if(stage==='frag'&&(name==='flight'||name==='inland')){
+        if(!/^#define TRANSIT_PASS$/m.test(input)||/^#define INNER_FLIGHT$/m.test(input)!==(name==='inland'))
+          throw Error('Wrong flight shader for '+name);
+      }
+      // A missing sector define would silently validate the full detail pass twice.
+      if(stage==='frag'&&(name==='center'||name==='rim')){
+        const flags=input.match(/^#define (?:CENTER|RIM)_PASS$/gm);
+        if(flags?.length!==1||flags[0]!=='#define '+name.toUpperCase()+'_PASS')
+          throw Error('Wrong terrain sector for '+name);
+      }
       const variants=[input];
-      if(['earth','flight','detail','ground'].includes(name))
+      if(terrainRanges.includes(name)||['earth','resolve','march'].includes(name))
         variants.push(input.replace('#version 300 es','#version 300 es\n#define LINEAR_GRID'));
       for(const source of variants){
         const r=spawnSync('glslangValidator',['--stdin','-S',stage],{input:source,encoding:'utf8'});
@@ -23,16 +39,29 @@ Function('gl','batch',read('antialias')+';antialiasProgram(gl,batch)')(gl,check)
 Function('gl','batch',read('orloj-tower')+';TownHall.program(gl,batch)')(gl,check);
 Function('gl','batch',read('optics')+';const o=batch.begin("optics");o.shader(gl.VERTEX_SHADER,opticsVertex);o.shader(gl.FRAGMENT_SHADER,opticsFragment)')(gl,check);
 const earth=read('surface').split('  const small=compact||')[0]+`
-  for(const name of ['flight','detail','ground'])terrainProgram(shaders,name);
+  // The second context only needs the alternate survey shader.
+  if(sharedMarch)return;
+  for(const name of terrainRanges){
+    terrainProgram(shaders,name);
+    terrainProgram(shaders,name,true);
+    terrainProgram(shaders,name,true,true);
+  }
+  terrainProgram(shaders,'march');
+  terrainProgram(shaders,'resolve');
   vesselProgram(gl,shaders);
 }`;
-const run=Function('Hive','gl','batch',[
-  'const OUTER_RATIO=123/448,createShaderBatch=()=>batch,THREE={},mapContext=()=>gl;',
+const run=Function('Hive','gl','batch','terrainRanges',[
+  'const OUTER_RATIO=123/448,createShaderBatch=()=>batch,THREE={},mapContext=c=>c.getContext("webgl2");',
+  'const innerWidth=391,navigator={deviceMemory:8};',
   ...['scene','glacier','atmosphere','skyvolume','cavern','waves','marine','materials','shore','ground','meadow','street-props','city-draw','optics','ocean','basins','shells','mist'].map(read),
   read('cell-lights'),read('cell-sky'),'createCellLights(gl,null,batch);createSkyPoints(gl,null,batch);createMist(gl,null,batch);',
   read('celestial'),'createLuminaries(gl,null,batch);',
   'meadowProgram(gl,batch);cityProgram(gl,batch);',
   earth,
-  'createCavern(gl,null,null,batch);createOcean(gl,null,batch);createBasins(gl,null,batch);createShells(gl,null,null,batch);createChartCaps(gl,null,batch);return createSurface({getContext:()=>gl});'
+  'createCavern(gl,null,null,batch);createOcean(gl,null,batch);createBasins(gl,null,batch);createShells(gl,null,{},batch);',
+  'const mobile={...gl,getExtension:key=>key==="EXT_color_buffer_float"};',
+  'return createSurface({getContext:()=>gl}).then(()=>createSurface({getContext:()=>mobile}));'
 ].join('\n'));
-run(Hive,gl,check).catch(e=>{console.error(e);process.exitCode=1});
+run(Hive,gl,check,terrainRanges).then(()=>{
+  if(surveys.size!==2)throw Error('Expected survey shaders with and without shared rays');
+}).catch(e=>{console.error(e);process.exitCode=1});

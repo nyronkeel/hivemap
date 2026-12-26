@@ -120,7 +120,7 @@ function waterContact(view,x,y,o,districts){
   let city;
   if(a&&!a.offline&&a.amount>0){
     const [m,n,b,c]=a.m,det=m*c-n*b;
-    const eye=districts.rise(a.ox,a.oy)+(f.street?.height??f.alt*2e7);
+    const eye=districts.rise(a.ox,a.oy)+(f.street?.height??f.alt*2e7)+(a.deckLift||0);
     const along=v.s*dy-v.c,sa=Math.sin(v.a),ca=Math.cos(v.a);
     const u=dx*ca+along*sa,w=along*ca-dx*sa;
     let px=a.ox,py=a.oy,d;

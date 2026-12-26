@@ -343,7 +343,18 @@ function atmosphere(ctx,v,o,reduce=false){
   if(shape){
     const {arc,face}=shape;
     g.globalAlpha=opacity;
-    g.fillStyle='#2671b529';g.fill(face);
+    // The projected foot stays transparent over the chart. Reflect the
+    // ice horizon through the curved limb, clipped to its real silhouette.
+    const H=o.domeKm/MODEL_RADIUS_KM,R=o.radius*.01;
+    const [x,y]=projectXY(v,0,0,H);
+    const base=projectXY(v,-Math.sin(v.a)*R,-Math.cos(v.a)*R)[1];
+    const sky=g.createLinearGradient(x,Math.min(y,base)-.19*v.r,x,base+.14*v.r);
+    sky.addColorStop(0,'#427eac50');
+    sky.addColorStop(.23,'#25568d2c');
+    sky.addColorStop(.56,'#24456215');
+    sky.addColorStop(.83,'#5d9bb941');
+    sky.addColorStop(1,'#b7e5ef22');
+    g.fillStyle=sky;g.fill(face);
     if(g===ctx)edge();
     g.clip(face);
     const band=clamp(v.r*.15,6,56);
@@ -432,7 +443,7 @@ function drawSun(ctx,x,y,r,o){
   ctx.drawImage(drawSun.face??=sunSurface(),x-r,y-r,2*r,2*r);
 }
 function makeMoon(image){
-  const source=layer(800,400);source.drawImage(image,0,0,800,400);
+  const source=layer(800,400,true);source.drawImage(image,0,0,800,400);
   const src=source.getImageData(0,0,800,400).data;
   const map=new Uint8Array(800*400);
   for(let i=0;i<map.length;i++)map[i]=src[i*4];

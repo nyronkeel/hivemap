@@ -599,3 +599,101 @@ THIS SOFTWARE.
     return library.default;
   }
 }
+
+// Both the camera and the ribbons use the same stations. The chord rests on
+// the two banks, never on a DEM sample in the middle of the water. Relief
+// scales the chord while the span keeps clearance with terrain switched off.
+function bridgeRise(d,t){
+  const k=4*t*(1-t);
+  return .04+Math.min(3.35,d.length*(d.foot?.046:.039))*k*(.82+.18*k);
+}
+function bridgeFloor(d,s,level){
+  const f=Math.min(1,Math.max(0,s/d.length)),i=Math.min(19,Math.floor(f*20));
+  const a=bridgeRise(d,i/20),b=bridgeRise(d,(i+1)/20);
+  return level*(d.a+(d.b-d.a)*f)+a+(b-a)*(f*20-i);
+}
+function cityBridgeMesh(decks,span){
+  // One indexed buffer per tile. The two last attributes are the bank
+  // chord and the material parameter (lane edge or height above deck).
+  const vertices=[],indices=[];
+  for(const d of decks){
+    const {x,y,dx,dy,length,half,foot,lane}=d;
+    const depth=foot?.46:.87;
+    function vertex(s,w,h,kind){
+      const t=s/length;
+      vertices.push(x+(s*dx-w*dy)/span,y+(s*dy+w*dx)/span,bridgeRise(d,t)+h,kind,
+        s,w,d.a+(d.b-d.a)*t,kind<3?lane:h);
+    }
+    function pair(){
+      const n=vertices.length/8;
+      indices.push(n-4,n-3,n-2,n-2,n-3,n-1);
+    }
+    function ribbon(w0,z0,w1,z1,kind){
+      for(let i=0;i<=20;i++){
+        const s=i*length/20;
+        vertex(s,w0,z0,kind);vertex(s,w1,z1,kind);
+        if(i)pair();
+      }
+    }
+    // Wood, asphalt and tram lanes. The underside is a continuous soffit.
+    ribbon(-half,0,half,0,foot?0:d.tram?2:1);
+    ribbon(-half,-depth,half,-depth,3);
+    for(const side of [-1,1]){
+      const w=side*half,e=w-side*.13;
+      ribbon(w,-depth,w,0,4);
+      ribbon(e-.06,1.14,e+.06,1.14,6);
+      ribbon(e-side*.06,1.065,e-side*.06,1.14,6);
+      ribbon(e+side*.06,1.065,e+side*.06,1.14,6);
+      if(!foot){
+        ribbon(side*lane,0,side*lane,.14,7);
+        ribbon(side*lane,.14,w,.14,7);
+        ribbon(w,0,w,.14,7);
+      }
+    }
+    // Pier caps and tapered shafts. Keep a clear central navigation span.
+    function pier(s,bottom,top,a,b,width){
+      const start=vertices.length/8;
+      for(const [u,w] of [[-1,-1],[-1,1],[1,1],[1,-1],[-1,-1]]){
+        vertex(s+u*width,w*a,bottom,8);
+        vertex(s+u*width,w*b,top,8);
+        if(vertices.length/8>start+2)pair();
+      }
+      indices.push(start+1,start+3,start+5,start+1,start+5,start+7);
+    }
+    if(length>=45)for(const t of [.25,.75]){
+      pier(t*length,-10,-depth-.32,half*.74,half*.61,foot?.47:.83);
+      pier(t*length,-depth-.4,-depth+.06,half*.66,half*.95,foot?.65:1.04);
+    }
+    // Draw the partially covered bars after the deck and fascia.
+    for(const side of [-1,1]){
+      const e=side*(half-.13);
+      ribbon(e,0,e,1.07,5);
+    }
+  }
+  return {vertices:new Float32Array(vertices),indices:new Uint16Array(indices)};
+}
+
+// A walk and a boat can have nearly the same eye height. Pick the deck
+// on entry, then keep that surface while looking around on the spot.
+function cityBridgeLift(track,tiles,lens,altitude,level,ground){
+  for(const t of tiles.values()){
+    if(!t.decks||!t.born)continue;
+    for(const d of t.decks){
+      const x=(lens.x-t.x-d.x)*t.span,y=(lens.y-t.y-d.y)*t.span;
+      const s=x*d.dx+y*d.dy,lateral=y*d.dx-x*d.dy,w=Math.abs(lateral);
+      const continuing=track.deck===d&&Math.abs(track.s-s)<5&&Math.abs(track.w-lateral)<5;
+      if(s<0||s>d.length||w>d.half+(continuing&&track.above?3:0))continue;
+      if(!continuing){
+        const along=Math.abs(lens.dx*d.dx+lens.dy*d.dy)/Math.hypot(lens.dx,lens.dy);
+        track.above=Math.min(s,d.length-s)<1.5||along>.72;
+      }
+      track.deck=d;track.s=s;track.w=lateral;
+      if(!track.above)return 0;
+      const curb=d.lane?.14*ease01((w-d.lane+.15)/.3):0;
+      const lift=Math.max(0,bridgeFloor(d,s,level)+curb-ground);
+      return lift*ease01((10-altitude)/7)*ease01((d.half+3-w)/3);
+    }
+  }
+  track.deck=null;
+  return 0;
+}

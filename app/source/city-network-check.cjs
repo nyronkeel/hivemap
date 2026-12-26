@@ -7,15 +7,15 @@ const source=fs.readFileSync(__dirname+'/../cities.js','utf8');
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 const grid=(x,y)=>({left:x-1,top:y-1,x:x+.5,y:y+.5,size:512,span:1500});
 const a=grid(5003,6003),b=grid(5004,6004),c=grid(9303,6603);
-const active=new Set(),network=[],accepted=[],timers=new Set();
+const active=new Set(),network=[],accepted=[],timers=new Set(),nycJobs=[];
 let peak=0,workers=0,workerPeak=0,aborted=0,stalls=false;
 const fakeClock=(fn,delay)=>{const ticket={fn,delay};timers.add(ticket);return ticket};
 function fetch(url,{signal,credentials,mode}){
   assert.equal(mode,'same-origin');
-  assert.match(url,/^terrain\/city\/(?:12\/\d+\/\d+\.png|14\/\d+\/\d+\.pbf\.gz)$/);
+  assert.match(url,/^terrain\/city\/(?:12\/\d+\/\d+\.png|14\/\d+\/\d+\.pbf\.gz|14\/4824\/6159\.trees)$/);
   assert.equal(credentials,'omit');
   assert(!signal.aborted);
-  const key=url.match(/(\d+\/\d+\/\d+)\./)?.[1]||'meta';
+  const key=url.slice('terrain/city/'.length).replace(/\.(png|pbf\.gz)$/,'');
   network.push(key);
   return new Promise((resolve,reject)=>{
     const done=status=>{
@@ -33,7 +33,8 @@ function fetch(url,{signal,credentials,mode}){
 class Worker{
   constructor(){workerPeak=Math.max(workerPeak,++workers)}
   terminate(){workers--}
-  postMessage({id,bytes},transfer){
+  postMessage({id,bytes,x,y,patch},transfer){
+    if(x===4824&&y===6159)nycJobs.push([new TextDecoder().decode(bytes),patch]);
     structuredClone(bytes,{transfer});
     if(!stalls)queueMicrotask(()=>this.onmessage({data:{id,pixels:new Uint8Array(4)}}));
   }
@@ -78,6 +79,11 @@ async function test(){
   assert(time<=4);
   assert.equal(replay,0);
   assert(peak<=5);assert.equal(workerPeak,1);
+  ctx.dem={reliefSource:()=>'world'};
+  stream.update(a);
+  assert(stream.demReady()&&[...stream.tiles.values()].every(t=>!t.relief),
+    'a world DEM revision must not replace measured Terrarium tiles');
+  delete ctx.dem;
   stream.reset();
   const idle=()=>{
     assert.equal(workers,0);assert.equal(active.size,0);assert.equal(timers.size,0);
@@ -120,24 +126,115 @@ async function test(){
   timers.delete(timeout);timeout.fn();await settle();await round();
   assert.equal(stream.issue(),'timeout');assert(stream.demReady());
   stream.reset();await settle();idle();
+  // With external providers disabled the optional census must not hold or
+  // discard the local street pack, even if its parent deadline fires first.
+  const nyc='14/4824/6159';
+  CityGeo.seeds.add(nyc);CityGeo.extensions.add(nyc);
+  for(const deadline of [750,10500,0]){
+    nycJobs.length=0;
+    stream.update(grid(4824,6159));await settle();
+    for(let i=0;i<6;i++)await round(k=>k===nyc+'.trees'?0:200);
+    assert.deepEqual([...active].map(t=>t.key),[nyc+'.trees']);
+    if(deadline){
+      const ticket=[...timers].find(t=>t.delay===deadline);assert(ticket);
+      timers.delete(ticket);ticket.fn();await settle();
+      assert.equal(active.size,0);
+      assert(stream.refine(4824.5,6159.5,128));await settle();
+      assert.deepEqual(nycJobs,[[nyc,false],[nyc,true]]);
+    }
+    stream.reset();await settle();idle();
+    if(!deadline)assert.equal(nycJobs.length,0,'cancel stale census without publishing a tile');
+  }
   // Unregistered cities must not access any files or external services.
   const count=network.length;
   await load(grid(7777,6666));
   assert.equal(network.length,count);assert(stream.demReady());assert(!stream.issue());
   stream.reset();idle();
+  // The world DEM can finish halfway through a three-frame approach.
+  // No fallback tile may retain the coarse stamp after the grid is published.
+  let stamp='',samples=0,uploads=0;
+  ctx.dem={reliefSource:()=>stamp};
+  ctx.Carto={xy:()=>[0,0]};
+  ctx.heightAt=(_,__,lat,lon,source)=>{
+    assert.equal(source,stamp);samples++;
+    return source?.2:.1;
+  };
+  const fallback=cityStream(()=>{},()=>{},()=>uploads++,()=>{});
+  const approach={...grid(7777,6666),ahead:true};
+  fallback.update(approach);
+  fallback.update(approach);
+  assert.equal(samples,3*81);
+  stamp='A';
+  fallback.update(approach);
+  fallback.update(approach);
+  assert.equal(uploads,1);
+  const cells=[...fallback.tiles.values()];
+  assert(cells.every(t=>t.reliefSource==='A'&&t.relief[0]===cells[0].relief[0]));
+  const initial=samples;
+  fallback.update(approach);assert.equal(samples,initial);
+  stamp='B';
+  fallback.update(approach);
+  assert.equal(samples-initial,9*81);assert.equal(uploads,2);
+  assert(cells.every(t=>t.reliefSource==='B'));
+  fallback.reset();idle();
+  delete ctx.dem;delete ctx.Carto;delete ctx.heightAt;
   console.log('OK — local overlap, cache, cancellation, failure, timeout, cleanup');
   await providers();
 }
 async function providers(){
   const source=fs.readFileSync(__dirname+'/../city-worker.js','utf8');
-  const compose=Function('decodeCity',source.replace('self.onmessage=','return compose;self.onmessage=')+
+  const ring=(x,y,r)=>[[x-r,y-r],[x+r,y-r],[x+r,y+r],[x-r,y+r]];
+  const coast={kind:'ocean',rings:[ring(.5,.5,.5),ring(.5,.5,.1).reverse()]};
+  const {compose,mergeSurvey,roadLights}=Function('decodeCity',source.replace('self.onmessage=','return {compose,mergeSurvey,roadLights};self.onmessage=')+
     ';return cityWorker()')(bytes=>{
       const code=new TextDecoder().decode(bytes);
       if(code==='bad')throw Error('corrupt tile');
+      if(code==='coast'||code==='labels')return {buildings:[],roads:[],rivers:[],streets:[],
+        labels:[{name:'Island'}],areas:code==='coast'?[coast]:[]};
       return {buildings:code==='empty'?[]:[{id:code}],roads:code==='full'?[{kind:'minor'}]:[],
-        labels:[],streets:[],areas:[],rivers:[]};
+        labels:[],streets:[],areas:code==='empty'?[]:code==='partial'?[{kind:'park'}]:[{kind:'park'},{kind:'water'}],rivers:[]};
     });
-  let now=0,mode='partial',active=0,peak=0,frozen=0,aborts=0;
+  // Sample transparent pixels after composition in tile and street coordinates.
+  const dry=new Uint8Array(169).fill(1),shore=Uint8Array.from(dry,(_,i)=>Number(i%13<6));
+  const land=[97,115,72,0],sea=[24,69,99,0];
+  for(const [code,mask,expected] of [
+    ['empty',dry,[land,land]],['empty',shore,[land,sea]],['labels',dry,[land,land]],['coast',dry,[sea,sea]]
+  ]){
+    const tile=await compose({z:14,x:7777,y:6666,span:1800,districts:[],dry:mask,
+      layers:[new TextEncoder().encode(code)],canFill:false});
+    if(code!=='empty')assert.deepEqual(tile.labels,[{name:'Island'}]);
+    if(code==='coast'){
+      assert(tile.land&&tile.surveyGround,'paint land before cutting out the mapped ocean');
+      assert.deepEqual(tile.areas,[coast]);
+    }
+    for(const view of [{left:0,top:0,zoom:1},{left:.25,top:.25,zoom:4}]){
+      const pixels=new Uint8ClampedArray(16*16*4);
+      roadLights(pixels,tile.roads,1800/view.zoom,16,{...tile,...view});
+      const sample=x=>Array.from(pixels.subarray(4*(8*16+x),4*(8*16+x+1)));
+      assert.deepEqual([sample(4),sample(12)],expected,code+' at '+view.zoom+'x');
+    }
+  }
+  const lot=(id,x,y)=>({id,rings:[ring(x,y,.005)]});
+  // Only an uncorroborated image detection strictly offshore can be
+  // suppressed. Keep the island, quay, deck, access path and mapped house.
+  const marine={areas:[coast],rivers:[],roads:[{width:3,path:[[.15,.1],[.15,.5]]}],
+    buildings:[lot(1,.2,.3),lot(2,.5,.5),lot(3,.4,.5),{...lot(4,.25,.3),minHeight:6},
+      lot(5,.15,.25),lot(6,.75,.3)]};
+  const emptyPlan={buildings:[],roads:[],areas:[]};
+  for(const [source,ids] of [['Microsoft Global ML Building Footprints',[2,3,4,5,6]],['Survey',[1,2,3,4,5,6]]]){
+    const tile=mergeSurvey({...marine,survey:{source}},emptyPlan,1800,[lot(61,.75,.3)]);
+    assert.deepEqual(tile.buildings.map(b=>b.id),ids);
+  }
+  const diagonal={path:[[.1,.1],[.9,.9]],width:6};
+  const mapped=lot(1,.5,.75),bridge={path:[[.4,.75],[.6,.75]],width:8,bridge:true};
+  const data={buildings:[mapped],roads:[bridge,diagonal],rivers:[{path:[[.1,0],[.1,1]],width:2}],
+    areas:[{kind:'water',rings:[ring(.5,.7,.15),ring(.5,.625,.04)]},{kind:'park',rings:[ring(.8,.3,.06)]}]};
+  const plan={buildings:[lot(2,.5,.815),lot(4,.5,.625),lot(6,.8,.3),lot(8,.1,.7),lot(10,.25,.25),
+    lot(12,.26,.81),{...lot(13,.26,.81),minHeight:10}],areas:[],roads:[{...bridge,bridge:false}]};
+  const mixed=mergeSurvey(data,plan,1800);
+  assert.deepEqual(mixed.buildings.map(b=>b.id),[1,4,12,13],'preserve mapped structures, island and lots away from diagonal roads');
+  assert.deepEqual(mixed.roads,[bridge,diagonal],'only measured bridges may cross the water');
+  let now=1,mode='partial',active=0,peak=0,frozen=0,aborts=0;
   const calls=[],failures=[],jobs=[],ofm='https://tiles.openfreemap.org/planet';
   const vs='https://tiles.versatiles.org/tiles/',meta={tiles:[ofm+'/version/{z}/{x}/{y}.pbf']};
   ctx.performance={now:()=>now};
@@ -154,7 +251,7 @@ async function providers(){
       await settle();
       options.signal.throwIfAborted();
       if(url===ofm)return Response.json(meta);
-      if(mode==='freeze'){
+      if(mode==='freeze'||url===vs+'osm-vector/14/7784/6666'){
         frozen++;
         return await new Promise((_,reject)=>options.signal.addEventListener('abort',()=>{
           aborts++;reject(Error('aborted'));
@@ -166,7 +263,7 @@ async function providers(){
         if(mode==='limit')return new Response(null,{status:429,headers:{'Retry-After':'120'}});
         return new Response('full');
       }
-      if(mode==='partial'&&url.includes('/7777/6666'))return new Response('partial');
+      if(mode==='partial'&&/\/(7777|7784)\/6666/.test(url))return new Response('partial');
       if(mode==='partial'&&url.includes('/7776/6666'))return new Response('bad');
       if(mode==='partial'&&url.includes('/7778/6666'))return new Response('empty');
       return mode==='partial'?new Response('full'):new Response(null,{status:404});
@@ -204,7 +301,21 @@ async function providers(){
   assert.equal(count(ofm),10);assert.equal(count(vs+'osm-vector'),3);
   assert(jobs.every(t=>t.roads.length===1&&t.buildings.length===1));
   assert.equal(jobs.filter(t=>t.buildings[0].id==='partial').length,1);
+  assert(jobs.every(t=>t.areas.map(a=>a.kind).join(',')==='park,water'));
   assert.deepEqual(Array.from(maps.at(-1).slice(0,4)),[128,0,0,255]);
+  // Only the secondary road request stalls. Its deadline must not erase
+  // the primary footprints, including on a later close-up.
+  jobs.length=0;
+  online.update({...grid(7784,6666),online:true});
+  for(let i=0;i<60&&jobs.length<8;i++)await settle();
+  assert.equal(jobs.length,8);assert.equal(active,1);
+  const timeout=[...timers].find(t=>t.delay===10500);assert(timeout);
+  timers.delete(timeout);timeout.fn();await settle();
+  assert.equal(jobs.length,9);assert.equal(jobs.at(-1).buildings[0].id,'partial');
+  const requests=calls.length;
+  assert(online.refine(7784.5,6666.5,128));await settle();
+  assert.equal(calls.length,requests);assert.equal(jobs.length,10);
+  assert.deepEqual(jobs.at(-1),jobs.at(-2));
   mode='limit';await visit(7800);
   assert(count(vs+'osm-vector')>0&&count(vs+'osm-vector')<=3);
   now=90000;await visit(7900);

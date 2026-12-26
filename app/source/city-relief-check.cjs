@@ -2,7 +2,7 @@
 // Exercise the real Terrarium upload and vertex-uniform path on a synthetic
 // non-planar height field. No WebGL context, worker or network required.
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=['street-props','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
+const source=['street-props','city-mesh','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
 {
   const {cityRiverCells,levelCityRivers}=Function(source+';return {cityRiverCells,levelCityRivers}')();
   const size=640,image=new Uint8Array(size*size*4);
@@ -31,7 +31,110 @@ const source=['street-props','city-draw'].map(name=>fs.readFileSync(__dirname+'/
 // Test the actual worker packing with sea, bank, inland water and road.
 // Transparent RGB must survive bilinear filtering without a black fringe.
 const worker=fs.readFileSync(__dirname+'/../city-worker.js','utf8');
-const {palette,roadLights,riverEdges,streetProps,buildingGroups}=Function(worker.replace('self.onmessage=', 'return {palette,roadLights,riverEdges,streetProps,buildingGroups};self.onmessage=')+';return cityWorker()')();
+const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}=Function(worker.replace('self.onmessage=', 'return {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad};self.onmessage=')+';return cityWorker()')();
+{
+  const {cityOutliers,citySurfaceSamples}=Function(source+';return {cityOutliers,citySurfaceSamples}')();
+  const samples=new Float32Array(192*192).fill(100);
+  const roadCells=new Uint32Array(128),bridgeCells=new Uint32Array(128);
+  markRoad(roadCells,[0,12.5/64],[1,12.5/64]);
+  markRoad(bridgeCells,[.5,12.5/64],[.6,12.5/64]);
+  const tiles=[{x:6,y:9,counts:{roadCells,bridgeCells},riverCells:[64*20+31]}];
+  const row=192*12,wet=192*20+31;
+  samples[row+63]=155;samples[row+4]=55;samples[wet]=60;
+  samples[row+33]=150;samples[row+24]=samples[row+25]=152;
+  samples[row+47]=150;samples[row+48]=106;
+  samples[row+192*28]=230;samples[192*40+44]=170;
+  const raw=samples.slice(),outliers=cityOutliers(samples);
+  assert.equal(citySurfaceSamples(samples,outliers,[],6,9),samples);
+  const clean=citySurfaceSamples(samples,outliers,tiles,6,9);
+  assert.deepEqual(samples,raw,'late geometry cannot mutate the DEM');
+  raw[row+63]=raw[row+4]=raw[wet]=100;
+  assert.deepEqual(clean,raw,'repair isolated road and water samples only, preserving bridges and slopes');
+}
+{
+  // A road along a diagonal bank crosses the tile seam at x=64.
+  // Sample the same triangles that carry the asphalt and the eye.
+  const level=Function(source+';return levelCityRivers')();
+  const work={a:new Float32Array(194*194),b:new Float32Array(194*194),indices:new Uint16Array(192*192)};
+  const samples=new Float32Array(192*192).fill(100);
+  const tiles=[0,1].map(x=>{
+    const riverCells=[],roadCells=new Uint32Array(128);
+    for(let i=0;i<64;i++)for(let y=0;y<64;y++){
+      const sum=x*64+i+y;
+      if(sum>=79&&sum<=82)riverCells.push(y*64+i);
+    }
+    markRoad(roadCells,[55/64-x,23.9/64],[73/64-x,5.9/64]);
+    return {x,y:0,riverCells,counts:{roadCells}};
+  });
+  const raw=Float32Array.from({length:193*193},(_,i)=>100+Math.max(0,81-i%193-Math.floor(i/193))*6);
+  function run(tiles){
+    const field=raw.slice();
+    level(field,samples,tiles,0,0,work);
+    return field;
+  }
+  function maxStep(field){
+    let prev,step=0;
+    for(let k=0;k<=112;k++){
+      const x=57+k/8,y=78.9-x,i=Math.floor(y)*193+Math.floor(x),u=x%1,v=y%1;
+      const z=field[i]*(1-Math.max(u,v))+field[i+194]*Math.min(u,v)+field[i+(u>v?1:193)]*Math.abs(u-v);
+      if(k)step=Math.max(step,Math.abs(z-prev));
+      prev=z;
+    }
+    return step;
+  }
+  const ungraded=run(tiles.map(({counts,...t})=>t)),graded=run(tiles);
+  assert.equal(maxStep(ungraded),2.25,'the fixture must expose the sawtooth along the road');
+  assert(maxStep(graded)<.5,'no sharp steps at the shared diagonal bank');
+  assert.deepEqual(run([...tiles].reverse()),graded,'loading order must not affect the seam');
+  for(let i=0;i<graded.length;i++){
+    const sum=i%193+Math.floor(i/193);
+    if(sum>=79||sum<74)assert.equal(graded[i],ungraded[i],'river and remote slope must stay fixed');
+  }
+  const seam=14*193+64;
+  assert(graded[seam]<ungraded[seam]);
+  const bridge=tiles[1].counts.bridgeCells=new Uint32Array(128);
+  markRoad(bridge,[.2/64,14.2/64],[.2/64,20/64]);
+  assert.equal(run(tiles)[seam],ungraded[seam],'bridge joint wins over the adjacent road');
+  assert.deepEqual(run(tiles.map(t=>({...t,riverCells:[]}))),raw,'no grading left after river eviction');
+}
+{
+  const file=fs.readFileSync(__dirname+'/../terrain/city/14/4824/6159.trees');
+  assert.equal(file.byteLength,3858*5);
+  const survey=Uint8Array.from(file).buffer;
+  const points=streetProps({roads:[]},null,1854,512,4824,6159,[],survey);
+  assert(points.length/4>3800&&points.length/4<3858);
+  assert.equal(points[0],file.readUInt16LE(0)/65536);
+  assert.equal(points[1],file.readUInt16LE(2)/65536);
+  assert(Math.abs(points[2]-Math.min(18,2+2.25*Math.sqrt(file[4])))<.00001);
+  const pack=new DataView(new ArrayBuffer(25));
+  for(const [i,x] of [.1,.2,.3,.4,.401].entries()){
+    pack.setUint16(i*5,Math.round(x*65536),true);
+    pack.setUint16(i*5+2,32768,true);pack.setUint8(i*5+4,16);
+  }
+  const box=x=>({rings:[[[x-.01,.45],[x+.01,.45],[x+.01,.55],[x-.01,.55]]]});
+  const obstacles={roads:[{path:[[.103,0],[.103,1]],width:8}],buildings:[box(.208)],
+    areas:[{kind:'water',...box(.3)}]};
+  const kept=streetProps(obstacles,null,1000,512,1,1,[],pack.buffer);
+  assert.equal(kept.length,4,'keep one trunk clear of walls, roads and water');
+  assert(Math.abs(kept[0]-.4)<.00001);
+  const kerb=streetProps({roads:[{path:[[.105,0],[.105,1]],width:8}]},null,1000,512,1,1,[],pack.buffer);
+  assert(Math.abs(kerb[0]-.1)<.00001,'a crown above the roadway must not erase a kerbside trunk');
+  function grove(size,mask,measured){
+    const paint=new Uint8ClampedArray(size*size*4);
+    for(let i=0;i<paint.length;i+=4)paint.set([66,102,71,255],i);
+    if(mask)paint.fill(0,0,size*size);
+    return finish(paint,400,size,14,4824,6159,null,measured);
+  }
+  const full=grove(512,false);
+  assert.deepEqual(grove(768,false),full,'tree positions must not follow raster resolution');
+  const clipped=grove(512,true);
+  assert(clipped.length<full.length);
+  const interior=roots=>roots.filter((_,i)=>roots[(i&~3)+1]>.27);
+  assert.deepEqual(interior(clipped),interior(full),'a masked row cannot move the next row');
+  const mixed=grove(512,false,kept);
+  assert.deepEqual(mixed.slice(0,4),kept);
+  for(let i=4;i<mixed.length;i+=4)assert(Math.hypot(mixed[i]-kept[0],mixed[i+1]-kept[1])*400>=3);
+}
 {
   // Straight 9 m road with a driveway crossing between its two vertices.
   // Bright alpha samples lie on the right, poles just behind that kerb.
@@ -46,6 +149,9 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups}=Function(worker
   const props=scatter();
   assert(props instanceof Float32Array);
   assert.deepEqual(scatter(),props,'repeatable positions and paint seeds');
+  data.roads.unshift({kind:'path',path:[[.1,.9],[.7,.9]],width:1.5});
+  assert.deepEqual(scatter(),props,'an unrelated footpath reshuffled parked cars');
+  data.roads.shift();
   let cars=0,poles=0;
   for(let i=0;i<props.length;i+=4){
     const x=props[i]*1000,y=props[i+1]*1000,a=props[i+2],seed=props[i+3];
@@ -97,10 +203,13 @@ for(const key of ['kx','ky','bend']){
 }
 const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';return THREE')();
 const triangle=new THREE.BufferGeometry(),materials=new Map(),draws=new Map();
-let accept,discard,terrain,ranges,viewLens;
+const deckProbe=new THREE.BufferGeometry();
+let roadAlpha,deckAlpha;
+let accept,discard,terrain,ranges,shadowRanges,viewLens;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
 const chunks=new Set(),neighbors=new Map(),diagonals=new Map(),banks=new Map();
+let activeProgram,kind;
 let chunk,waterTap,chunkAlpha,casterAlpha,focus,windowTop,shelter,foundation,aerial;
 function resource(){allocated++;return {}}
 function remove(){allocated--}
@@ -108,6 +217,13 @@ const gl=new Proxy({
   createTexture:resource,createFramebuffer:resource,
   deleteTexture:remove,deleteFramebuffer:remove,
   isContextLost:()=>false,getUniformLocation:(_,key)=>key,
+  useProgram(p){activeProgram=p},
+  uniform1i(key,v){
+    if(key==='kind'){
+      assert.equal(activeProgram,'districts');
+      kind=v;
+    }
+  },
   uniform1f:(key,v)=>{if(key==='shelter')shelter=v;if(key==='aerial')aerial=v;if(key==='insetScale')insetScale=v},
   uniform3f:(key,...v)=>{if(key==='focus')focus=v},
   uniform4f:(key,...v)=>{
@@ -146,7 +262,7 @@ const options={districts:true,terrain:100,brightness:100,buildings:true,shading:
   lights:100,waves:80,glint:100,foam:60,waveTime:15,clouds:45};
 const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
   x:1.5,y:1.5,left:0,top:0,ox:1.5,oy:1.5,m:[1000,0,0,1000],span:1000}};
-const seeds=new Set();
+const seeds=new Set(),catalogue={pending:false};
 const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   THREE,mapEngines:new Map([[gl,{triangle,materials}]]),
   releaseMapProgram(_,p){materials.get(p).dispose();materials.delete(p)},
@@ -158,11 +274,25 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
     },ready:async()=>{}};
   },
   renderMapBatch(_,g,material,starts,counts,n){
-    assert.equal(material.name,'districts');
+    if(material.name==='district-shadow'){
+      assert.equal(activeProgram,material.name);
+      shadowRanges=Array.from({length:n},(_,i)=>[starts[i],counts[i]]);
+      return;
+    }
+    assert.equal(material.name,'districts');assert.equal(activeProgram,material.name);
+    assert.equal(kind,1);
     ranges=Array.from({length:n},(_,i)=>[starts[i],counts[i]]);
   },
   renderMapMesh(_,g,material){
     assert(g.isBufferGeometry);
+    if(material.name==='district-grid'||material.name==='districts'){
+      assert.equal(activeProgram,material.name);
+      if(material.name==='district-grid'){
+        assert.equal(g.attributes.pos.itemSize,2);
+        if(chunk==='1/1')roadAlpha=chunkAlpha;
+      }else if(g===deckProbe){assert.equal(kind,3);deckAlpha=chunkAlpha}
+      else assert.equal(kind,g.isInstancedBufferGeometry?2:1);
+    }
     if(!draws.has(material.name))draws.set(material.name,new Set());
     draws.get(material.name).add(g);
   },
@@ -170,8 +300,10 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
     ';return {setWater,setWaterOrigin,setWaterTap,waterGLSL,wakeGLSL}')(),
   ...Function(fs.readFileSync(__dirname+'/../scene.js','utf8')+';return {moonFlux,twilightWidth}')(),
   navigator:{deviceMemory:4},performance:{now:()=>now},innerWidth:800,innerHeight:600,
+  location:{protocol:'https:'},CityCatalog:catalogue,cityReliefSource:()=>'current',
+  Carto:{xy:(lat,lon)=>[lon,lat]},CityCoast:{ready:Promise.resolve()},
   createSkyline:()=>({sample:()=>null,dispose(){}}),
-  CityGeo:{frame:f=>f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
+  CityGeo:{frame:f=>f.D===0?pose.flight:f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
   dirty:false,requestAnimationFrame:()=>{},ease01:t=>{t=clamp(t,0,1);return t*t*(3-2*t)},RAD:Math.PI/180,clamp,
   cityStream:(_accept,_discard,heights,detail)=>({
     tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
@@ -353,11 +485,13 @@ async function test(){
   assert(draws.get('district-shadow').has(centre.blocks));
   pos.data.onUploadCallback();assert.equal(pos.data.array,null);assert.equal(extra.count,6);
   assert.equal(materials.get('district-shadow').blendEquation,THREE.MaxEquation);
-  assert.equal(materials.get('districts').depthFunc,THREE.LessDepth);
-  for(const name of ['district-sky','districts']){
+  assert(draws.get('districts').has(centre.blocks));
+  assert(!draws.get('district-grid').has(centre.blocks));
+  for(const name of ['district-sky','districts','district-grid']){
     const m=materials.get(name);
     assert.equal(m.blending,THREE.CustomBlending);assert.equal(m.blendSrcAlpha,THREE.OneFactor);
-    assert.equal(m.depthTest,name==='districts');assert.equal(m.depthWrite,name==='districts');
+    assert.equal(m.depthTest,name!=='district-sky');assert.equal(m.depthWrite,name!=='district-sky');
+    if(m.depthTest)assert.equal(m.depthFunc,THREE.LessDepth);
   }
   draw(45);assert.equal(casts,1); // unchanged sun reuses the mask
   draw(-45);assert(solar[0]<0&&drift[0]>0);assert.equal(casts,2);
@@ -380,11 +514,21 @@ async function test(){
   seeds.add('14/1/1');
   pose.flight.D=900/2e7;draw();
   patched();assert(!creation.stats().street);
+  // There is no painted road under an elevated span, even at altitude.
+  centre.bridges=deckProbe;
+  for(const distance of [6400,4000,900]){
+    pose.flight.D=distance/2e7;
+    deckAlpha=roadAlpha=undefined;
+    draw(180);
+    assert(roadAlpha>0);
+    assert.equal(deckAlpha,roadAlpha,'bridge and approaches must fade together at '+distance);
+  }
+  delete centre.bridges;
   // Both positions have the same snapped shadow bounds. Only the tree
   // draw distance changes, so the cached caster mask must be invalidated.
   options.woods=true;
   const edge={slot:2,x:0,y:1,born:1,counts:{}};
-  accept(edge,{pixels,mesh:new Float32Array(),trees:new Float32Array(8)});
+  accept(edge,{pixels,mesh:new Float32Array(),trees:new Float32Array([.6,.5,8,.35,.99,.5,18,.75])});
   creation.tiles.set('edge',edge);
   assert(edge.trees.isInstancedBufferGeometry&&edge.trees.attributes.pos.isInstancedBufferAttribute);
   assert.equal(edge.trees.attributes.corner,edge.trees.attributes.extra);
@@ -409,7 +553,7 @@ async function test(){
     assert(Math.abs(casterAlpha-.74*chunkAlpha)<.001);
   }
   pose.flight.x=pose.flight.ox=1+1400.02/2000;
-  draws.clear();draw();assert(!draws.get('districts').has(edge.trees));
+  draws.clear();draw();assert(!draws.get('districts')?.has(edge.trees));
   // The standalone sky must cover every pixel before the world is skipped.
   let released=0;
   for(const g of [centre.blocks,edge.trees])g.addEventListener('dispose',()=>released++);
@@ -423,6 +567,12 @@ async function test(){
   delete pose.flight.street;draw();
   const orbit=focus[2];
   assert(orbit>0);
+  // An ordinary shallow orbit also sees through several rows. Loading a
+  // new row must not shorten visibility for terrain that is already here.
+  const angle={s:pose.s,c:pose.c};
+  Object.assign(pose,{s:Math.sin(.07),c:Math.cos(.07)});
+  draw();assert.equal(weather[3],0);assert.equal(focus[2],0);
+  Object.assign(pose,angle);
   pose.flight.street={...lens,weight:.0001,tilt:Math.atan2(pose.s,pose.c)};
   draw();assert(Math.abs(focus[2]/orbit-.9999)<1e-6);
   pose.flight.street=lens;
@@ -441,7 +591,7 @@ async function test(){
   pose.a=Math.PI;draw();
   assert(viewLens.outside(rear)<0&&!covers());
   pose.a=0;rear.born=1;
-  const grid=[...draws.get('districts')].find(g=>g.attributes.pos.itemSize===2);
+  const grid=[...draws.get('district-grid')].find(g=>g.attributes.pos.itemSize===2);
   assert.equal(grid.index.count,64*64*6);
   grid.addEventListener('dispose',()=>released++);
   // A 125° lens 500 m above the city sees past the adjacent 800 m edges,
@@ -504,39 +654,86 @@ async function test(){
   chunks.clear();draw();assert(!chunks.has('0/1'));
   const west=creation.tiles.get('14/0/1');
   west.slot=1;west.counts.tallest=50;
-  accept(west,{pixels,mesh:new Float32Array(24),trees:new Float32Array([.9999,.5,23,.5])});
+  accept(west,{pixels,mesh:new Float32Array(24),trees:new Float32Array([.6,.5,8,.35,.9999,.5,23,.5])});
   draw();assert(draws.get('districts').has(west.trees));
+  // Keep the western tile and its casters, but skip its two trees once
+  // both crowns leave the narrow lens. Return after the roots are uploaded.
+  west.trees.attributes.pos.onUploadCallback();
+  pose.flight.oy=pose.flight.y=1.6;
+  draws.clear();chunks.clear();draw(45);
+  assert(chunks.has('0/1')&&draws.get('district-shadow').has(west.trees));
+  assert(!draws.get('districts')?.has(west.trees));
+  pose.flight.oy=pose.flight.y=1.5;
+  draws.clear();draw();assert(draws.get('districts').has(west.trees));
   pose.flight.ox=pose.flight.x=1.1;
   draws.clear();chunks.clear();draw(45);
   assert(!chunks.has('0/1')&&draws.get('district-shadow').has(west.blocks));
   discard(west);delete west.blocks;delete west.trees;delete west.counts.tallest;
+  // At 15 m a narrow lens clips most of a dense plantation. The first
+  // instance must move in both directions after releasing the CPU roots.
+  const grove=new Float32Array(4097*4);
+  for(let i=0;i<4096;i++)grove.set([(i%64+.995)/64,(i>>6)/64,23,.4],i*4);
+  grove.set([.9999,.99,23,.8],4096*4);
+  accept(west,{pixels,mesh:new Float32Array(),trees:grove});
+  const roots=west.trees.attributes.pos.data;
+  assert(roots.isInstancedInterleavedBuffer&&roots.array===grove);
+  pose.flight.ox=pose.flight.x=1.005;
+  let visibleTrees,disposed=false;
+  for(const [y,index] of [[1.50,2111],[1.25,1087],[1.99,4096],[1.50,2111]]){
+    pose.flight.oy=pose.flight.y=y;
+    draws.clear();draw(45);
+    const batches=[...draws.get('districts')].filter(g=>g.isInstancedBufferGeometry);
+    assert.equal(batches.length,1);
+    const [batch]=batches,start=batch.attributes.pos.offset/4;
+    assert(batch.instanceCount<=512,'skip roots above and below the visible strip');
+    assert(start<=index&&index<start+batch.instanceCount&&start+batch.instanceCount<=4097);
+    assert.equal(batch.attributes.pos.data,roots);
+    assert.equal(batch.index,west.trees.index);
+    assert(draws.get('district-shadow').has(west.trees));
+    assert.equal(west.trees.instanceCount,4097);
+    if(!visibleTrees){
+      visibleTrees=batch;visibleTrees.addEventListener('dispose',()=>disposed=true);
+      roots.onUploadCallback();assert.equal(roots.array,null);
+    }else assert.equal(batch,visibleTrees);
+  }
+  discard(west);delete west.trees;assert(disposed);
+  pose.flight.ox=pose.flight.x=1.1;
   // Detail is shared across the full window. At the western seam, both
   // objects must fade with their road until the adjacent tile arrives.
   const tile=creation.tiles.get('14/1/1');
   // Alternate a hidden row with the region directly below the lens.
   // The final three vertices form a partial group. Keep order, skip the
-  // hidden vertices, and draw the original mesh in the shadow pass.
+  // hidden vertices, and check the independent shadow ranges.
   const {step}=buildingGroups(new Float32Array());
   const groupedTile={...tile,counts:{...tile.counts,tallest:8}};
   creation.tiles.set('14/1/1',groupedTile);
-  function grouped(n){
+  function grouped(n,hidden=.87){
     const mesh=new Float32Array((n*step+3)*8);
     for(let i=0;i<mesh.length;i+=8){
-      mesh[i]=Math.floor(i/(step*8))%2?.87:.1;
+      mesh[i]=Math.floor(i/(step*8))%2?hidden:.1;
       mesh[i+1]=pose.flight.oy-1;
       mesh[i+2]=i%24===0?8:3;
     }
     const groups=buildingGroups(mesh);
     assert.equal(groups.bounds.at(-1),8);
     accept(groupedTile,{mesh,pixels,contact,groups,trees:new Float32Array()});
-    ranges=null;draws.clear();draw(45);
-    assert(draws.get('district-shadow').has(groupedTile.blocks));
+    ranges=shadowRanges=null;draws.clear();draw(45);
   }
   grouped(4);
   assert.deepEqual(ranges,[[0,step],[step*2,step],[step*4,3]]);
+  assert.deepEqual(shadowRanges,ranges);
+  // The footprint misses the mask at x=.21875. Its 8 m roof casts
+  // into the mask from the east but not from the west.
+  grouped(2,.222);
+  assert.deepEqual(ranges,[[0,step],[step*2,3]]);
+  assert.equal(shadowRanges,null);
+  assert(draws.get('district-shadow').has(groupedTile.blocks));
+  draw(-45);
+  assert.deepEqual(shadowRanges,[[0,step],[step*2,3]]);
   grouped(16);
+  assert.deepEqual(shadowRanges,ranges);
   assert.equal(ranges.length,8,'limit separate draws on drivers without multi-draw');
-  assert(!draws.get('districts').has(groupedTile.blocks));
+  assert(!draws.get('districts')?.has(groupedTile.blocks));
   assert.equal(ranges.reduce((n,r)=>n+r[1],0),9*step+3,'keep seven gaps without losing the partial group');
   for(let i=0;i<=16;i+=2)assert(ranges.some(([a,n])=>a<=i*step&&a+n>=i*step+(i===16?3:step)));
   discard(groupedTile);creation.tiles.set('14/1/1',tile);
@@ -588,6 +785,31 @@ async function test(){
   assert.equal(hidden(),0,'no coverage proof from an older worker');
   for(const t of creation.tiles.values())t.counts.cutouts=new Uint16Array(16);
   assert.equal(hidden(),540);
+  catalogue.pending=true;
+  assert.equal(hidden(),0,'catalogue load can suppress the district draw');
+  catalogue.pending=false;
+  options.onlineCities=true;
+  assert.equal(hidden(),0,'changing providers resets the tile window');
+  delete options.onlineCities;
+  const replacing=creation.tiles.get('14/1/1');
+  replacing.relief=true;replacing.reliefSource='old';
+  assert.equal(hidden(),0,'the fallback DEM will change before draw');
+  delete replacing.relief;delete replacing.reliefSource;
+  const isolatedHeight=(x,y,metres)=>{
+    const data=new Uint8Array(pixels.length);
+    for(let i=0;i<data.length;i+=4)data[i]=128;
+    data[4*(y*192+x)]=128+metres/256;
+    terrain(data);
+  };
+  isolatedHeight(12,12,4096);
+  assert.equal(hidden(),540,'a distant peak cannot clip a level street at the eye');
+  overhead.flight.x0=3200;
+  assert.equal(hidden(),0,'extreme off-axis lens exceeds the near-plane bound');
+  overhead.flight.x0=400;
+  isolatedHeight(12,12,-4096);
+  assert.equal(hidden(),0,'a distant valley still bounds the longest ray');
+  isolatedHeight(96,96,4096);
+  assert.equal(hidden(),0,'a local cliff can reach the near plane');
   // The same opaque streets on a plateau still fully obscure the world.
   const plateau=new Uint8Array(pixels.length);
   for(let i=0;i<plateau.length;i+=4)plateau[i]=144; // +4096 m
@@ -686,7 +908,34 @@ async function test(){
     last=weight;
   }
   assert.equal(last,1);
+  creation.stop();assert.equal(allocated,0);
+  const before=updates;
+  pose.flight.left=pose.flight.top=0;
+  seeds.add('14/1/1');
+  creation.prime(0,0,options);creation.prime(0,0,options);
+  assert.equal(updates,before+1,'only one city window at startup');
+  assert.equal(creation.current(),null,'do not publish a view during startup');
+  const firstTile={x:1,y:1,slot:0,counts:{buildings:0,roads:1}};
+  creation.tiles.set('14/1/1',firstTile);
+  assert(creation.awaitingCenter());
+  firstTile.error=true;assert(!creation.awaitingCenter());firstTile.error=false;
+  accept(firstTile,{pixels,mesh:new Float32Array(),trees:new Float32Array(),contact});
+  firstTile.born=now;
+  assert(!creation.awaitingCenter());
+  catalogue.pending=true;
+  Object.assign(pose.flight,{x:1.5,y:1.5,ox:1.5,oy:1.5,D:1100/2e7});
+  chunkAlpha=0;
+  draw();
+  assert(creation.current(),'a slow place index must not hide the linked city');
+  assert.equal(creation.current().level,1,'no climb from a flat DEM on the first frame');
+  assert.equal(chunkAlpha,1,'a prepared street must start fully visible');
+  pose.flight.left++;
+  draw();
+  assert.equal(creation.current(),null,'never reuse the linked city in another window');
+  assert.equal(updates,before+1,'wait for outlines before starting a new district');
+  catalogue.pending=false;
   creation.dispose();assert.equal(allocated,0);assert.equal(creation.rise(1,1),0);
+  creation.prime(0,0,options);assert.equal(allocated,0);
   assert.equal(released,3);assert.equal(freed,2);assert.equal(materials.size,0);
   console.log('OK —',points.length**2,'camera heights, shadows, lamps, street continuity, offline coverage, GL release');
 }
