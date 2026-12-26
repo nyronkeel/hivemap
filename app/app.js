@@ -163,9 +163,10 @@ function resolution(capture=false){
   // CSS pixel during gestures, independent of GPU timing feedback.
   const refine=!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
   const adaptive=(activeDraw||playbackDraw)&&!capture;
-  // Avoid reducing a wide display to a tiny stretched preview. Keep
-  // adaptive pacing on small windows and cap the extra GPU work on 4K.
-  const floor=Math.min(410000,innerWidth*innerHeight*.245);
+  // Only a sustained queue can reach the emergency steps. Restore the
+  // normal playback floor on release, even while the clock is running.
+  const area=innerWidth*innerHeight;
+  const floor=Math.min(410000,area*.245,activeDraw&&gpu?Math.max(128000,area*.072):Infinity);
   const limit=!capture&&renderer?.compact?Math.min(780000,innerWidth*innerHeight*1.6):4000000;
   const ceiling=Math.min(activeDraw?1370000:4000000,limit,innerWidth*innerHeight*(dpr*o.quality)**2);
   if(adaptive)pacing.fit(floor,ceiling);
@@ -194,7 +195,11 @@ function getView(camera=cam){
   const observing=Lookout.flat()&&!gpu;
   if(!layout||layout.w!==w||layout.h!==h||layout.observing!==observing){
     const top=observing?(w<=940&&!short?189:short?(w<=410?94:51):85):mobile?Math.min(h*.25,190):$('#modes').getBoundingClientRect().bottom+(short?6:18);
-    const bottom=observing?h-$('.lookTools').getBoundingClientRect().top+6:mobile?Math.min(h*.30,213):h-$('.clock').getBoundingClientRect().top+(short?5:12);
+    // Credits can move the clock mid-drag. Frame the camera from its
+    // height and a viewport margin so the inverse projection stays fixed.
+    const bottom=observing?h-$('.lookTools').getBoundingClientRect().top+6:
+      mobile?Math.min(h*.30,213):
+      $('.clock').getBoundingClientRect().height+(short?11:clamp(h*.038,18,46)+12);
     layout={w,h,observing,top,bottom};
   }
   const {top,bottom}=layout;
@@ -245,7 +250,11 @@ function render(){
   const zoomApproach=activeDraw&&goal.zoom>cam.zoom&&goal.zoom>128;
   const destination=gpu&&v.adjusted&&(selectedCode||zoomApproach)?(activeDraw?centralView(goal):v):null;
   if(gpu){
-    if(destination)atlas.prefetch(destination);
+    if(destination){
+      atlas.prefetch(destination);
+      const target=destination.flight;
+      if(o.districts&&target.scale>=32)urbanCoverage.prefetch(target.tx,target.ty);
+    }
     dem?.prefetch(destination,v);
   }
   if(o.borders&&destination?.adjusted&&destination.r>1000&&destination.flight.scale<150)prepareCountryPaths();
@@ -268,7 +277,7 @@ function render(){
     scene.playbackPreview=o.playbackPreview;
   }
   const d=earth.width/innerWidth;
-  renderer.prepareHive?.(scene.hive,o.hive&&o.outer,Math.min(cam.zoom,goal.zoom)<.96);
+  renderer.prepareHive?.(scene.hive,o.hive&&o.outer,Math.min(cam.zoom,goal.zoom)<.96,activeDraw&&!o.spin||pointers.size>0);
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
   // The resident plate covers four radii in 1536–2048 texels.
   // Skip redundant uploads while the current render size cannot resolve
@@ -717,6 +726,7 @@ $('#photo').onclick=()=>{
   }
   const credit=[];
   if(renderer.districts?.current())credit.push('OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · VersaTiles · Mapzen · © Mapterhorn','NYC Open Data · IGN BD TOPO · Microsoft · GeoNames');
+  else if(renderer.regionalWater)credit.push("© OpenStreetMap contributors · VersaTiles");
   if(o.clouds){
     const m=meteo.state();
     credit.push(m.forecast?'NOAA GFS · '+new Date(m.forecast.time).toISOString().slice(0,16).replace('T',' ')+' UTC'+
@@ -1132,6 +1142,8 @@ window.addEventListener('resize',()=>{
 front.addEventListener('contextrestored',()=>{dirty=true});
 stars.addEventListener('contextrestored',()=>{starfield(stars);dirty=true});
 document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)renderer?.prepareHive?.(false,false);
+  else dirty=true;
   last=null;firstReady=0;fenceBlocked=false;
 });
 let startupId=0,lastLoss=-Infinity;
@@ -1145,6 +1157,7 @@ function resetScene(retry){
   document.body.classList.remove('travelling');
   pointers.clear();gesture=null;moved=false;
   renderer?.districts?.stop();
+  renderer?.prepareHive?.(false,false);
   renderer=null;gpu=false;
   dem?.dispose();dem=null;heightAt=()=>0;atlas.clear();
   $('#loading').hidden=false;
@@ -1187,19 +1200,62 @@ async function loadScene(id,recover){
   const small=!!recover||innerWidth<700||navigator.deviceMemory<=4;
   if(!fallback)sceneCanvas.addEventListener('webglcontextlost',lostScene,{once:true});
   const loading=loadSurfaceImages(small,!fallback);
-  const drawing=(fallback?null:createSurface(sceneCanvas,loading,!!recover).catch(error=>{console.warn(error);return null}));
-  let [images,initial]=await Promise.all([loading,drawing,CityCoast.ready]);
+  const ownsStartup=()=>id===startupId&&!ready;
+  const fresh=!recover&&history.state?.hiveView?.source!==window.surfaceSource;
+  const starting=fresh&&location.hash==='#hive'&&o.hive&&o.outer?ownsStartup:null;
+  const linkedCity=()=>CityGeo.samples.find(a=>'#city-'+a[0]===location.hash);
+  const target=fresh&&linkedCity(),canvas=sceneCanvas;
+  // Only a direct city link needs the catalogue at startup. Hand the
+  // same district window to the first draw.
+  let early;
+  function cancelCity(){early?.stop();early=null}
+  function prepareCity(districts){
+    early=districts;
+    canvas.addEventListener('webglcontextlost',cancelCity,{once:true});
+    void CityCatalog.ready;
+    try{early.prime(target[2],target[3],o)}
+    catch(error){cancelCity();console.warn(error)}
+  }
+  const drawing=fallback?null:createSurface(canvas,loading,!!recover,starting,target?prepareCity:null)
+    .catch(error=>{cancelCity();console.warn(error);return null});
+  // Use idle slices during driver setup for the CPU-only island textures.
+  // Leave the synchronous path in chartInk available for an early first draw.
+  const tasks=rareIslands.filter(i=>i.shape&&!i.image).map(i=>()=>{i.image??=makeLostIsland(i)});
+  const schedule=window.requestIdleCallback||((cb)=>setTimeout(cb,45));
+  let scheduled=false;
+  function scheduleWarmup(){
+    if(!scheduled&&tasks.length){scheduled=true;schedule(warm)}
+  }
+  function warm(){
+    if(id!==startupId)return;
+    if(document.hidden||activeDraw){setTimeout(warm,220);return}
+    scheduled=false;
+    tasks.shift()();
+    scheduleWarmup();
+  }
+  if(o.lost&&!recover)scheduleWarmup();
+  let [images,initial]=await Promise.all([loading,drawing,CityCoast.ready])
+    .catch(error=>{cancelCity();throw error})
+    .finally(()=>canvas.removeEventListener('webglcontextlost',cancelCity));
   // A context loss during the transition from a direct street link may
   // have started a replacement renderer on another canvas.
   if(id!==startupId){
+    cancelCity();
     for(const image of Object.values(images))image.close?.();
     return;
   }
   renderer=initial;
   gpu=!!renderer;
   if(gpu){
-    const sample=await readElevation(images.elevation,images.realms);
+    const sample=await readElevation(images.elevation,images.realms).catch(error=>{cancelCity();throw error});
     if(id===startupId){heightAt=sample;dem=elevationPatch(renderer,()=>dirty=true)}
+    if(early){
+      // The centre mesh can finish just behind the base texture uploads.
+      // Give it a short handoff, never wait on neighbours or search data.
+      const deadline=performance.now()+240;
+      while(ownsStartup()&&linkedCity()===target&&performance.now()<deadline&&early.awaitingCenter())
+        await new Promise(resolve=>setTimeout(resolve,12));
+    }
   }
   if(id===startupId&&!gpu){
     // A late driver/link failure can follow a partial texture upload.
@@ -1241,7 +1297,7 @@ async function loadScene(id,recover){
   const code=location.hash.match(/^#country-([a-z]{3})$/i)?.[1]?.toUpperCase();
   const entry=code&&NATIONS.find(n=>n.code===code);
   if(entry){visitCountry(entry);cam={...goal}}
-  const city=CityGeo.samples.find(a=>'#city-'+a[0]===location.hash);
+  const city=linkedCity();
   if(city&&gpu){cityVisit(city[2],city[3]);cam={...goal}}
   if(location.hash.startsWith('#view=')&&streetPose(location.hash.slice(6)))cam={...goal};
   if(location.hash==='#flight'){descend();cam={...goal}}
@@ -1254,19 +1310,9 @@ async function loadScene(id,recover){
     selectMode('north');if(location.hash==='#arctic')goal.zoom*=.42;cam={...goal};
   }
   const restoredView=restoreSurfaceView();
-  // Distribute costly first-use work over idle slices before the first flight.
-  const tasks=rareIslands.filter(i=>i.shape).map(i=>()=>{i.image??=makeLostIsland(i)});
-  // A direct street link can skip the regional program on arrival.
-  // Compile it between frames before the first long climb out.
+  // Climbing out of a direct street link can need the full regional pass.
   if(cam.zoom>descentZoom)tasks.unshift(()=>renderer.warmFlight?.());
-  const schedule=window.requestIdleCallback||((cb)=>setTimeout(cb,45));
-  function warm(){
-    if(!ready||document.hidden||activeDraw){setTimeout(warm,220);return}
-    if(tasks.length)tasks.shift()();
-    else return;
-    schedule(warm);
-  }
-  schedule(warm);
+  scheduleWarmup();
   renderer.setWeather?.(meteo);
   pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
   settleResolution();resolution();

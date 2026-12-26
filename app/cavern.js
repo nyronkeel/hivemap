@@ -416,13 +416,15 @@ function createCavern(gl,main,preparedScene,shaders){
         float u=atan(P.y,P.x)*1.27323954;
         vec2 plane=vec2(u*6.25,z+.44*r);
         mass=texture(stone,plane*.04).r;
-        cliff=texture(stone,plane*vec2(.24,.095)).r;
-        grit=texture(stone,plane*vec2(.56,.64)).r;
-        block=texture(stone,vec2(u*.375+.0038*cliff,z*.013+.005*mass)).r;
-        // Circumferential mapping keeps the tangential scale finite even
-        // where a Cartesian projection collapses into a vertical streak.
-        face=texture(alpine,plane*vec2(.10,.145)+.031*mass).r;
-        vec2 g=vec2(u*1.25,z*.44+.14*r)+.06*cliff;
+        // Separate the joint, block and grain directions. Along the wall
+        // plane.x turns through 50, so each map closes at the angle seam.
+        cliff=texture(stone,mat2(.14,.08,-.075,.15)*plane).r;
+        grit=texture(stone,mat2(.40,-.22,.21,.41)*plane).r;
+        block=texture(stone,mat2(.08,-.02,.022,.088)*plane+.009*mass).r;
+        // Keep the natural ledge grain sharp. A large offset by mass
+        // stretches the stone and selects cloudy mip levels on steep faces.
+        face=texture(alpine,mat2(.08,.06,-.063,.092)*plane+.005*mass).r;
+        vec2 g=vec2(u*1.5,z*.136+.038*r)+.005*cliff;
         ice=texture(iceMap,abs(fract(g)*2.-1.)).r;
         splinters=texture(iceMap,abs(fract(g*vec2(2.,1.3))*2.-1.)).r;
       }
@@ -451,11 +453,21 @@ function createCavern(gl,main,preparedScene,shaders){
       // The mesh carries the wide basins and hanging tongues down the
       // face. Narrow tributaries follow the mineral bedding; the same
       // fields on both sides of the brink join them to the surface ice.
-      float pocket=band.z+.21*(drift-.5)+.12*(cliff-.5)+.18*scree;
-      float feeder=abs(.66*cap+.34*mineral-.48+.12*(grit-.5));
-      float fork=1.-smoothstep(.012,.067,feeder);
-      float flow=smoothstep(.31,.53,pocket+.19*fork+.071*(ice-.5));
-      frost=max(frost,flow);
+      float pocket=band.z+.23*(drift-.5)+.26*(cliff-.5)+.24*scree;
+      float feeder=abs(.56*cliff+.44*block-.43+.074*(mass-.5)+.028*bedding);
+      float fork=1.-smoothstep(.012,.095,feeder);
+      float flow=smoothstep(.25,.54,pocket+.119*fork+.16*(ice-.5));
+      // Pack snow into sheltered joints and ledges. Read the unperturbed
+      // grade so moving the eye never changes which slopes hold powder.
+      float wet=tide.y*(1.-smoothstep(0.,.16,z-tide.x+.072*(grit-.5)));
+      float ledge=smoothstep(.08,.67,N.z);
+      float lee=clamp(2.*(1.-band.y)-1.85*facets.y+.34*joint,0.,1.);
+      float pocketSnow=ledge*smoothstep(.39,.66,snow+.51*lee+.12*(grit-.53))*(1.-wet);
+      // Broken threads under the ledges. Keep narrow deposits on the
+      // wetted side of the joint, independent of the screen and view ray.
+      float trickle=(1.-plateau)*(1.-wet)*smoothstep(.42,.91,
+        .36*fork+.36*lee+.33*ice+.21*band.z-.19*grit);
+      frost=max(max(frost,flow),max(pocketSnow,trickle*.78));
       shale*=1.+.20*plateau*(cap-.53)+facets.y;
       // Two sets of finite, offset crevasses. Deep blue cores meet
       // raised pale edges. Dark debris follows the length of the ice.
@@ -474,22 +486,26 @@ function createCavern(gl,main,preparedScene,shaders){
       float dirt=abs(band.z+.25*(cap-.5)+.095*(grit-.5)+.11*scree-.42);
       float moraine=(1.-smoothstep(.008,.045,dirt))*smoothstep(.29,.64,cliff);
       float firn=smoothstep(.15,.96,.46*ice+.33*splinters+.17*N.z+.20*grit+.18*scree);
-      vec3 frozen=mix(vec3(.102,.275,.405),vec3(.815,.924,.974),firn);
-      frozen+=flow*vec3(.018,.075,.096)*(.57+grit)+crest*vec3(.10,.13,.14);
-      frozen=mix(frozen,vec3(.03,.166,.28),crack*.89);
-      frozen=mix(frozen,vec3(.064,.074,.094)*(.69+grit),moraine*.86);
+      // Thin frozen runnels show the underlying stone. As the ice gets
+      // thicker the red component attenuates first. Snow diffuses the edge.
+      float powder=max(pocketSnow,ledge*smoothstep(.24,.77,firn+.18*lee)*(1.-wet));
+      float thickness=clamp(.31+.51*flow+.36*ice-.27*grit+.18*trickle,0.,1.);
+      vec3 clearIce=mix(shale*vec3(.52,.89,.98),vec3(.065,.457,.648),thickness);
+      vec3 frozen=mix(clearIce,vec3(.948,.975,1.),mix(firn*.69,1.,powder));
+      frozen+=crest*vec3(.16,.20,.21)+trickle*vec3(.03,.055,.062);
+      frozen=mix(frozen,vec3(.03,.166,.28),crack*(.92-.43*powder));
+      frozen=mix(frozen,vec3(.064,.074,.094)*(.69+grit),moraine*(.84-.38*powder));
       // Perturb the actual facet normal with a surface gradient, so details
       // retain their lighting direction on overhangs as well as on the top.
-      float iceBump=.013*splinters+.022*ice+.011*crest-.056*crack+.028*flow-.024*moraine;
-      float bump=mix(facets.x+.025*scree+.004*grit-.004*joint,iceBump,frost);
+      float iceBump=.017*splinters+.024*ice+.011*crest-.042*crack+.014*flow-.022*moraine
+                   +.006*trickle+.024*scree;
+      float bump=mix(facets.x+.025*scree+.004*grit-.004*joint,iceBump*(1.-.40*powder),frost);
       vec3 sx=cross(dy,N),sy=cross(N,dx);
       float det=dot(dx,sx);
       vec3 slope=sign(det)*(sx*dFdx(bump)+sy*dFdy(bump));
       slope/=max(abs(det)+1.4*length(slope),1e-7);
       N=normalize(N-slope);
-      // Water darkens exposed mineral faces and leaves a narrow specular
-      // film above the waterline.
-      float wet=tide.y*(1.-smoothstep(0.,.16,z-tide.x+.072*(grit-.5)));
+      // Water darkens the exposed mineral near the waterline.
       vec3 stoneColor=mix(shale*(1.-.24*wet),frozen,frost);
       vec3 sun=${caveSunGLSL};
       float light=max(0.,dot(N,sun));
@@ -498,9 +514,24 @@ function createCavern(gl,main,preparedScene,shaders){
       vec3 lighting=vec3(.69,.83,1.)*ambient+vec3(1.03,.92,.782)*light*(.33+.41*sky);
       lighting+=vec3(.32,.46,.61)*(1.-smoothstep(.0,.57,deep));
       vec3 col=stoneColor*lighting*(.85+.22*grit+.14*ice)*band.y;
-      vec3 halfVector=normalize(sun+vec3(eye.yx*eye.w,eye.z));
-      float shine=pow(max(0.,dot(N,halfVector)),29.);
-      col+=vec3(.74,.87,.96)*shine*(.17*wet+.08*frost)*band.y;
+      // Reflect the cold sky along the camera ray, including near the
+      // sides of the lens. Broaden the sun lobe as facets become subpixel.
+      vec3 V=normalize(cameraCell-position);
+      // Diffuse sky light carried through the ice is strongest on blue
+      // shaded faces. Preserve dark breaks and the rock behind thin ice.
+      float scatter=frost*band.y*(1.-.79*light)*(.35+.65*sky)*(1.-.66*crack-.32*moraine);
+      col+=mix(vec3(.046,.156,.198)*thickness,vec3(.182,.196,.21),powder)*scatter;
+      float glass=frost*(1.-powder)*(1.-.64*firn-.30*moraine);
+      float gloss=mix(glass*(.44+.56*resolve),.41,wet);
+      float grazing=1.-clamp(dot(N,V),0.,1.);
+      float skyFilm=smoothstep(-.36,.44,reflect(-V,N).z);
+      float fresnel=.056+.68*grazing*grazing*grazing;
+      vec3 bounce=mix(vec3(.18,.37,.49),vec3(.68,.84,.96),skyFilm);
+      col=mix(col,bounce*band.y,gloss*fresnel);
+      float shine=pow(max(0.,dot(reflect(-sun,N),V)),8.);
+      float glint=shine*shine;glint*=glint;
+      col+=vec3(.89,.94,1.)*band.y*light*
+        (.10*shine*(wet+frost)+.51*glint*gloss);
       col-=.64*max(col-.84,0.);
       // Leave the rocky approach clear. Only the farthest ridges need
       // a gradual fade to the horizon before the geometry runs out.

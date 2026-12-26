@@ -135,4 +135,78 @@ for(const id of [3,4])assert.equal(second.shapes.get(id),first.shapes.get(id));
 assert.deepEqual([queries,hits,uploads,fills.length],[2,2,2,4]);
 assert.equal(fills[2],second.shapes.get(2).path);
 assert.equal(fills[3],first.shapes.get(3).path);
-console.log('OK: 15 overlay frames, CSS alignment, WebGL fallback, restored borders and cached urban paths');
+
+// A shore must survive the transition from the regional overview to the
+// street grid. Exercise the real packed rings, including buffered edges.
+{
+  const read=file=>fs.readFileSync(__dirname+'/../'+file+'.js','utf8');
+  const carto=require('../projection.js');
+  const scope={};
+  const city=Function('Carto','globalThis',read('cities')+';return CityGeo')(carto,scope);
+  class Shore{
+    rings=[];
+    moveTo(x,y){this.rings.push([[x,y]])}
+    lineTo(x,y){this.rings.at(-1).push([x,y])}
+    closePath(){}
+  }
+  const paths=[];
+  let requests=0,transfers=0;
+  const target={...gl,RG:1,RG8:2,
+    texImage2D(_,level,format,w){assert.equal(format,this.RG8);assert.equal(w,this.RG);transfers++},
+    texSubImage2D(_,level,x,y,format){assert.equal(format,this.RG);transfers++}};
+  const ctx=()=>({resetTransform(){paths.length=0},fillRect(){},setTransform(){},fill(path){paths.push(path)}});
+  const mask=Function('Path2D','layer','CityCatalog','CityGeo','Carto','globalThis','atlasScript',`
+    const MODEL_RADIUS_KM=20000,ease01=x=>Math.min(x,1);let dirty=false;
+    ${names.slice(names.indexOf('function urbanGroup('))}
+    return urbanCoverage;
+  `)(Shore,ctx,{near:()=>[]},city,carto,scope,async name=>{
+    assert.equal(name,'water-data.js');requests++;
+  });
+  const pose=(lat,lon,scale)=>{
+    const [tx,ty]=carto.xy(lat,lon);
+    return {tx,ty,scale};
+  };
+  const enabled={districts:true},kyiv=pose(50.4472,30.54185,316);
+  mask(target,texture,pose(35.68,139.76,512),enabled);
+  mask(target,texture,kyiv,{districts:false});
+  assert.equal(requests,0);
+  mask.prefetch(kyiv.tx,kyiv.ty);
+  assert.equal(requests,1);
+  mask(target,texture,kyiv,enabled);
+  assert(!mask.water);assert.equal(requests,1);
+  Function('globalThis',read('water-data'))(scope);
+  function wet(lat,lon){
+    const [x,y]=carto.xy(lat,lon);
+    return paths.some(path=>{
+      let crossings=0;
+      for(const ring of path.rings){
+        let [a,b]=ring.at(-1);
+        for(const [u,v] of ring){
+          if((b>y)!==(v>y)&&a+(y-b)*(u-a)/(v-b)>x)crossings++;
+          a=u;b=v;
+        }
+      }
+      return crossings%2;
+    });
+  }
+  for(const height of [316,974,2317,6129]){
+    const f={...kyiv,scale:height};
+    assert(mask(target,texture,f,enabled)[3]>0);
+    assert(mask.water);
+    assert(wet(50.4472,30.556),'Dnipro channel missing at '+height);
+    assert(!wet(50.45,30.524),'water over Independence Square');
+    const before=transfers;
+    mask(target,texture,{...f,tx:f.tx+1e-6},enabled);
+    assert.equal(transfers,before);
+  }
+  assert.equal(requests,1);
+  for(const [id,,lat,lon] of city.samples){
+    const [u,v]=city.tile(lat,lon).map(n=>Math.floor(n/32));
+    for(let i=u-1;i<=u+1;i++)for(let j=v-1;j<=v+1;j++)assert(Object.hasOwn(scope.cityWater,i+'/'+j),id);
+    mask(target,texture,pose(lat,lon,500),enabled);
+    assert(mask.water,id);
+  }
+  mask(target,texture,pose(35.68,139.76,500),enabled);
+  assert(!mask.water);
+}
+console.log('OK: 15 overlay frames, CSS alignment, WebGL fallback, restored borders and cached urban paths and regional rivers');

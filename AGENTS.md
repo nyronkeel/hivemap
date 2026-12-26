@@ -18,7 +18,7 @@ Open [the local map](http://127.0.0.1:8080/). Serve both texture sets from this 
 - Normal, sync and Canvas presentation share one Three.js scene and flight pose. Ground, sky and telescope use the street camera. Preserve its transitions, restore the observing site when the telescope closes and test recovery after WebGL 2 context loss. Keep the CPU fallback.
 - `shader.js` owns the renderer, shared geometry and material lifecycle. Keep direct access to r187 program handles and multi-draw ranges isolated here. The shaders use fixed sampler slots and reconstruct the camera from the flight pose. Rebuild `vendor/three.js` only when changing the pinned dependencies or `source/three-entry.mjs`. Install `three@0.187.0` and `esbuild@0.25.12` in a temporary directory, set `NODE_PATH` to its `node_modules`, then run `node app/source/bundle-three.cjs`.
 - Keep the overview in sync with the zero-relief range of the flight camera. Check all terrain variants with `node app/source/shader-check.cjs` and compare cold startup, first descent and settled views separately.
-- Check the baked city props with `blender -b --factory-startup -t 1 --python-exit-code 1 -P app/source/city-models.py` (Blender 4.5 LTS with its glTF exporter). Use `app/source/orloj-model.py` for the Old Town Hall mesh. Append ` -- --write` only when updating packed meshes. The browser and regular builds need no Blender installation.
+- Use [Sculta](https://github.com/wrong-nebula/sculta) for new solid models. Keep it outside the browser bundle and avoid Blender and its bridges. Check existing geometry with `python3 -B app/source/city-models.py` and `python3 -B app/source/orloj-model.py` (Python 3.10+). Add `--obj DIR` to export Z-up meshes in metres for `sculta inspect --no-yup DIR/luminaire.obj`. The rooftop has open bases and the tower includes surface details. Reserve `--write` for approved mesh updates.
 - Update localized labels, tooltips and accessible names together. Check that long translations fit on narrow screens.
 - `app/source/` contains checks and data generators. Inspect a generator before running it, since it may overwrite files in `app/terrain/`. Preserve data attribution and third-party notices when changing assets or vendored code.
 
@@ -94,14 +94,15 @@ Load the tiny tile registry in `city-packs.js` first and the full `city-data.js`
 
 ```sh
 python3 -B app/source/city-catalog.py "$INPUTS/cities1000.zip" "$INPUTS/ne_10m_urban_areas.zip" app/city-data.js
+node app/source/city-water.cjs "$INPUTS/shortbread-z9" app/water-data.js
 ```
 
-Update the README counts and credits. Keep mapped extents solid and population estimates dashed. Use `CityGeo.outline` for both display and generation. Preserve measured tiles and stable lot IDs across tile seams. The separate `city-coast.py` generator packs the pinned Natural Earth land and lake masks into `app/channel-data.js`.
+Use uncompressed `x-y.pbf` Shortbread tiles in a 3×3 window at zoom 9 around each `CityGeo.samples` location for regional water. Update the README counts and credits. Keep mapped extents solid and population estimates dashed. Use `CityGeo.outline` for both display and generation. Preserve measured tiles and stable lot IDs across tile seams. The separate `city-coast.py` generator packs the pinned Natural Earth land and lake masks into `app/channel-data.js`.
 
 ## Data and releases
 
 - Write commits, pull requests, reviews, replies and repository documentation in English. Keep the localized interface in its target languages.
-- A deployment request includes a pull request, passing checks and an AI review of the latest commit. Address and reply to every finding, resolve the threads and obtain a clean review after any fixes. Only then merge, verify the main build, retain a rollback and check the deployed site.
+- A deployment request includes a pull request, passing checks and an AI review of every commit in the pull request and the full diff against its base. Include all follow-up commits. Address and reply to every finding and resolve the threads. Before merging, verify coverage of the entire commit list and a clean review of the full diff at the current PR head. Then merge, verify the main build, retain a rollback and check the deployed site.
 - Use the checked-in tiles for normal development. Running `python3 -B app/source/build.py` from the root validates tiles, writes ignored helpers for local file access and packages `HiveMap.html`. It requires Node.js and Python 3. Only the optional `--refresh-textures` flag needs Pillow and overwrites the ice, elevation and Moon derivatives.
 - The C++ terrain generators are separate from the web build. They need external source rasters and intermediate files. Work in a scratch directory with enough disk space. Compare regenerated results before replacing tracked tiles.
 - Image checks use libwebp and libjpeg command-line tools. The city network check uses synthetic traffic. Test missing layers, transport failures, provider cooldowns and switching off during a request. Keep screenshots, logs and benchmark output outside the source tree.

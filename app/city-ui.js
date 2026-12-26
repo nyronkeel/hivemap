@@ -132,9 +132,15 @@ function cityWalk(){
 }
 function cityHud(v){
   const scene=renderer?.districts,a=scene?.current(),bar=$('#cityCredit');
-  const hide=!a||a.offline||a.amount<.03;
+  const detail=a&&!a.offline&&a.amount>=.03;
+  const hide=!detail&&!renderer?.regionalWater;
   if(bar.hidden!==hide)bar.hidden=hide;
   if(bar.hidden)return;
+  if(!detail){
+    if($('#cityState').textContent)$('#cityState').textContent='';
+    $('#cityRetry').hidden=true;
+    return;
+  }
   const s=scene.stats();
   const msg=s.errors&&!s.ready?tr("Data error"):s.errors+s.ready<9?(tr("Sections")+" ")+s.ready+' / 9':
     s.errors?tr("Part of this area is unavailable"):s.demError?tr("No local terrain"):
@@ -143,7 +149,7 @@ function cityHud(v){
   $('#cityRetry').hidden=!(s.errors||s.demError);
   if(!o.streetNames||a.D>2450||v.s<.26||a.D<55)return;
   const labels=[],[l,b,c,d]=a.m,r=Math.cos(v.a),p=Math.sin(v.a),f=v.flight;
-  const focal=f.D*f.scale*Math.min(innerWidth,innerHeight),eye=scene.rise(a.ox,a.oy)+f.alt*2e7;
+  const focal=f.D*f.scale*Math.min(innerWidth,innerHeight),eye=scene.rise(a.ox,a.oy)+f.alt*2e7+(a.deckLift||0);
   for(const t of scene.tiles.values())for(const st of t.streets||[]){
     const u=t.x+st.x-a.left-a.ox,w=t.y+st.y-a.top-a.oy;
     const x=u*l+w*c,y=u*b+w*d,back=x*p+y*r,z=scene.rise(u+a.ox,w+a.oy)-eye;

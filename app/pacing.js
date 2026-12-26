@@ -5,9 +5,9 @@
 function framePacer(){
   const pixels=[4000000,3200000,2600000,2100000,1700000,1370000,1130000,950000,770000,620000,500000,400000,320000,255000,202000,161000,128000,102000];
   const initial=pixels.indexOf(950000),slowStart=pixels.indexOf(320000),lowest=pixels.indexOf(202000);
-  let terrainLevel;
+  let terrainLevel,maximum=pixels[0];
   let debt=0,previous=0,older=0,period=0,clockRate=0;
-  let level=initial,cost=30,count=0,msSince=0,pressure=0,first=0,last=pixels.length-1;
+  let level=initial,cost=30,count=0,msSince=0,pressure=0,late=0,first=0,last=pixels.length-1;
   return {
     get pixels(){return pixels[level]},
     // At 3600× a one-second GPU stall would move the Sun by 15 degrees.
@@ -37,6 +37,7 @@ function framePacer(){
     // Keep only one rung at either clamp. Otherwise long, slow flights
     // accumulate invisible steps that delay the next visible recovery.
     fit(floor,ceiling){
+      maximum=ceiling;
       first=0;last=pixels.length-1;
       while(first<last&&pixels[first+1]>=ceiling)first++;
       while(last>first&&pixels[last-1]<=floor)last--;
@@ -53,11 +54,11 @@ function framePacer(){
       terrainLevel=undefined;
       if(saved===undefined||level>=saved)return false;
       level=Math.min(last,saved);
-      count=msSince=pressure=0;cost=30;
+      count=msSince=pressure=late=0;cost=30;
       return true;
     },
     begin(slow=false){
-      count=msSince=pressure=0;cost=30;
+      count=msSince=pressure=late=0;cost=30;
       if(slow)level=Math.min(last,Math.max(slowStart,level));
     },
     update(ms,backlog=ms>43,budget=1000/30){
@@ -69,26 +70,32 @@ function framePacer(){
       cost=.8*cost+.2*Math.min(ms*(1000/30)/budget,112);
       count++;
       if(backlog)pressure++;
+      if(ms>budget*1.015)late++;
       const busy=pressure*3>=count;
       // When opaque city geometry has replaced the terrain, a low budget
       // inherited from the descent can leave street details blurred for
       // seconds. Recover only on a run of fast, unblocked submissions.
       const streetRecovery=terrainLevel!==undefined&&level>=lowest&&
         count>=8&&msSince>=125&&cost<21&&!pressure;
-      // At 30 Hz one missed refresh (50 ms on a 60 Hz display) moves
-      // the average to 36.7 ms. Keep detail through that single hiccup.
+      // React early to sustained misses, while allowing a lone missed
+      // refresh at 30 Hz to recover without reallocating the targets.
+      const sustained=count>=6&&busy&&late>=2&&msSince>count*budget*.94&&cost>31;
       const change=cost>60&&count>=3&&busy?2:
+        sustained?(cost>44?2:1):
         cost>39&&count>=5&&msSince>=260&&(busy||level<lowest)?1:
-        // A persistent queue just over budget also misses 30 Hz. Give
-        // isolated slow frames at least half a second to recover.
-        cost>34&&busy&&count>=12&&msSince>=500&&msSince>count*budget*1.05?1:
         streetRecovery||cost<24&&count>=16&&msSince>=260&&pressure*6<count?-1:0;
       if(!change){
-        if(count>30){pressure>>=1;count>>=1}
+        if(count>30){
+          msSince*=.5;pressure>>=1;late>>=1;count>>=1;
+        }
         return false;
       }
-      const next=Math.max(first,Math.min(last,level+change));
-      count=msSince=pressure=0;
+      let next=Math.max(first,Math.min(last,level+change));
+      // Skip nearly identical sizes. At 960x540 the first nominal
+      // reduction removes 3.5% of the pixels but recreates every target.
+      if(change>0&&level===first&&next<last&&pixels[first+1]>.90*maximum)next++;
+      if(change<0&&next===first+1&&pixels[next]>.90*maximum)next=first;
+      count=msSince=pressure=late=0;
       if(next===level)return false;
       level=next;
       return true;

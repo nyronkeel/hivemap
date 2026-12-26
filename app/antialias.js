@@ -12,14 +12,18 @@ function antialiasProgram(gl,batch){
   shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
     uniform highp sampler2D frame;
+    uniform vec4 frameUV; // texel size, last active texel centre
+    // CLAMP_TO_EDGE handles the lower edges. Upper taps, including the
+    // half-pixel searches, must never reach a previous, larger frame.
+    vec4 readFrame(vec2 p){return textureLod(frame,min(p,frameUV.zw),0.);}
     out vec4 result;
     // The map and glass sit above a separate dark sky canvas.
     float luma(vec4 c){return c.a*(dot(c.rgb,vec3(.299,.587,.114))+.035);}
-    float at(vec2 p){return luma(textureLod(frame,p,0.));}
+    float at(vec2 p){return luma(readFrame(p));}
     void main(){
-      vec2 texel=1./vec2(textureSize(frame,0));
+      vec2 texel=frameUV.xy;
       vec2 uv=gl_FragCoord.xy*texel,dx=vec2(texel.x,0.),dy=vec2(0.,texel.y);
-      vec4 center=textureLod(frame,uv,0.);
+      vec4 center=readFrame(uv);
       result=center;
       float m=luma(center),n=at(uv+dy),s=at(uv-dy),e=at(uv+dx),w=at(uv-dx);
       float hi=max(m,max(max(n,s),max(e,w)));
@@ -64,7 +68,7 @@ function antialiasProgram(gl,batch){
       if(weight<.005)return;
       // Input and output use straight alpha. Interpolate associated colour
       // so transparent sky pixels cannot introduce black fringes.
-      vec4 side=textureLod(frame,uv+normal,0.);
+      vec4 side=readFrame(uv+normal);
       float alpha=mix(center.a,side.a,weight);
       result=vec4(mix(center.rgb*center.a,side.rgb*side.a,weight)/max(alpha,1e-6),alpha);
     }`);
@@ -75,6 +79,7 @@ function antialiasProgram(gl,batch){
 function createAntialias(gl,main,redraw){
   const target=gl.TEXTURE_2D;
   let program,texture,width=0,height=0,limit=0,disposed=false;
+  let frameUV,activeWidth=0,activeHeight=0;
   // An optional pass must not delay startup or take down the main renderer
   // if the driver cannot link it.
   async function prepare(){
@@ -82,6 +87,7 @@ function createAntialias(gl,main,redraw){
     await batch.ready();
     if(disposed||gl.isContextLost()){releaseMapProgram(gl,pass);return}
     limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    frameUV=gl.getUniformLocation(pass,'frameUV');
     program=pass;
     redraw();
   }
@@ -94,9 +100,12 @@ function createAntialias(gl,main,redraw){
     // The sampler defaults to unit zero. Restore the main day map for
     // subsequent passes, including asynchronous atlas updates.
     gl.activeTexture(gl.TEXTURE0);
-    if(width!==w||height!==h){
+    // Reuse storage between adaptive steps. Validating each new allocation
+    // can block behind unrelated links. Retain at most 4 MB of unused RGBA8.
+    if(!texture&&width===w&&height===h)return;
+    if(!texture||width<w||height<h||width*height-w*h>1000000){
       if(texture)gl.deleteTexture(texture);
-      width=w;height=h;
+      width=w;height=h;activeWidth=0;
       texture=gl.createTexture();
       if(!texture)return;
       gl.bindTexture(target,texture);
@@ -110,10 +119,13 @@ function createAntialias(gl,main,redraw){
       gl.texParameteri(target,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
       gl.texParameteri(target,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
       gl.texParameteri(target,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-    }else if(texture)gl.bindTexture(target,texture);
-    else return;
+    }else gl.bindTexture(target,texture);
     gl.copyTexSubImage2D(target,0,0,0,0,0,w,h);
     gl.useProgram(program);
+    if(activeWidth!==w||activeHeight!==h){
+      gl.uniform4f(frameUV,1/width,1/height,(w-.5)/width,(h-.5)/height);
+      activeWidth=w;activeHeight=h;
+    }
     renderMapPass(gl,program);
     gl.useProgram(main);
     gl.bindTexture(target,dayTexture);
