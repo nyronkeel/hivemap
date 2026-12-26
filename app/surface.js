@@ -1359,7 +1359,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       cavern.stone(rock,dayTexture);
       history.clear();loaded=true;
     },
-    release(){mist.release();ocean.release();skyPoints.release()}
+    release(){history.clear();mist.release();ocean.release();skyPoints.release()}
   });
   if(starting)draw.prepareHive(true);
   const [images,{noise:noiseField,offsets,encoded}]=await Promise.all([

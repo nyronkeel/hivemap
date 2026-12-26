@@ -203,6 +203,8 @@ for(const key of ['kx','ky','bend']){
 }
 const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';return THREE')();
 const triangle=new THREE.BufferGeometry(),materials=new Map(),draws=new Map();
+const deckProbe=new THREE.BufferGeometry();
+let roadAlpha,deckAlpha;
 let accept,discard,terrain,ranges,shadowRanges,viewLens;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
@@ -285,7 +287,10 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
     assert(g.isBufferGeometry);
     if(material.name==='district-grid'||material.name==='districts'){
       assert.equal(activeProgram,material.name);
-      if(material.name==='district-grid')assert.equal(g.attributes.pos.itemSize,2);
+      if(material.name==='district-grid'){
+        assert.equal(g.attributes.pos.itemSize,2);
+        if(chunk==='1/1')roadAlpha=chunkAlpha;
+      }else if(g===deckProbe){assert.equal(kind,3);deckAlpha=chunkAlpha}
       else assert.equal(kind,g.isInstancedBufferGeometry?2:1);
     }
     if(!draws.has(material.name))draws.set(material.name,new Set());
@@ -509,6 +514,16 @@ async function test(){
   seeds.add('14/1/1');
   pose.flight.D=900/2e7;draw();
   patched();assert(!creation.stats().street);
+  // There is no painted road under an elevated span, even at altitude.
+  centre.bridges=deckProbe;
+  for(const distance of [6400,4000,900]){
+    pose.flight.D=distance/2e7;
+    deckAlpha=roadAlpha=undefined;
+    draw(180);
+    assert(roadAlpha>0);
+    assert.equal(deckAlpha,roadAlpha,'bridge and approaches must fade together at '+distance);
+  }
+  delete centre.bridges;
   // Both positions have the same snapped shadow bounds. Only the tree
   // draw distance changes, so the cached caster mask must be invalidated.
   options.woods=true;

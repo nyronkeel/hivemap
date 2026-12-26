@@ -602,20 +602,43 @@ function cityStream(accept,discard,heights,detail){
     for(const t of available)if(t.relief)joinRelief(out,t);
     for(const t of tiles.values()){
       if(t.relief||dem.get(t.parent)?.pixels)continue;
-      // Extend the closest measured edge while a neighbouring DEM is in
-      // flight. Keep the relief on all tiles that survived a pan.
+      // Only read completed tiles. A pending parent can span two children
+      // on either axis, so measure distance from the actual source edge.
       const score=u=>(t.x-u.x)**2+(t.y-u.y)**2;
-      const near=available.reduce((a,b)=>score(a)<score(b)?a:b);
-      const edge=near.relief?null:border(dem.get(near.parent).pixels,near.x,near.y,near.x-t.x,near.y-t.y);
+      const closest=(a,b)=>a&&score(a)<score(b)?a:b;
+      const side=available.filter(u=>u.y===t.y).reduce(closest,null);
+      const end=available.filter(u=>u.x===t.x).reduce(closest,null);
+      const base=64*((t.y-anchor.top)*192+t.x-anchor.left);
+      function profile(u){
+        const dx=u.x-t.x,dy=u.y-t.y;
+        if(!u.relief)return border(dem.get(u.parent).pixels,u.x,u.y,dx,dy);
+        const start=base+64*(dx+dy*192)+(dx<0?63:0)+(dy<0?63*192:0);
+        if(!dx||dy)return words.subarray(start,start+(dx?1:64));
+        const edge=new Uint32Array(64);
+        for(let j=0;j<64;j++)edge[j]=words[start+j*192];
+        return edge;
+      }
+      const edge=profile(side||end||available.reduce(closest));
+      if(side&&end){
+        // Blend packed heights by inverse squared distance. The next
+        // stitch replaces this temporary surface with the measured DEM.
+        const other=profile(end);
+        const a=new Uint8Array(edge.buffer,edge.byteOffset,256);
+        const b=new Uint8Array(other.buffer,other.byteOffset,256);
+        const read=(p,i)=>p[i]*65536+p[i+1]*256+p[i+2];
+        const x0=64*(side.x-t.x)+(side.x<t.x?63:0);
+        const y0=64*(end.y-t.y)+(end.y<t.y?63:0);
+        for(let j=0;j<64;j++)for(let i=0;i<64;i++){
+          const x2=(x0-i)**2,y2=(y0-j)**2,k=4*(base+192*j+i);
+          const z=Math.round((read(a,4*j)*y2+read(b,4*i)*x2)/(x2+y2));
+          out[k]=z>>16;out[k+1]=z>>8;out[k+2]=z;out[k+3]=255;
+        }
+        continue;
+      }
       for(let j=0;j<64;j++){
-        const row=near.y===t.y?j:near.y>t.y?0:63;
-        const src=((near.y-anchor.top)*64+row)*192+(near.x-anchor.left)*64;
-        const dst=((t.y-anchor.top)*64+j)*192+(t.x-anchor.left)*64;
-        if(edge){
-          if(near.x===t.x)words.set(edge,dst);
-          else words.fill(edge[near.y===t.y?j:0],dst,dst+64);
-        }else if(near.x===t.x)words.copyWithin(dst,src,src+64);
-        else words.fill(words[src+(near.x>t.x?0:63)],dst,dst+64);
+        const dst=base+192*j;
+        if(end)words.set(edge,dst);
+        else words.fill(edge[side?j:0],dst,dst+64);
       }
     }
     demReady=true;heights(out);dirty=true;

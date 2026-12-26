@@ -2104,8 +2104,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       if(traffic)gl.uniform2fv(u.curvature,fleet.curvature);
     }
     let bound=false;
-    for(let kind=0;kind<=(volume?(hasBridges?3:2):0);kind++){
-      if(kind===1&&!o.buildings||kind===2&&!o.woods)continue;
+    for(let kind=0;kind<=(hasBridges?3:2);kind++){
+      // Elevated spans replace the painted road and fade with its approaches.
+      const layerAlpha=kind===1||kind===2?amount*volume:amount;
+      if(!layerAlpha||kind===1&&!o.buildings||kind===2&&!o.woods)continue;
       const loc=kind?meshU:u;
       if(kind){
         // A trees-only frame skips buildings. Bind on the first enabled kind.
@@ -2122,7 +2124,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(kind===2&&(!t.trees||!(treeSlots & (1<<t.slot))))continue;
         const g=kind===0?grid:kind===1?t.blocks:kind===3?t.bridges:treeView(t.trees,t.x-left-ox,t.y-top-oy);
         if(!g)continue;
-        const opacity=amount*(kind?volume:1)*(kind===2?t.treeFade:1);
+        const opacity=kind===2?layerAlpha*t.treeFade:layerAlpha;
         gl.uniform4f(loc.chunk,t.x-left,t.y-top,t.slot,opacity*fade);
         if(kind!==2)gl.uniform2f(loc.tileSpan,t.span,t.southSpan);
         if(kind===0){

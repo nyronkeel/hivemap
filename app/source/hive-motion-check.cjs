@@ -67,7 +67,8 @@ for(let i=count-448;i<count;i++){
   const p=rock.vertices;
   assert(Math.hypot(p[i*8],p[i*8+1])>95,'mesh ends before the horizon fades');
 }
-const history=Function(read('surface')+';return hiveHistory()')();
+const surface=read('surface');
+const history=Function(surface+';return hiveHistory()')();
 const v={zoom:.067,x:480,y:300,a:0,s:.81,c:.58,r:23};
 const o={moving:false,cloudShift:0,waveTime:0,shellOpacity:70,fog:60,stars:100};
 const sun={lon:10,lat:0},canvas={width:960,height:600};
@@ -261,8 +262,7 @@ for(let i=0;i<3;i++){
 console.log('Full-size hive tiles registered, chart errors',diff.map((d,i)=>(d/num[i]).toFixed(2)));
 
 function entrance(precompute,link){
-  const source=read('surface');
-  const prepare=source.slice(source.indexOf('async function prepareHiveScene('),source.indexOf('async function linkHive('));
+  const prepare=surface.slice(surface.indexOf('async function prepareHiveScene('),surface.indexOf('async function linkHive('));
   return Function('precomputeScene','linkHive',`
     const prepared={pending:true,regionSize:128},makeCellSkies=()=>({}),basinZones=a=>a;
     let linked,neighbours;
@@ -314,6 +314,9 @@ function streamFixture(load,callbacks,startup=false){
 // Run a background Canvas load and a WebGL approach before the idle timer.
 async function checkStream(early,startup=false){
   const requests=[],shown=[];
+  // Use the surface's actual callback with only the GL targets stubbed.
+  const body=surface.slice(surface.indexOf('streamHive(draw,{')).match(/release\(\)\{([^{}]*)\}/)[1];
+  const release=Function('history','mist','ocean','skyPoints',body),target={release(){}};
   let rock;
   const {renderer,state,timers,fire}=streamFixture(key=>{
     requests.push(key);
@@ -322,6 +325,7 @@ async function checkStream(early,startup=false){
   },{
     starting:startup?()=>state.renderer===null:undefined,
     alive:()=>true,preview:image=>shown.push(image),
+    release:early?()=>release(history,target,target,target):undefined,
     prepare:early?async()=>{}:undefined,finish:image=>shown.push(image)
   },startup);
   renderer.prepareHive(false);
@@ -353,6 +357,12 @@ async function checkStream(early,startup=false){
   assert(!renderer.hivePending());
   renderer.prepareHive(false);renderer.prepareHive(true);
   assert.equal(timers.size,0,'reuse the completed scene');
+  if(early){
+    v.zoom=.067;history.clear();assert(!frame());assert(frame());
+    renderer.prepareHive(false,false);fire(2200);renderer.prepareHive(true);
+    assert(!frame(),'redraw the world after the hidden tab released its ocean buffer');
+    assert(frame());
+  }
   assert.deepEqual(shown,['hive','ledge']);
   assert.deepEqual(requests,early?['hive','ledge','basin','ledge','basin']:['hive','ledge']);
 }

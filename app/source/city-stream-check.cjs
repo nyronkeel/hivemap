@@ -30,10 +30,11 @@ function fetch(url,{signal,credentials}){
   vectorPeak=Math.max(vectorPeak,[...pending].filter(r=>r.key.startsWith('14/')).length);
   return new Promise((resolve,reject)=>{
     signal.addEventListener('abort',()=>{pending.delete(request);reject(signal.reason)},{once:true});
-    if(!hold(key))resolve({
+    request.release=()=>resolve({
       ok:true,headers:{get:()=>null},
       arrayBuffer:async()=>new TextEncoder().encode(key).buffer
     });
+    if(!hold(key))request.release();
   }).finally(()=>pending.delete(request));
 }
 class Worker{
@@ -330,6 +331,28 @@ async function test(){
   assert(transition>100&&transition<150);
   stream.update(at(4005,5002));await next();
   assert.equal(z(15,30),transition,'retained coarse tile keeps the measured join');
+  stream.reset();
+
+  // Pan diagonally into the last pending parent. Each axis climbs half a
+  // metre per sample. Both measured edges span two children after the pan.
+  OffscreenCanvas.prototype.getImageData=function(){
+    const [,x,y]=this.key.split('/').map(Number),data=Buffer.alloc(256*256*4);
+    const origin=100+128*(x-1251+y-1501);
+    for(let j=0;j<256;j++)for(let i=0;i<256;i++)
+      data.writeUInt32BE((32768+origin+(i+j)*.5)*65536+255,4*(j*256+i));
+    return {data};
+  };
+  hold=key=>key==='12/1251/1501';
+  stream.update(a);await next();
+  assert.equal(pending.size,1);
+  stream.update(b);assert(stream.demReady());
+  for(let i=64;i<192;i++){
+    assert(Math.abs(z(64,i)-z(63,i))<=.5,'pending DEM must meet its west edge at row '+i);
+    assert(Math.abs(z(i,64)-z(i,63))<=.5,'pending DEM must meet its north edge at column '+i);
+  }
+  [...pending].find(r=>hold(r.key)).release();await next();
+  for(let y=0;y<192;y++)for(let x=0;x<192;x++)
+    assert.equal(z(x,y),100+(x+y-128)*.5,'measured DEM replaces the entire temporary join');
   stream.reset();
   console.log('OK — city projection, 44 seeds, DEM seams, priority, cache, cancellation, offline mode');
 }
