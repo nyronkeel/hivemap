@@ -39,13 +39,14 @@ const skyVolumeGLSL = `
   // The outer worlds have no terrestrial coordinates. Their cloud deck
   // and vortex use only the static 3D noise volume, even during GFS uploads.
   float outerNoise(vec2 p) {
-    vec4 n=textureLod(vaporNoise,vec3(p,.43),0.);
-    vec4 high=textureLod(vaporNoise,vec3(p*4.6+.19*n.xy,.79),0.);
+    vec3 plane=cloudPlane(p);
+    vec4 n=textureLod(vaporNoise,plane+.43,0.);
+    vec4 high=textureLod(vaporNoise,plane.zxy*4.6+.19*n.xyz+.79,0.);
     float field=dot(n,vec4(.34,.23,.14,.08))+dot(high,vec4(.07,.06,.05,.03));
     return smoothstep(.405,.695,field);
   }
   float outerClouds(vec2 p) {
-    return outerNoise(p*2.7+vec2(.52+air.x,.45));
+    return distantDeck(p,air.x,view.z);
   }
   // Storm over the abyssal sea. Wind the turbulence into spiral
   // bands with an open eye. The overview and the volume use the same field.
@@ -70,11 +71,12 @@ const skyVolumeGLSL = `
     vec3 profile;
     vec2 flow;
     float mask;
+    vec3 bend;
   };
   FlightCloud flightCloudAt(vec2 xy, float age, float blend) {
     float r2=dot(xy,xy);
     float edge=smoothstep(.94*.94,1.,r2);
-    FlightCloud outside=FlightCloud(vec3(.25,.47,.28),vec2(.0000012,-.0000005),0.);
+    FlightCloud outside=FlightCloud(vec3(.25,.47,.28),vec2(.0000012,-.0000005),0.,vec3(0.));
     if(edge>0.){
       // Crossfade while still inside the forecast domain. The standalone
       // disk has no outer weather field, so its cloud deck thins to zero.
@@ -101,20 +103,19 @@ const skyVolumeGLSL = `
     float mask = advectedCover(uv-velocity*age,uv+velocity*(2400.-age),blend);
     // Differential of the equal-area disk radius sin(colatitude / 2).
     vec2 radial = xy/max(length(xy),1.e-8);
-    vec2 east = vec2(radial.y,-radial.x);
-    float c = cos(.5*PI*uv.y);
-    vec2 flow = (east*wind.x/max(c,.18)-radial*wind.y*c)*(.5*PI/20015115.);
+    vec2 flow = chartWind(radial,wind,uv.y);
+    vec3 deck=localDeck(xy,flow,age,blend);
+    mask=deckCover(mask,deck.x)*deckOpacity(deck.x);
     return FlightCloud(mix(profile,outside.profile,edge),mix(flow,outside.flow,edge),
-                       mix(mask*oceanCloud(xy),outside.mask,edge));
+                       mix(mask,outside.mask,edge),deck.yzx*(1.-edge));
   }
 
   // Two phases let advected features wrap at 2400 seconds without jumping.
-  vec4 flightTurbulence(vec3 p, vec2 flow, float age, float blend) {
+  vec4 flightTurbulence(vec3 p, vec2 flow, float age, float blend,vec3 bend) {
     // Tilt the periodic 3D field off the map axes. Broad vertical
     // correlation lets the cloud crowns grow out of the lower layer.
-    const mat3 basis=mat3(.8,0.,-.6, -.36,.8,-.48, .48,.6,.64);
-    vec3 a=basis*vec3((p.xy-flow*age)*167.,p.z*76.);
-    vec3 shift=basis*vec3(flow*(2400.*167.),0.);
+    vec3 a=cloudPlane(p.xy-flow*age)*167.+vec3(-.535,-.323,.781)*p.z*76.+bend;
+    vec3 shift=cloudPlane(flow)*(2400.*167.);
     return advectedNoise(a,a+shift,blend);
   }
 
@@ -194,6 +195,11 @@ const skyVolumeGLSL = `
     if(world.x<.9&&dot(middle.xy,middle.xy)>1.)mid.mask=max(mid.mask,vortex(middle.xy*world.x));
     if(count==1){front=mid;back=mid;}
     if(max(mid.mask,max(front.mask,back.mask)) < .002) return base;
+    // Break the lattice of the short-period lobes with the lower-frequency
+    // bank. Reuse this deformation for the sun ray and the camera ray.
+    vec3 qBank=cloudPlane(middle.xy-mid.flow*age)*42.1+.63*mid.bend;
+    vec3 bank=advectedNoise(qBank,qBank+cloudPlane(mid.flow)*(2400.*42.1),blend).xyz-.5;
+    vec3 bend=.89*mid.bend+.38*bank;
     vec3 light = flightSun(middle.xy);
     float day = mix(1.,smoothstep(-.18,.12,light.z),sun.w);
     float lowSun = exp(-abs(light.z)*6.)*sun.w;
@@ -240,14 +246,14 @@ const skyVolumeGLSL = `
       vec3 h = (vec3(z)-vec3(.18,.49,.82))/vec3(.195,.29,.145);
       float vertical = dot(profile,exp(-h*h)*vec3(2.85,2.1,3.55));
       vertical=mix(vertical,1.,integral);
-      vec4 n=flightTurbulence(p,flow,age,blend);
-      float loft=dot(n-.5,shape);
+      vec4 n=flightTurbulence(p,flow,age,blend,bend);
+      float loft=dot(n-.5,shape)+.19*bank.x;
       // Skip unresolved erosion in the single-sample motion pass.
       // Carry the secondary eddies along with the same wind as the mass.
       float relief=0.;
       if(steps>1){
-        vec3 curl=vec3((p.yx-flow.yx*age)*462.,p.z*309.)+.096*n.zxy;
-        vec4 eddy=advectedNoise(curl,curl+vec3(flow.yx*(2400.*462.),0.),blend)-.5;
+        vec3 curl=cloudPlane(p.yx-flow.yx*age)*462.+vec3(.274,-.433,.862)*p.z*309.+.14*n.zxy+bend.zxy;
+        vec4 eddy=advectedNoise(curl,curl+cloudPlane(flow.yx)*(2400.*462.),blend)-.5;
         float plume=dot(eddy.xy,vec2(.36,.19));
         float erosion=dot(abs(eddy.zw),vec2(.21,.105))-.052;
         relief=micro*(plume-erosion);
@@ -260,8 +266,8 @@ const skyVolumeGLSL = `
       float cover=.17+.66*crown;
       if(steps>=10&&density>.015){
         vec3 q=p+light*min(.00046,.3*span);
-        vec4 nSun=flightTurbulence(q,flow,age,blend);
-        float toward=dot(nSun-.5,shape);
+        vec4 nSun=flightTurbulence(q,flow,age,blend,bend);
+        float toward=dot(nSun-.5,shape)+.19*bank.x;
         cover=mix(cover,smoothstep(-.13,.14,toward-threshold),.76);
       }
       // Protruding lobes catch more sunlight than recessed pockets.

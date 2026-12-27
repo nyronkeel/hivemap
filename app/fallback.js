@@ -12,6 +12,17 @@ function rockPlane(v,z,plane=0){
   return {x:(1-scale)*f.ex*f.ratio,y:(1-scale)*f.ey*f.ratio,scale};
 }
 
+// Invert the smoothstep used to raise the shelf, then follow each
+// buttress separately. A uniform zoom floods the narrower rock spurs.
+function lakeContour(bank,height){
+  const t=.5+Math.sin(Math.asin(2*height-1)/3);
+  const path=new Path2D();
+  for(let k=0;k<bank.length;k+=4)
+    path.lineTo(bank[k]+t*bank[k+2],bank[k+1]+t*bank[k+3]);
+  path.closePath();
+  return path;
+}
+
 // Coordinates are in tile units relative to the projected centre. Allow
 // three tile texels for antialiasing and filtering, plus two screen pixels.
 function rockProjector(v,canvas,size,dx,dy,scale,target){
@@ -76,6 +87,23 @@ function cpuWave(x,y,t,detail){
   return .49*swell+.32*cross+.19*detail*Math.sin(6.42*x+17.1*y-2.91*t+swell+1.3*cross);
 }
 
+// The map and ground observer sample a 512² field in wind coordinates.
+// Broad oblique fronts bend the finer banks. The lattice has a much
+// longer period than the source and the streaks cross it at another angle.
+function canvasCloudMass(field,x,y){
+  const u=.0061*x+.0037*y,v=.0133*y-.0079*x;
+  const i=Math.floor(u),j=Math.floor(v),a=ease01(u-i),b=ease01(v-j);
+  const k=1523*i+29989*j;
+  const top=(1-a)*field[k&262143]+a*field[(k+1523)&262143];
+  const bottom=(1-a)*field[(k+29989)&262143]+a*field[(k+31512)&262143];
+  const front=top+(bottom-top)*b-119;
+  const body=(Math.floor(.79*x+.17*y+.28*front)&511)+
+    512*(Math.floor(.81*y-.21*x-.15*front)&511);
+  const wisp=(Math.floor(.38*x+.29*y-.17*front)&511)+
+    512*(Math.floor(1.37*y-.86*x+.39*front)&511);
+  return Math.max(0,Math.min(255,.68*field[body]+.32*field[wisp]+.46*front));
+}
+
 function createFallback(canvas, images) {
   'use strict';
   // Both perspective steps read back the completed map. Keep both sides
@@ -102,7 +130,7 @@ function createFallback(canvas, images) {
   const clouds=layer(N),lights=layer(N);
   const source={};
   for(const key of ['day','elevation']){images[key]?.close?.();delete images[key]}
-  for(const key of ['land','lights']){
+  for(const key of ['land','lights','pack']){
     source[key]=images[key];
     delete images[key]; // ownership passes to this renderer
   }
@@ -147,7 +175,7 @@ function createFallback(canvas, images) {
       const x=((i%M+.5)*2/M-1)*shelfHalf,y=((Math.floor(i/M)+.5)*2/M-1)*shelfHalf;
       const distance=Math.hypot(x,y);
       const r=Hive.chartRadius(x,y,distance*OUTER_RATIO,true)/OUTER_RATIO;
-      nightFade[i]=1-smooth((r-1)/(shelfEnd-1));
+      nightFade[i]=1-shelfLightBlend(r*OUTER_RATIO);
       if(!nightFade[i])continue;
       const lat=(atlas?Carto.latitude(r):90-180*Math.min(1,r))*tau/360;
       const radial=Math.cos(lat)/distance;
@@ -258,6 +286,24 @@ function createFallback(canvas, images) {
     }
     context.putImageData(image,l,t);
   }
+  // Rasterise each deck once. Neighbouring basins share one field across
+  // their divides instead of stamping a copy inside every dome.
+  function cloudDeck(density,neighbours){
+    const tile=layer(512),image=tile.createImageData(512,512),out=image.data;
+    const span=neighbours?Hive.span:1,scale=neighbours?2.43:1;
+    for(let y=0,k=0;y<512;y++)for(let x=0;x<512;x++,k+=4){
+      const r=Math.hypot(x-256,y-256)*span/256;
+      if(r>span)continue;
+      const edge=neighbours?smooth((r-.85)/.15)*(1-smooth((r-8.6)/.55)):
+        smooth((r-OUTER_RATIO)/.04)*(1-smooth((r-.85)/.15));
+      if(!edge)continue;
+      const n=canvasCloudMass(density,(x-256)*scale,(y-256)*scale);
+      out[k]=203+.10*n;out[k+1]=222+.09*n;out[k+2]=248+.027*n;
+      out[k+3]=n*edge;
+    }
+    tile.putImageData(image,0,0);
+    return tile.canvas;
+  }
   // Keep the fog tile seamless when the camera moves beyond the mapped area.
   function surroundings() {
     const tile = layer(512,512,true);
@@ -274,7 +320,6 @@ function createFallback(canvas, images) {
       return (1-b)*((1-a)*slice(i,j,z)+a*slice(i+1,j,z))+
         b*((1-a)*slice(i,j+1,z)+a*slice(i+1,j+1,z));
     }
-    const cloudTile=layer(512),cloudImage=cloudTile.createImageData(512,512);
     const hazeImage=tile.createImageData(512,512),density=new Uint8Array(512*512);
     for(let y=0;y<512;y++)for(let x=0;x<512;x++){
       const i=4*(x+y*512);
@@ -282,7 +327,7 @@ function createFallback(canvas, images) {
       const f=.37*fogSample(x+warp,y,64,5)+.31*fogSample(y,x-warp,96,10)+
         .19*fogSample(x+y,y-x,160,21)+.13*fogSample(y,x,512,30);
       t[i]=60+151*f;t[i+1]=85+136*f;t[i+2]=113+117*f;t[i+3]=255;
-      const h=hazeImage.data,cloud=cloudImage.data;
+      const h=hazeImage.data;
       h[i]=7+6*f;h[i+1]=18+10*f;h[i+2]=33+17*f;h[i+3]=255;
       // Higher-frequency channels give the cloud edge detail without
       // changing the lower-frequency haze used for the ice and the sea.
@@ -290,14 +335,9 @@ function createFallback(canvas, images) {
         .18*fogSample(x-2*y,y+x,176,112)+.09*fogSample(y+warp,x,512,126);
       const n=smooth((.45*f+.55*fine-.405)/.26);
       density[i>>2]=255*n;
-      // Feather the deck at the central ice and at the edge of the cell.
-      const r=Math.hypot(x-256,y-256)/256;
-      cloud[i]=212;cloud[i+1]=230;cloud[i+2]=252;
-      cloud[i+3]=255*n*smooth((r-OUTER_RATIO)/.04)*(1-smooth((r-.85)/.15));
     }
     tile.putImageData(hazeImage,0,0);
     const haze=ctx.createPattern(tile.canvas,'repeat');
-    cloudTile.putImageData(cloudImage,0,0);
     fogTile.putImageData(mist,0,0);
     const fogBank=ctx.createPattern(fogTile.canvas,'repeat');
     const ice=layer(N,N,true);
@@ -358,7 +398,7 @@ function createFallback(canvas, images) {
       swirl.data[k+3]=255*eye*body*(1-smooth(r-.28));
     }
     storm.putImageData(swirl,0,0);
-    const world={ice:ice.canvas,iceData,haze,fogBank,density,clouds:cloudTile.canvas,guide:guide.canvas,storm:storm.canvas};
+    const world={ice:ice.canvas,haze,fogBank,density,clouds:cloudDeck(density,false),guide:guide.canvas,storm:storm.canvas};
     return {...world,sample};
   }
   function preview(image){
@@ -421,7 +461,7 @@ function createFallback(canvas, images) {
   // Only the dry plateau is shared. The lip and water below each opening
   // must project at their own elevations before the final pinhole warp.
   const horizon=90;
-  let plateau,lakes,basinPreview;
+  let plateau,lakes,basinPreview,basinFilm;
   function distantCaverns(){
     const side=N===1024?768:1024;
     const sheet=layer(side);
@@ -430,12 +470,34 @@ function createFallback(canvas, images) {
       const preview=layer(256);
       preview.imageSmoothingQuality='high';
       preview.drawImage(world.hive,0,0,256,256);
-      basinPreview=preview.canvas;
-      for(const lake of lakes)for(const edge of ['lip','floor']){
-        const path=new Path2D();
-        for(const [x,y] of lake[edge])path.lineTo(x,y);
-        path.closePath();lake[edge]=path;
+      // Reinforce the same thin shelves that would disappear in the
+      // reduction. Draw all contacts once, never per lake or per frame.
+      preview.translate(128,128);preview.scale(128/Hive.span,128/Hive.span);
+      function outline(points){
+        preview.moveTo(...points[0]);
+        for(const [x,y] of points)preview.lineTo(x,y);
+        preview.closePath();
       }
+      preview.beginPath();
+      for(const cell of Hive.cells)outline(cell.edge);
+      preview.lineWidth=.21;preview.strokeStyle='#b8e4f9cc';preview.stroke();
+      preview.beginPath();
+      for(const cell of Hive.cells)for(const {rim} of cell.bands)outline(rim);
+      for(let j=0;j<2;j++){
+        for(let i=0;i<512;i+=8){
+          const a=i*tau/512,r=Hive.centralRims[i*2+j];
+          if(!i)preview.moveTo(r,0);
+          else preview.lineTo(r*Math.cos(a),r*Math.sin(a));
+        }
+        preview.closePath();
+      }
+      preview.lineWidth=.075;preview.strokeStyle='#ace6ffbb';preview.stroke();
+      basinPreview=preview.canvas;
+      basinFilm=ctx.createRadialGradient(-1,-1,0,0,0,8.9);
+      basinFilm.addColorStop(0,'#83deef66');
+      basinFilm.addColorStop(.56,'#14719875');
+      basinFilm.addColorStop(.87,'#0c4967c9');
+      basinFilm.addColorStop(1,'#87dbe2ed');
     }
     sheet.translate(side/2,side/2);sheet.scale(side/(2*horizon),side/(2*horizon));
     sheet.fillStyle='#434950';sheet.fillRect(-horizon,-horizon,2*horizon,2*horizon);
@@ -480,6 +542,7 @@ function createFallback(canvas, images) {
     ctx.moveTo(10.3,0);ctx.arc(0,0,10.3,0,tau);ctx.clip('evenodd');
     ctx.globalAlpha=o.hiveFade??1;
     ctx.drawImage(plateau,-horizon,-horizon,2*horizon,2*horizon);
+    const {volume,lakeDepth}=oceanState(v,o);
     for(const lake of lakes){
       const {x:u,y:w,level,angle,mirror,scale}=lake;
       const X=dx+radius*(ca*u-sa*w),Y=dy+radius*s*(sa*u+ca*w);
@@ -487,20 +550,42 @@ function createFallback(canvas, images) {
          Y< -11.2*radius*s||Y>canvas.height+11.2*radius*s)continue;
       const strength=1-smooth((Math.hypot(u,w)-16)/70);
       if(!strength)continue;
+      lake.lip??=lakeContour(lake.bank,1);
+      lake.floor??=lakeContour(lake.bank,0);
       ctx.save();ctx.translate(u,w);ctx.clip(lake.lip);
       ctx.globalAlpha*=strength;
       ctx.fillStyle='#192330';ctx.fill(lake.lip);
+      if(rock){
+        ctx.save();ctx.translate(-u,-w);
+        ctx.globalAlpha*=.24;ctx.fillStyle=rock;
+        ctx.fillRect(u-11,w-11,22,22);ctx.restore();
+      }
       // Intersect the ray from the eye through the floor with the upper
       // plane. Clipping there makes the near wall occlude the water.
       const {x:fx,y:fy,scale:ratio}=rockPlane(v,level,top);
+      ctx.save();
       ctx.translate(fx-u*(1-ratio),fy-w*(1-ratio));
       ctx.scale(ratio,ratio);ctx.clip(lake.floor);
       ctx.fillStyle='#0f324b';ctx.fill(lake.floor);
       ctx.rotate(-angle);ctx.scale(mirror,1);
       const half=Hive.span/scale;
-      ctx.globalAlpha*=.52;
+      ctx.globalAlpha*=.88;
       const texture=2*half*radius*ratio>256?world.hive:basinPreview;
       ctx.drawImage(texture,-half,-half,2*half,2*half);
+      ctx.restore();
+      if(lakeDepth>0){
+        // Project the surface separately from the chart. The upper lip
+        // still hides both at shallow angles. Cache the local waterline.
+        if(lake.depth!==lakeDepth){
+          lake.surface=lakeContour(lake.bank,clamp(lakeDepth/(top-level)));
+          lake.depth=lakeDepth;
+        }
+        const water=rockPlane(v,level+lakeDepth,top);
+        ctx.translate(water.x-u*(1-water.scale),water.y-w*(1-water.scale));
+        ctx.scale(water.scale,water.scale);
+        ctx.globalAlpha*=volume;
+        ctx.fillStyle=basinFilm;ctx.fill(lake.surface);
+      }
       ctx.restore();
     }
     ctx.restore();
@@ -677,7 +762,7 @@ function createFallback(canvas, images) {
     {
       const dst=polar,n=N;
       const image=dst.createImageData(n,n),out=image.data;
-      const noise=(x,y)=>world.density[(x&511)+512*(y&511)]/255;
+      const scale=896/n;
       for(let j=0,k=0;j<n;j++){
         for(let i=0;i<n;i++,k+=4){
           const p=k>>2;
@@ -686,9 +771,8 @@ function createFallback(canvas, images) {
           // As in the volume shader, break up stretched ocean arcs with
           // detail in disk space. Leave the observed positions on land intact.
           const ocean=smooth((v-.36)/.3)*(1-land[p]/255);
-          const macro=noise(i>>1,j>>1),detail=noise(j+53,37-i);
-          const field=.55*macro+.30*detail+.15*noise(i+j,i-j);
-          const a=observed(u,clamp(v+.065*(macro-.5)*ocean));
+          const field=canvasCloudMass(world.density,(i-n/2)*scale,(j-n/2)*scale)/255;
+          const a=observed(u,clamp(v+.065*(field-.5)*ocean));
           const density=clamp(.65+.57*field-ocean*(.59-.33*field));
           out[k]=235;out[k+1]=245;out[k+2]=255;out[k+3]=a*density*fade[p]/255;
         }
@@ -701,39 +785,59 @@ function createFallback(canvas, images) {
     finish(photo){rock=rockPattern(photo);cave=plateau=null}
   });
   return draw;
-  // Cache a translucent annulus at the foot of each dome.
+  // Both shelf canvases use one readback of the periodic calving field.
   function paintShelf(outer=false){
+    if(!world.pack){
+      const {width,height}=source.pack,src=layer(width,height,true);
+      src.drawImage(source.pack,0,0);
+      const rgba=src.getImageData(0,0,width,height).data;
+      src.canvas.width=1;
+      const data=new Uint8Array(width*height);
+      for(let i=0;i<data.length;i++)data[i]=rgba[4*i];
+      world.pack={width,height,data};
+      source.pack.close?.();delete source.pack;
+    }
+    const {width,height,data}=world.pack;
     const n=N, tile=layer(n,n,true),img=tile.createImageData(n,n),d=img.data;
-    const step=2.25/n,half=outer?.64:shelfHalf*OUTER_RATIO,pitch=2*half/n;
+    const half=outer?.64:shelfHalf*OUTER_RATIO,pitch=2*half/n;
     const px=(outer?1/2.78:OUTER_RATIO)/pitch;
-    const fold=v=>Math.abs(v-2*Math.floor(v*.5)-1);
-    // Match the fixed bilinear chart samples used by both GL passes.
+    const step=2.25/512,pad=Math.SQRT2*step;
+    // Both dimensions are powers of two. Wrap all four texels, including
+    // the pair on either side of the zero meridian, before interpolating.
     const sample=(u,v)=>{
-      const x=Math.max(0,Math.min(n-1.001,u*n-.5)),y=Math.max(0,Math.min(n-1.001,v*n-.5));
-      const i=Math.floor(x),j=Math.floor(y),p=x-i,q=y-j,k=i+j*n,a=world.iceData;
-      return ((1-q)*(a[k]*(1-p)+a[k+1]*p)+q*(a[k+n]*(1-p)+a[k+n+1]*p))/255;
+      const x=u*width-.5,y=v*height-.5,i=Math.floor(x),j=Math.floor(y);
+      const p=x-i,q=y-j,a=i&(width-1),b=(i+1)&(width-1);
+      const top=(j&(height-1))*width,bottom=((j+1)&(height-1))*width;
+      return ((1-q)*(data[top+a]*(1-p)+data[top+b]*p)+
+               q*(data[bottom+a]*(1-p)+data[bottom+b]*p))/255;
     };
-    const offshore=(u,v,start)=>sample(fold(u),start+.32*fold(v));
     for(let j=0;j<n;j++)for(let i=0;i<n;i++){
-      let x=(i+.5-n/2)*pitch,y=(j+.5-n/2)*pitch,r2=x*x+y*y,r;
-      if(r2<(outer?.39:.835*OUTER_RATIO)**2||r2>half*half)continue;
-      [x,y,r]=outer?secondShelf(x,y):firstShelf(x,y);
-      if(r<=.845||r>=shelfEnd)continue;
-      const h=glacierHeight(x,y),g=ridgesAt(x,y);
-      const slope=(h-glacierHeight(x-step,y-step))*.0038/step;
-      const swash=offshore(1.23*x-.63*y+.31,1.88*x+3.94*y+.75,.155);
-      const chips=offshore(-1.93*x-1.8*y+.24,6.4*x-6.57*y+.24,.115);
-      const light=clamp(.65+.55*(h-.26)+slope+.21*(g-.46)+.1*(chips-.5));
-      const land=shelfCoverage(shelfSample(x,y),px);
-      const margin=1-smooth((Math.abs(r-1)-.025)/.082);
-      const t=sample(.5+x/3.24,.5+y/3.24);
-      const plate=smooth((t-.24)/.5),crack=.68*land*(1-plate);
-      const ice=Math.max(land,floeCoverage(plate,swash,chips,margin,px));
+      const u=(i+.5-n/2)*pitch,v=(j+.5-n/2)*pitch;
+      const [x,y,r]=outer?secondShelf(u,v):firstShelf(u,v);
+      // Only cull outside makeGlacier's full bilinear footprint, after
+      // mapping the irregular divide back to its own chart coordinates.
+      if(r<.84-pad||r>1.114+pad)continue;
+      const h=shelfSample(x,y),land=shelfCoverage(h,px);
+      const u1=.78*x-.32*y,v1=.64*x+1.56*y;
+      let plate=sample(u1,v1),ice=Math.max(land,floeCoverage(h,plate,px));
+      if(ice<1&&h>.045){
+        const chip=sample(3.8*u1-1.35*v1,5.4*u1+3.8*v1);
+        const area=floeCoverage(h-.032,chip,px);
+        plate+=(chip-plate)*area*(1-ice);
+        ice=Math.max(ice,area);
+      }
+      const alpha=ice+(1-ice)*smooth((h-.07)/.15);
+      if(alpha<=0)continue;
+      const slope=land>0?(glacierHeight(x+step,y+step)-glacierHeight(x-step,y-step))*.0029/step:0;
+      const light=clamp(.63+.43*(h-.2)+slope+.31*(plate-.5));
+      const crack=1-smooth((plate-.16)/.17);
+      // Canvas stores straight alpha. Fade only the water at the seam.
+      const snow=ice*(1-crack)/alpha,blue=ice*crack/alpha,water=1-ice/alpha;
       const k=(j*n+i)*4;
-      d[k]=(9+ice*(83+157*light))*(1-crack)+41*crack;
-      d[k+1]=(52+ice*(85+115*light))*(1-crack)+107*crack;
-      d[k+2]=(82+ice*(95+78*light))*(1-crack)+148*crack;
-      d[k+3]=255*shelfWeight(r);
+      d[k]=9*water+(81+163*light)*snow+(15+31*light)*blue;
+      d[k+1]=52*water+(137+115*light)*snow+(61+49*light)*blue;
+      d[k+2]=82*water+(178+77*light)*snow+(100+57*light)*blue;
+      d[k+3]=255*alpha;
     }
     tile.putImageData(img,0,0);
     return tile.canvas;
@@ -901,7 +1005,7 @@ function createFallback(canvas, images) {
       ctx.beginPath();ctx.arc(0,0,1,0,tau);ctx.clip();
       ctx.rotate(-a);
       ctx.translate(0,-.009*o.cloudHeight*.01*c/Math.max(.05,s));
-      ctx.rotate(a + .0015*Math.sin(200*o.cloudShift));
+      ctx.rotate(a + .0015*Math.sin(32*tau*o.cloudShift));
       const opacity = o.clouds*o.brightness/8500;
       for (let k = opacity; k > 0; k--) {
         ctx.globalAlpha = Math.min(1, k);
@@ -932,8 +1036,13 @@ function createFallback(canvas, images) {
     }
     ctx.restore();
     if(o.outer&&o.clouds){
-      ctx.save();ctx.translate(x,y);ctx.scale(v.r,v.r*s);ctx.rotate(a+.3*tau*o.cloudShift);
+      ctx.save();ctx.translate(x,y);ctx.scale(v.r,v.r*s);ctx.rotate(a+tau*o.cloudShift);
       ctx.globalAlpha=clamp(o.clouds/140);ctx.drawImage(world.clouds,-1,-1,2,2);
+      if(o.hive&&world.hive){
+        ctx.globalAlpha*=.57*(o.hiveFade??1);
+        ctx.drawImage(world.neighbourClouds??=cloudDeck(world.density,true),
+          -Hive.span,-Hive.span,2*Hive.span,2*Hive.span);
+      }
       ctx.restore();
     }
     if(o.outer){

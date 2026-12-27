@@ -32,16 +32,16 @@ function retireMapContext(canvas){
 // the previous frame. Street links and world flights use the same policy.
 function mapFrameQueue(gl,draw,compact=false){
   const fences=[];
-  function pending(){
-    while(fences.length){
-      if(gl.clientWaitSync(fences[0],0,0)===gl.TIMEOUT_EXPIRED)break;
+  // Only test the fence which can prevent a submission. Polling both
+  // slots on every RAF makes two trips through the driver for no gain.
+  draw.busy=(playback=false)=>{
+    const limit=compact||playback?1:2;
+    while(fences.length>=limit){
+      if(gl.clientWaitSync(fences[0],0,0)===gl.TIMEOUT_EXPIRED)return true;
       gl.deleteSync(fences.shift());
     }
-    return fences.length;
-  }
-  // A low pixel budget is often a sign of GPU pressure. Do not put an
-  // additional stale camera pose ahead of a turn on the slowest devices.
-  draw.busy=(playback=false)=>pending()>=(compact||playback?1:2);
+    return false;
+  };
   draw.lastFrameReady=()=>{
     const fence=fences.at(-1);
     return ()=>!fence||!fences.includes(fence)||gl.clientWaitSync(fence,0,0)!==gl.TIMEOUT_EXPIRED;
@@ -50,8 +50,7 @@ function mapFrameQueue(gl,draw,compact=false){
     finish(){
       const fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
       if(fence)fences.push(fence);
-      // The animation frame flushes WebGL on return. Avoid forcing a
-      // second submission after every frame on composited canvases.
+      // The end of RAF already submits an interactive WebGL frame.
       if(!activeDraw)gl.flush();
     },
     release(){

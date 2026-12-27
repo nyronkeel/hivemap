@@ -13,6 +13,16 @@ const rows=cavernMesh(true);
 const valleys=cavernMesh('valleys');
 const nearestLakes=valleys.filter(lake=>Math.hypot(lake.x,lake.y)<24);
 assert.equal(nearestLakes.length,6);
+const oceanState=Function(['flight','ocean'].map(name=>
+  fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n')+';return oceanState')();
+function depth(waterLevel,ocean=true,zoom=.067){
+  return oceanState({zoom},{ocean,waterLevel}).lakeDepth;
+}
+assert.equal(depth(50,false),0);
+assert.equal(depth(70,true,.42),0);
+const depths=[depth(50),depth(60),depth(70)];
+assert(depths[0]>0&&depths[1]>depths[0]&&depths[2]>depths[1]);
+for(const lake of valleys)assert(lake.level+depths[2]<4.1,'water overtops the rock bridge');
 assert.equal(rows.length,17);
 for(const [j,row] of rows.entries()){
   assert.equal(row.length,224*3);
@@ -21,7 +31,41 @@ for(const [j,row] of rows.entries()){
   }
 }
 const fallback=fs.readFileSync(__dirname+'/../fallback.js','utf8');
-const [strip,projector,plane]=Function(fallback+';return [rockStrip,rockProjector,rockPlane]')();
+class Contour extends Array {
+  lineTo(x,y){this.push([x,y])}
+  closePath(){this.closed=true}
+}
+const [strip,projector,plane,contour]=Function('Path2D',
+  fallback+';return [rockStrip,rockProjector,rockPlane,lakeContour]')(Contour);
+// Project every Canvas contact back into the real ice chart. In particular
+// a reflection before rotation would line up only a few of the neighbours.
+let contacts=0;
+for(const lake of valleys){
+  const {bank,angle,mirror,scale,level}=lake;
+  const foot=contour(bank,0),lip=contour(bank,1);
+  const lines=depths.map(d=>contour(bank,d/(4.24-level)));
+  assert([foot,lip,...lines].every(path=>path.closed&&path.length===bank.length/4));
+  const c=Math.cos(angle),s=Math.sin(angle);
+  let low=Infinity,high=0;
+  for(const [i,[x,y]] of foot.entries()){
+    const u=scale*mirror*(c*x-s*y),v=scale*(s*x+c*y);
+    const ray=Math.round(Math.atan2(v,u)*448/(2*Math.PI)+448)%448;
+    assert.equal(ray,i*448/foot.length);
+    const contact=Hive.perimeter[ray]-Math.hypot(u,v);
+    assert(contact>.04&&contact<.14,'neighbouring ice does not meet the rock');
+    const r=Math.hypot(x,y),outer=Math.hypot(...lip[i]);
+    low=Math.min(low,outer);high=Math.max(high,outer);
+    assert(outer>r&&outer<10.5,'missing or overlapping rock shoulder');
+    for(const [j,line] of lines.entries()){
+      const [a,b]=line[i],t=(Math.hypot(a,b)-r)/(outer-r);
+      assert(Math.abs(a*y-b*x)<1e-5&&t>0&&t<1);
+      assert(Math.abs(t*t*(3-2*t)*(4.24-level)-depths[j])<1e-5,'water crosses the bank');
+    }
+    contacts++;
+  }
+  assert(high-low>1.3,'neighbouring rock has lost its buttresses');
+}
+console.log(valleys.length,'neighbours,',contacts,'ice contacts and',depths.length,'water levels');
 for(const depth of [-.25,.04,1]){
   let faces=0,area=0,last,first;
   const path={
@@ -80,7 +124,8 @@ for(const [width,height] of [[1280,720],[375,812]]){
     view.flight.ex=(tx+D*c*Math.sin(yaw))/ratio;
     view.flight.ey=(ty+D*c*Math.cos(yaw))/ratio;
     const shelf=plane(view,4.24);
-    if(shelf)for(const {x,y,level} of nearestLakes){
+    if(shelf)for(const {x,y,level:bed} of nearestLakes)for(const height of [0,...depths]){
+      const level=bed+height;
       const water=plane(view,level,4.24);
       const u=shelf.x+shelf.scale*(water.x+water.scale*x);
       const v=shelf.y+shelf.scale*(water.y+water.scale*y);
@@ -119,16 +164,43 @@ for(let i=0;i<448;i++){
   narrowest=Math.min(narrowest,face);widest=Math.max(widest,face);
 }
 assert(widest-narrowest>1.25,'inner wall has lost its buttresses');
+// Intersect a vertical ray with the actual pair of triangles in a sector.
+// Check the seam as well as the vertices: an oblique triangle can cut off
+// an ice tip even when its three corners are at the correct height.
+function shelfHeight(x,y,step){
+  const i=Math.floor((Math.atan2(y,x)/(2*Math.PI)+1)*448/step)*step%448;
+  function face(a,b,c){
+    const u=p[b]-p[a],v=p[b+1]-p[a+1],m=p[c]-p[a],n=p[c+1]-p[a+1];
+    const X=x-p[a],Y=y-p[a+1],d=u*n-v*m,s=(X*n-Y*m)/d,t=(u*Y-v*X)/d;
+    if(s>=-1e-6&&t>=-1e-6&&s+t<1.000001)
+      return p[a+2]+(p[b+2]-p[a+2])*s+(p[c+2]-p[a+2])*t;
+  }
+  for(let j=60;j<112;j+=step){
+    const a=j*stride+i*8,b=j*stride+(i+step)%448*8,c=a+step*stride,d=b+step*stride;
+    const z=face(a,c,b)??face(b,c,d);
+    if(z!==undefined)return z;
+  }
+  assert.fail('opening outside the shelf');
+}
+for(const lake of nearestLakes)for(const [i,r] of Hive.perimeter.entries()){
+  const a=i*Math.PI/224,c=Math.cos(lake.angle),s=Math.sin(lake.angle);
+  const x=lake.mirror*Math.cos(a)/lake.scale,y=Math.sin(a)/lake.scale;
+  const height=(radius,step)=>shelfHeight(lake.x+radius*(x*c+y*s),lake.y+radius*(y*c-x*s),step)-lake.level;
+  assert(height(r,1)<depths[0],'ice tip above normal water');
+  assert(height(r,2)<depths[2],'moving mesh cuts through an ice cell at high tide');
+  // A normal tide must stay within one bank width of the ice. At high
+  // tide the wider bays can flood, but the ridge between hives stays dry.
+  assert(height(r+1.3,1)>depths[0],'normal waterline detached from ice');
+  for(const step of [1,2])
+    assert(height(11.5*lake.scale,step)>depths[2],'submerged rock bridge');
+}
 const carved=new Uint8Array(p.length/8);
 for(let k=stride;k<p.length;k+=8){
   const prev=k-stride;
   assert(Math.hypot(p[k],p[k+1])>Math.hypot(p[prev],p[prev+1]),'fold in the cave profile');
   if(k<55*stride)assert(p[k+2]>p[prev+2],'ledge dipping into the basin');
   if(k>=60*stride){
-    const lake=valleys.find(({x,y,rim})=>{
-      const u=Math.abs(p[k]-x),v=Math.abs(p[k+1]-y);
-      return u<11&&v<11&&.73*Math.max(u,.5*u+Math.sqrt(.75)*v)+.27*Math.hypot(u,v)<=rim+.421;
-    });
+    const lake=valleys.find(({x,y})=>(p[k]-x)**2+(p[k+1]-y)**2<10.5**2);
     if(!lake)assert(Math.abs(p[k+2]-4.24)<.11,'shelf detached from the neighbouring lips');
     else{
       carved[k/8]=1;

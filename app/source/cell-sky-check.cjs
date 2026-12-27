@@ -3,12 +3,12 @@ const fs=require('node:fs'),assert=require('node:assert/strict');
 const Hive=require('../hive.js'),Carto=require('../projection.js');
 const read=f=>fs.readFileSync(__dirname+'/../'+f+'.js','utf8');
 const {defaults,foreground,hiveVisibility,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,
-  makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}=Function('Hive','Carto',[
+  makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellIndexPlan,shellHeights,skyRegions,orbitPoint}=Function('Hive','Carto',[
   'const OUTER_RATIO=Carto.OUTER_RATIO,innerWidth=800,innerHeight=600;',
   ...['scene','flight','shells','basins','cell-lights','cell-sky'].map(read),
   'drawSun.face={};',
   'const defaults='+read('app').match(/const defaults\s*=\s*(\{[\s\S]*?\n\});/)[1],
-  'return {defaults,foreground,hiveVisibility,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellHeights,skyRegions,orbitPoint}'
+  'return {defaults,foreground,hiveVisibility,cellLightDetail,cellLightBudget,cellLightVisibility,cellLightWeight,makeCellSkies,updateCellSkies,basinLevels,shellMesh,shellIndexPlan,shellHeights,skyRegions,orbitPoint}'
 ].join('\n'))(Hive,Carto);
 const o={...defaults,hiveFade:1},ratio=123/448;
 const view=zoom=>({zoom,a:0,s:1,c:0,flight:{ratio,ex:0,ey:0,D:3.5/(zoom*ratio),z:0}});
@@ -115,6 +115,21 @@ for(const z of state.zones){
 
 // Intersect each optical centre with both triangle meshes of its actual shell.
 const mesh=shellMesh(Hive.cells),chart=shellMesh(Hive.cells,true);
+// A transparent shell must submit identical triangles in identical order
+// on the static multi-draw path and the dynamic single-draw fallback.
+{
+  const {packed,starts,counts,order}=shellIndexPlan(mesh),unit=packed.BYTES_PER_ELEMENT;
+  for(const visible of [mesh.batches,[...mesh.batches].reverse(),mesh.batches.filter(b=>b.serial%3)]){
+    for(const coarse of [true,false]){
+      order(visible,coarse);
+      visible.forEach((b,i)=>{
+        const k=b.offset/unit,first=starts[i]/unit;
+        const expected=coarse?b.coarse:mesh.indices.subarray(k,k+b.count);
+        assert.deepEqual(packed.subarray(first,first+counts[i]),expected);
+      });
+    }
+  }
+}
 let gap=Infinity;
 function check(tri,x,y,z,h,{data,elevation}){
   for(let i=0;i<tri.length;i+=3){

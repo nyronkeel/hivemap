@@ -98,7 +98,7 @@ def image_table(keys,generated=False):
 
 def write_helpers():
     # Keep GL-only samplers and neighbouring cells out of the Canvas payload.
-    shared=('moon','land','elevation','overview')
+    shared=('moon','land','elevation','overview','pack')
     layers=[key for key in chart if key!='materials']
     (root/'textures.js').write_text(
         'const textures='+image_table(shared)+';\n'

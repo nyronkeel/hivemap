@@ -1,17 +1,32 @@
 'use strict';
-// Landsat / ISS residuals occupy the second R8 array slice. Sample in
+// Landsat / ISS residuals occupy the third R8 array slice. Sample in
 // ground coordinates, never in screen or stretched latitude-longitude UV.
 // Rows: fields, dunes, Bahama channels, mountain rock / forested folds,
 // Tsushima waves, arid foothills, glacier. All eight patches are periodic.
 const terrainMaterials=`
   uniform highp sampler2DArray heightMap;
+  // The second slice is the same calving texture in every basin. Keep
+  // the plate scale fixed in the world and filter only subpixel cracks.
+  float packSample(vec2 p,float px){
+    vec2 uv=fract(mat2(.78,.64,-.32,1.56)*p);
+    float lod=clamp(log2(1260./px),0.,10.);
+    float value=textureLod(heightMap,vec3(uv,1.),lod).r;
+    // The elevation layer clamps latitude. Rejoin only the ice rows
+    // across the repeat seam without wrapping terrain at the poles.
+    float border=min(uv.y,1.-uv.y)*1024.*exp2(-lod);
+    if(border<.5){
+      float other=textureLod(heightMap,vec3(uv.x,1.-uv.y,1.),lod).r;
+      value=mix(value,other,.5-border);
+    }
+    return value;
+  }
   float swatch(vec2 p,float tile,float pixels){
-    if(pixels<8.||textureSize(heightMap,0).z<2)return 0.;
+    if(pixels<8.||textureSize(heightMap,0).z<3)return 0.;
     float mip=clamp(log2(460./pixels),0.,5.);
     float edge=exp2(ceil(mip))*.5/512.;
     vec2 uv=clamp(fract(p),vec2(edge),vec2(1.-edge));
     uv=(uv+vec2(mod(tile,4.),floor(tile*.25)))*vec2(.25,.5);
-    return (textureLod(heightMap,vec3(uv,1.),mip).r-.502)*smoothstep(8.,45.,pixels);
+    return (textureLod(heightMap,vec3(uv,2.),mip).r-.502)*smoothstep(8.,45.,pixels);
   }
   // Dissolve the long and short wavelengths independently. The irrational
   // scale ratio prevents the repeated landmarks of a single tiled texture.
@@ -96,7 +111,7 @@ const terrainMaterials=`
     // The array has one elevation layer and one optional material layer.
     float a=0.,fine=0.,alpine=0.;
     vec2 f=p*63.+.018*crag;
-    int count=textureSize(heightMap,0).z>1?5:0;
+    int count=textureSize(heightMap,0).z>2?5:0;
     for(int i=0;i<count;i++){
       float tile,weight;
       vec2 uv;

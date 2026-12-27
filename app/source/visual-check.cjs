@@ -102,6 +102,7 @@ async function surfaceTest(){
       const canvas=await load(small,false),gl=await load(small,true);
       assert.equal(canvas.overview.src,'terrain/base/bays.webp');
       assert.equal(canvas.land.src,'terrain/base/land.png');
+      assert.equal(canvas.pack.src,'terrain/base/pack.png');
       const base=expected==='generated'?'terrain/generated/base/':'terrain/base/';
       for(const [k,name] of Object.entries({day:'day.jpg',ice:'ice-gpu.png',lights:'lights.jpg',materials:'materials.jpg'})){
         assert.equal(gl[k].src,base+name);

@@ -462,9 +462,30 @@ function createShells(gl,main,preparedScene,shaders){
   });
   return {chartCaps:shellLayer(gl,main,job,uniforms,null),caps:shellLayer(gl,main,job,uniforms,preparedScene)};
 }
+// Keep both resolutions resident. A change of transparency order then
+// only reorders byte ranges, including when a dome enters the frustum.
+function shellIndexPlan({indices,batches}){
+  const starts=new Int32Array(batches.length),counts=new Int32Array(batches.length);
+  const coarseStarts=new Int32Array(batches.length);
+  const packed=new indices.constructor(indices.length+batches.reduce((n,b)=>n+b.coarse.length,0));
+  packed.set(indices);
+  let at=indices.length;
+  for(const b of batches){
+    coarseStarts[b.serial]=at*packed.BYTES_PER_ELEMENT;
+    packed.set(b.coarse,at);
+    at+=b.coarse.length;
+  }
+  return {packed,starts,counts,order(visible,coarse){
+    for(let i=0;i<visible.length;i++){
+      const b=visible[i];
+      starts[i]=coarse?coarseStarts[b.serial]:b.offset;
+      counts[i]=coarse?b.coarse.length:b.count;
+    }
+  }};
+}
 function shellLayer(gl,main,{program,material},uniforms,preparedScene){
   const chartOnly=!preparedScene;
-  let geometry,mesh,lastKey='';
+  let geometry,mesh,plan,lastKey='';
   function upload(){
     mesh??=preparedScene?.shells??shellMesh(Hive.cells,chartOnly);
     if(preparedScene)preparedScene.shells=mesh;
@@ -480,8 +501,13 @@ function shellLayer(gl,main,{program,material},uniforms,preparedScene){
     geometry.setAttribute('elevation',new THREE.BufferAttribute(elevation,3));
     geometry.setAttribute('profile',new THREE.BufferAttribute(profile,1));
     geometry.setAttribute('corner',new THREE.BufferAttribute(corner,1,true));
-    const packet=new indices.constructor(indices.length);
-    geometry.setIndex(new THREE.BufferAttribute(packet,1).setUsage(THREE.DynamicDrawUsage));
+    if(!chartOnly&&gl.getExtension('WEBGL_multi_draw')){
+      plan=shellIndexPlan(mesh);
+      geometry.setIndex(new THREE.BufferAttribute(plan.packed,1));
+    }else{
+      const packet=new indices.constructor(indices.length);
+      geometry.setIndex(new THREE.BufferAttribute(packet,1).setUsage(THREE.DynamicDrawUsage));
+    }
     // Only the compact CPU mesh is retained for the next flight.
     if(!chartOnly)for(const c of Hive.cells)shellShapes.delete(c);
   }
@@ -494,10 +520,11 @@ function shellLayer(gl,main,{program,material},uniforms,preparedScene){
     const visible=mesh.batches.filter(b=>shellVisible(b,v,p)).sort((a,b)=>a.depth-b.depth||a.radius-b.radius);
     if(!visible.length)return;
     const coarse=!chartOnly&&(o.moving&&v.r<180||v.r<48);
-    const key=(coarse?'L':'H')+visible.map(b=>b.serial).join('.');
-    // Keep transparency order without a draw call per bubble. Only rebuild
-    // the element list when the visible set, detail or depth order changes.
-    if(key!==lastKey){
+    // On drivers without multi-draw keep a single submission, rebuilding
+    // the element list only when visibility, detail or depth order change.
+    const key=plan?null:(coarse?'L':'H')+visible.map(b=>b.serial).join('.');
+    if(plan)plan.order(visible,coarse);
+    else if(key!==lastKey){
       const {index}=geometry,packet=index.array;
       let count=0;
       for(const b of visible){
@@ -523,12 +550,13 @@ function shellLayer(gl,main,{program,material},uniforms,preparedScene){
     gl.uniform4fv(lens,projection);
     material.depthTest=!!o.hive;
     material.depthWrite=!!writeDepth&&!!o.hive;
-    renderMapMesh(gl,geometry,material);
+    if(plan)renderMapBatch(gl,geometry,material,plan.starts,plan.counts,visible.length);
+    else renderMapMesh(gl,geometry,material);
     gl.useProgram(main);
   }
   drawShells.release=()=>{
     geometry?.dispose();
-    geometry=null;lastKey='';
+    geometry=plan=null;lastKey='';
   };
   return drawShells;
 }

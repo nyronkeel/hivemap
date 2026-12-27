@@ -16,17 +16,27 @@ function makeGlacier() {
     const tongues=ridgesAt(.044*x-.014,.044*y+.013);
     const cuts=ridgesAt(.122*x-.08*y,.08*x+.122*y);
     const spurs=ridgesAt(.27*x+.17*y,.27*y-.17*x);
-    const crest=1+.016*(drift-.52)+.009*(tongues-.5);
-    const inner=d<crest;
-    const width=(inner ? .065 : .035)+.029*(drift-.46)+.026*(tongues-.47)
-                +.015*(cuts-.42)+.006*(spurs-.46);
-    const distance=Math.abs(d-crest);
-    const shelf=Math.max(inner ? .042 : .025,Math.min(inner ? .09 : .059,width));
-    const ramp=ease01((shelf-distance)/.009);
-    const peak=1-ease01(distance/(.020+.014*tongues));
-    const h=ramp*(.098+.065*spurs+.15*cuts+.14*tongues+
-                     peak*(.21+.20*cuts+.105*drift));
-    field[j*size+i]=Math.round(255*h);
+    // A broad drainage divide feeds both fronts. Different catchments
+    // terminate in deep embayments or extended tongues of fast ice.
+    const delta=d-1;
+    const lobes=ridgesAt(.019*v-.31,.019*u+.51);
+    const inner=delta<0;
+    const width=inner ? .034+.043*drift+.021*tongues+.012*cuts :
+                        .019+.022*lobes+.014*cuts+.008*spurs;
+    const coast=width-Math.abs(delta);
+    // Store offshore distance BELOW the shoreline code. Plate retention
+    // follows the bays even where the terrain itself has returned to zero.
+    let code=51+coast*1100;
+    if(coast>0){
+      const offset=delta-.024*(drift-.52)-.013*(tongues-.5);
+      const divide=1-ease01(Math.abs(offset)/(.019+.022*lobes));
+      const range=ease01((.55*lobes+.45*cuts-.24)/.45);
+      const uplift=range*(.16+.42*tongues+.42*spurs);
+      const plain=.131+.022*drift+.013*cuts;
+      const h=plain+.105*divide+(.24+.51*divide)*uplift;
+      code=51+204*h*ease01(coast/.005);
+    }
+    field[j*size+i]=Math.max(0,Math.round(code));
   }
   return field;
 }
@@ -39,29 +49,31 @@ function shelfSample(x,y){
   const h=shelfField();
   return ((1-q)*(h[i]*(1-p)+h[i+1]*p)+q*(h[i+512]*(1-p)+h[i+513]*p))/255;
 }
-// A fixed isoline in the packed height field is the grounded ice edge.
-// Only the width of its antialiasing filter depends on the pixel footprint.
-// Fade to the outer plate only over water. The outermost occupied texel
-// is at 1.0606, with a bilinear footprint reaching another 0.0063.
-const shelfEdge=.05,shelfOuter=1.07,shelfEnd=1.112;
+// The chart blend is for the height sampler only. The material uses the
+// irregular shoreline and retained ice, never the atlas transition.
+const shelfEdge=.2,shelfOuter=1.07,shelfEnd=1.112;
+// Cross-fade only the sky illumination in Canvas, in inverse chart space.
+function shelfLightBlend(radius){
+  return ease01((radius/OUTER_RATIO-.966)/(1.069-.966));
+}
 function shelfWeight(d){
-  return ease01((d-.845)/.068)*(1-ease01((d-shelfOuter)/(shelfEnd-shelfOuter)));
+  return ease01((d-.845)/.035)*(1-ease01((d-shelfOuter)/(shelfEnd-shelfOuter)));
 }
 function shelfCoverage(h,px){
-  const aa=.0045+Math.min(.0275,9.5/px);
+  const aa=Math.min(.045,9.5/px);
   return ease01(.5+(h-shelfEdge)/(2*aa));
 }
-function floeCoverage(plate,swash,chips,margin,px){
-  const cover=.57*plate+.43*(.62*swash+.38*chips)+.36*(margin-.65);
-  const aa=.085+Math.min(.19,65/px);
-  return ease01(.5+(cover-.435)/(2*aa));
+function floeCoverage(h,plate,px){
+  const aa=Math.min(.035,5/px);
+  return ease01(.5+(h+.17*plate-.235)/(2*aa));
 }
 function glacierHeight(x,y){
-  const h=shelfSample(x,y);
-  if(h<=shelfEdge)return 0;
+  const h=(shelfSample(x,y)-shelfEdge)*1.25;
+  if(h<=0)return 0;
   const m=ridgesAt(.048*x-.036*y,.036*x+.048*y);
   const relief=.58*m+.34*ridgesAt(.22*x-.12*y,.12*x+.22*y)+.08*ridgesAt(x,y);
-  return h*ease01((h-shelfEdge)/.04)*(.18+(.25+.69*ease01((h-.16)/.5))*relief);
+  const uplift=ease01((h-.15)/.36);
+  return h*(.27+.04*relief+uplift*(.79*relief-.09));
 }
 // Invert the cell's radial map before sampling either calibrated shelf.
 // The outer ring uses a rotated frame with its own coastal compression.
@@ -118,26 +130,58 @@ const rimGLSL=`
   }
 `;
 
+// One opaque material on both central shelves and the basin walls. The
+// swatch carries long wind streaks, the ridge field warps the crevasses.
+// Integrate thin cracks over their pixel footprint before they disappear.
+const glacierMaterialGLSL=`
+  // Redistribute snow within the existing bank. Zero coverage stays
+  // open, the fixed divide remains opaque and the transfer is monotone.
+  float glacierFringe(float cover,float grain,float streak){
+    float shift=clamp(2.4*(grain-.5)+.84*streak,-.96,.96);
+    return cover+cover*(1.-cover)*shift;
+  }
+  // The same photographed snow and fracture map continue through the
+  // grounding line. Steep faces expose blue ice, flats retain dry snow.
+  vec3 glacierMaterial(float up,float cavity,float mass,float grain,float streak,float plate){
+    float cut=1.-smoothstep(.045,.47,plate);
+    float lip=smoothstep(.83,.99,plate);
+    float snow=clamp(.65+.16*mass+.34*(grain-.5)+.46*streak+.17*(plate-.6)
+                     -.64*cavity-1.6*(1.-up),0.,1.);
+    vec3 blue=mix(vec3(.085,.29,.45),vec3(.46,.725,.84),up);
+    vec3 ice=mix(blue,vec3(.963,.985,1.),snow);
+    ice+=vec3(.070,.057,.043)*lip;
+    float exposed=clamp(.65+.44*(grain-.5)+.55*streak-.48*mass,.10,.9);
+    return mix(ice,vec3(.045,.274,.415)+.19*plate,cut*exposed);
+  }
+`;
+
 // The full shelf covers the join. Only the two sea margins blend with
 // the existing chart. Never sample both chart shaders for the same pixel.
 const glacierGLSL=`
+  ${glacierMaterialGLSL}
   const float shelfEdge=${shelfEdge},shelfOuter=${shelfOuter},shelfEnd=${shelfEnd};
   float shelfBase(vec2 xy){
     return textureLod(ridgeMap,.5+xy/2.25,0.).b;
   }
   float shelfCoverage(float h,float px){
-    float aa=.0045+min(.0275,9.5/px);
+    float aa=min(.045,9.5/px);
     return smoothstep(shelfEdge-aa,shelfEdge+aa,h);
   }
+  const mat2 glacierDrift=mat2(1.536,1.152,-1.152,1.536);
+  float shelfRelief(vec2 xy,float h,vec3 mip){
+    h=max(0.,(h-shelfEdge)*1.25);
+    if(h==0.)return 0.;
+    float mass=textureLod(ridgeMap,glacierDrift*xy,mip.x).r;
+    float peaks=mip.y<9.?textureLod(ridgeMap,mat2(7.04,3.84,-3.84,7.04)*xy,mip.y).r:.5;
+    float powder=mip.z<9.?textureLod(ridgeMap,xy*32.,mip.z).r:.5;
+    float relief=.58*mass+.34*peaks+.08*powder;
+    return h*(.27+.04*relief+smoothstep(.15,.51,h)*(.79*relief-.09));
+  }
   float glacierHeight(vec2 xy){
-    float h=shelfBase(xy);
-    float peaks=textureLod(ridgeMap,mat2(7.04,3.84,-3.84,7.04)*xy,0.).r;
-    float mass=textureLod(ridgeMap,mat2(1.536,1.152,-1.152,1.536)*xy,0.).r;
-    float relief=.58*mass+.34*peaks+.08*textureLod(ridgeMap,xy*32.,0.).r;
-    return h*smoothstep(shelfEdge,shelfEdge+.04,h)*(.18+(.25+.69*smoothstep(.16,.66,h))*relief);
+    return shelfRelief(xy,shelfBase(xy),vec3(0.));
   }
   float beltWeight(float d){
-    return smoothstep(.845,.913,d)*(1.-smoothstep(shelfOuter,shelfEnd,d));
+    return smoothstep(.845,.88,d)*(1.-smoothstep(shelfOuter,shelfEnd,d));
   }
   vec3 secondShelf(vec2 p){
     float r=length(p);
@@ -153,88 +197,145 @@ const glacierGLSL=`
     return textureLod(iceMap,.5+xy/3.24,max(0.,log2(width/max(1.,px))-.35)).r;
   }
   struct ShelfMask {
-    float base,land,plate,dry;
+    float base,land,dry,grain,plate,shoal;
     vec3 water;
   };
-  // Classify once in chart space. Mips of the moving detail textures must
-  // never decide which pixels are water or change the floating ice pattern.
-  ShelfMask shelfMask(vec2 xy,float d,float px){
+  float floeCoverage(float h,float plate,float px){
+    float aa=min(.035,5./px);
+    return smoothstep(.235-aa,.235+aa,h+.17*plate);
+  }
+  // The atlas image includes its own bright strip of bare ice. Where
+  // the new front has broken away, expose ocean before clouds and waves.
+  vec3 shelfSea(vec3 photo,float radius){
+    float oldIce=smoothstep(.827,.855,radius)*smoothstep(.064,.17,photo.r);
+    vec3 tide=vec3(.023,.118,.24)+vec3(.014,.047,.084)*photo.b;
+    return mix(photo,tide,oldIce);
+  }
+  ShelfMask shelfMask(vec2 xy,float px){
     ShelfMask m;
     m.base=shelfBase(xy);
     m.land=shelfCoverage(m.base,px);
-    m.plate=smoothstep(.24,.74,textureLod(iceMap,.5+xy/3.24,0.).r);
-    m.water=vec3(.016,.087,.187);
-    m.dry=1.;
-    if(m.land>=1.)return m;
-    vec2 u=foldUV(mat2(1.23,1.88,-.63,3.94)*xy+vec2(.31,.75));
-    vec2 v=foldUV(mat2(-1.93,6.4,-1.8,-6.57)*xy+.24);
-    float p1=textureLod(iceMap,u*vec2(1.,.32)+vec2(0.,.155),0.).r;
-    float p2=textureLod(iceMap,v*vec2(1.,.32)+vec2(0.,.115),0.).r;
-    float margin=1.-smoothstep(.025,.107,abs(d-1.));
-    float cover=.57*m.plate+.43*(.62*p1+.38*p2)+.36*(margin-.65);
-    float aa=.085+min(.19,65./px);
-    // Take the union before shading. Two overlapping antialiased edges
-    // must not turn a gap into land as the pixel footprint grows.
-    m.dry=max(m.land,smoothstep(.435-aa,.435+aa,cover));
-    float shoal=smoothstep(.005,.065,m.base);
-    m.water=mix(m.water,vec3(.041,.375,.475),sat(.32*margin+.57*p1+.38*shoal));
+    m.grain=textureLod(ridgeMap,mat2(.31,.24,-.24,.31)*xy,max(0.,log2(201./px))).r;
+    // Let detached plates drift together with the swell. Motion falls
+    // to zero before the fracture reaches the fixed grounded contour.
+    vec2 sheet=xy;
+    if(m.base<shelfEdge&&swell.y>0.){
+      vec2 current=vec2(sin(.19*swell.x+4.*xy.y),cos(.13*swell.x-3.*xy.x));
+      sheet+=.00048*current*min(1.,swell.y)*(1.-smoothstep(.09,shelfEdge,m.base));
+    }
+    m.plate=packSample(sheet,px);
+    m.dry=max(m.land,floeCoverage(m.base,m.plate,px));
+    if(m.land<1.&&m.base>.045){
+      // Small blocks occupy some of the broad leads off the calving front.
+      // Their axes diverge from the parent plate as the pack breaks up.
+      float brash=packSample(mat2(3.8,2.7,-2.7,3.8)*sheet,px*.215);
+      float chips=floeCoverage(m.base-.032,brash,px);
+      m.plate=mix(m.plate,brash,chips*(1.-m.dry));
+      m.dry=max(m.dry,chips);
+    }
+    // Open leads are water. The shallow tint comes from the same
+    // bathymetry as the ice front, independent of the atlas boundary.
+    m.shoal=smoothstep(.07,.22,m.base);
+    m.water=mix(vec3(.016,.095,.21),vec3(.036,.35,.455),m.shoal*(.48+.52*m.grain));
     return m;
   }
-  // Low-angle sunlight reveals the spurs in plan view as well as in flight.
-  vec3 shelfLight(vec3 rgb,vec2 xy,float d,bool second){
-    if(second||sun.w==0.||d>=shelfEnd)return rgb;
-    vec3 n=domeNormal(xy,flightUV(xy));
-    float shade=(1.-penumbra(solarAltitude(n)))*(1.-smoothstep(1.,shelfEnd,d));
-    return mix(rgb,nightSurface(rgb,n),shade*sun.w);
-  }
-  vec3 shelfColor(vec2 xy,float d,float px,bool second){
-    ShelfMask mask=shelfMask(xy,d,px);
-    float land=mask.land;
-    vec3 solar=second?normalize(vec3(-.25,-.78,.61)):flightSun(xy);
-    vec3 sea=mask.water*(1.-mask.dry)+vec3(.78,.89,.94)*(mask.dry-land);
-    if(land<=0.)return shelfLight(sea,xy,d,second);
-    float detail=smoothstep(340.,2300.,px);
-    vec2 sampleStep=vec2(clamp(.75/px,.000055,.0028),0.);
-    float g=textureLod(ridgeMap,xy*32.,0.).r;
-    vec2 sunDir=mix(vec2(-.73,-.58),solar.xy,sun.w);
-    sunDir/=max(.19,length(sunDir));
-    vec2 grad=vec2(glacierHeight(xy+sampleStep)-glacierHeight(xy-sampleStep),
-                   glacierHeight(xy+sampleStep.yx)-glacierHeight(xy-sampleStep.yx));
-    vec3 normal=normalize(vec3(-grad*(.008*material.w),2.*sampleStep.x));
-    float slope=dot(normal.xy,sunDir);
-    float h=glacierHeight(xy);
-    float cleft=0.,powder=0.;
-    if(detail>0.){
-      // Hairline fractures are strongest in the brittle spillways. Finer
-      // layers are only read once a feature spans more than a pixel.
-      vec2 uv=mat2(53.,-37.,37.,53.)*xy;
-      float fissure=textureLod(ridgeMap,uv*.34+vec2(.007*g),0.).r;
-      float fine=textureLod(iceMap,foldUV(mat2(6.6,4.2,-3.15,8.8)*xy+.46),
-                            max(0.,log2(15600./px))).r;
-      cleft=detail*smoothstep(.75,.99,fissure)*(.36+.64*fine);
-      powder=detail*((fine-.53)*.082+(g-.5)*.064);
-      if(px>6200.){
-        float close=smoothstep(6200.,26000.,px);
-        vec2 face=mat2(135.,-48.,21.,240.)*xy;
-        float strata=textureLod(ridgeMap,face,0.).r;
-        float grain=textureLod(ridgeMap,uv*9.+strata*.017,0.).r;
-        float vein=abs(strata-.59+.19*(grain-.5));
-        cleft+=.58*close*(1.-smoothstep(.0,.032,vein))*smoothstep(.32,.68,fissure);
-        powder+=close*((strata-.5)*.119+(grain-.5)*.079);
-      }
+  vec3 shelfAlbedo(ShelfMask mask,vec2 xy,float px,vec3 normal,float cavity){
+    float streak=swatch(xy*1.6,7.,px*.625);
+    float mass=smoothstep(.31,.63,mask.base);
+    vec3 ice=glacierMaterial(normal.z,cavity,mass,mask.grain,streak,mask.plate);
+    if(px>1450.){
+      // Secondary faults traverse the larger sheet in patches. Never
+      // change the silhouette or open a second coast at a zoom threshold.
+      vec2 q=mat2(6.6,4.2,-4.2,6.6)*xy;
+      float fine=swatch(q,7.,px*.128);
+      float vein=packSample(q,px*.128);
+      float near=smoothstep(1450.,10000.,px);
+      float cut=(1.-smoothstep(.0,.32,vein))*smoothstep(.245,.73,mask.grain);
+      ice=mix(ice,vec3(.09,.39,.56),.48*near*cut);
+      ice+=near*(.34*fine+.11*(vein-.6));
+      // Expose a blue, shaded side and a snow lip along fractures.
+      float side=packSample(xy+vec2(.00039,.00028),px);
+      ice+=near*vec3(.36,.28,.18)*(mask.plate-side);
     }
-    float solid=smoothstep(.09,.46,mask.base);
-    float occlusion=smoothstep(.01,.21,glacierHeight(xy+.00185*sunDir)-h);
-    float rough=smoothstep(.09,.63,1.-normal.z);
-    float shadow=clamp(.65+.83*slope-.39*rough-.38*occlusion+.50*(h-.26),0.,1.);
-    vec3 ice=mix(vec3(.32,.57,.71),vec3(.93,.975,.995),sqrt(shadow));
-    vec3 rock=mix(vec3(.09,.15,.22),vec3(.49,.53,.56),shadow);
-    float outcrop=smoothstep(.58,.93,rough+.31*(g-.41)+.55*cleft-.30*slope);
-    ice=mix(ice,rock,solid*outcrop*.71);
-    ice+=powder;
-    ice=mix(ice,vec3(.055,.32,.49),clamp(.65*cleft,0.,.77));
-    ice=mix(ice,vec3(.16,.42,.58),.68*(1.-mask.plate)*(1.-detail));
-
-    return shelfLight(sea+ice*land,xy,d,second);
+    return ice;
+  }
+  // Sample the fixed B-channel profile along the light ray. Use the same
+  // mean relief scale as the distant normal and leave the skylight intact.
+  float shelfVisibility(vec3 shelf,bool second,float shelfMass,vec3 ray){
+    if(shelfMass<0.||shelf.z<=.89||shelf.z>=1.085||material.w<=0.||ray.z<=0.)return 1.;
+    float run=length(ray.xy);
+    if(run<.00001||ray.z>=run*.55*material.w)return 1.;
+    vec2 along=ray.xy/run;
+    if(second){
+      along=mat2(.8,.6,-.6,.8)*along;
+      // The outer belt compresses its circumference more than its radius.
+      vec2 axis=shelf.xy/shelf.z;
+      along=mix(dot(along,axis)*axis,along,.69);
+    }
+    float rise=ray.z/(run*.012*.40*material.w);
+    vec3 dist=vec3(.0044,.009,.018);
+    vec3 wall=vec3(shelfBase(shelf.xy+dist.x*along),
+                   shelfBase(shelf.xy+dist.y*along),
+                   shelfBase(shelf.xy+dist.z*along));
+    vec3 excess=wall-shelfMass-rise*dist;
+    float blocked=smoothstep(.02,.18,max(excess.x,max(excess.y,excess.z)));
+    return 1.-.84*blocked;
+  }
+  vec3 shelfLight(vec3 rgb,vec3 shelf,bool second,float shelfMass,vec3 normal){
+    if(second||sun.w==0.)return rgb;
+    float weight=world.x<.9?1.-smoothstep(.966,1.069,shelf.z):1.-smoothstep(1.,shelfEnd,shelf.z);
+    if(weight<=0.)return rgb;
+    vec3 n=domeNormal(shelf.xy,flightUV(shelf.xy));
+    float day=penumbra(solarAltitude(n));
+    vec3 dusk=nightSurface(rgb,n);
+    vec3 lit=rgb;
+    if(day>0.){
+      vec3 ray=flightSun(shelf.xy);
+      float incidence=max(0.,dot(ray,normal))*shelfVisibility(shelf,false,shelfMass,ray);
+      lit*=1.+.62*(incidence-max(0.,ray.z));
+    }
+    return mix(rgb,mix(dusk,lit,day),weight*sun.w);
+  }
+  // Keep the radial projection and collision heights exact. For normals,
+  // resolve only the relief bands visible over the current ray footprint.
+  float shelfHeightTap(vec2 xy,vec2 offset,float base,float ratio,vec3 mip,float detail){
+    // Below one height texel, a bilinear derivative jumps at every grid
+    // line. Estimate the broad slope across a full texel and project it
+    // back to the pixel offset. Keep fine ridges at their native scale.
+    float h=mix(base,shelfBase(xy+offset/ratio),ratio);
+    float broad=.40*max(0.,h-shelfEdge);
+    return detail==0.?broad:mix(broad,shelfRelief(xy+offset,h,mip),detail);
+  }
+  vec3 shelfColor(vec2 xy,float d,float px,bool second,
+                  out vec3 normal,out float shelfMass,out float coverage){
+    normal=vec3(0.,0.,1.);
+    ShelfMask mask=shelfMask(xy,px);
+    shelfMass=max(shelfEdge,mask.base);
+    // Composite solid ice OVER the chart transition. At an ice pixel
+    // the atlas cannot show through, even at the last offshore fragment.
+    coverage=mask.dry+mask.shoal*(1.-mask.dry);
+    if(coverage==0.)return vec3(0.);
+    float cavity=0.;
+    if(mask.land>0.){
+      float detail=smoothstep(125.,760.,px);
+      vec3 mip=max(vec3(0.),log2(vec3(983.,4106.,16384.)/px));
+      vec2 dt=vec2(clamp(.76/px,.000085,.018),0.);
+      float ratio=min(1.,dt.x*(512./2.25));
+      float l=shelfHeightTap(xy,-dt,mask.base,ratio,mip,detail);
+      float r=shelfHeightTap(xy, dt,mask.base,ratio,mip,detail);
+      float u=shelfHeightTap(xy,-dt.yx,mask.base,ratio,mip,detail);
+      float b=shelfHeightTap(xy, dt.yx,mask.base,ratio,mip,detail);
+      vec2 gradient=vec2(l-r,u-b);
+      if(second)gradient=mat2(.8,-.6,.6,.8)*gradient;
+      normal=normalize(vec3(gradient*(mask.land*.012*material.w),2.*dt.x));
+      float middle=.40*(shelfMass-shelfEdge);
+      cavity=clamp(((l+r+u+b)*.25-middle)*1.4,-.17,.25);
+    }
+    vec3 rgb=mask.water;
+    if(mask.dry>0.){
+      vec3 ice=shelfAlbedo(mask,xy,px,normal,cavity);
+      rgb=mix(rgb,ice,mask.dry/coverage);
+    }
+    return shelfLight(rgb,vec3(xy,d),second,shelfMass,normal);
   }
 `;
