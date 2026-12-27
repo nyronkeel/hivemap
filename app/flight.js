@@ -281,6 +281,16 @@ function streetOffset(p){
   const run=streetHeight/(MODEL_RADIUS_KM*1000*Math.tan(p.tilt*RAD));
   return [run*Math.sin(p.yaw*RAD),run*Math.cos(p.yaw*RAD)];
 }
+function followCamera(dt){
+  // The clearance and steering limits depend on each other. Integrate
+  // only the camera against the latest target, without producing any
+  // intermediate frames. Bound work even after a suspended process.
+  const steps=Math.max(1,Math.min(600,Math.ceil(dt*30)));
+  for(let i=0;i<steps;i++){
+    advanceCamera(dt/steps);
+    if(!cameraMoving())break;
+  }
+}
 function advanceCamera(dt){
   // Absolute presets, sliders and tracking may supply a canonical bearing
   // after many free rotations. Keep the equivalent goal nearest the eye.

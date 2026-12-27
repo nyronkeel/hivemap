@@ -272,10 +272,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     // slices avoid a visible 32-cell repeat on either world axis.
     uniform highp sampler3D vaporNoise;
     float noise(vec2 p) {
-      return textureLod(vaporNoise,vec3(p,dot(p,vec2(.31,-.27))+.37)/32.,0.).a;
+      return textureLod(vaporNoise,vec3(p,dot(p,vec2(.31,-.27))+.37)/32.,1.).a;
     }
     float fbm(vec2 p){
-      vec4 value=textureLod(vaporNoise,vec3(p,dot(p,vec2(-.21,.38))+.73)*.25,0.);
+      vec4 value=textureLod(vaporNoise,vec3(p,dot(p,vec2(-.21,.38))+.73)*.25,1.);
       return dot(value,vec4(.52,.27,.14,.07));
     }
     #if !defined(AIR_RESOLVE) && !defined(SURVEY_PASS)
@@ -820,10 +820,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       #endif
         if(waterTap.w>0.&&dry<1.)
           col+=impactLight(physical,footprint*world.x)*(1.-dry);
-        float cover=outerClouds(p)*material.x*mix(.82,.40,apron);
-        float cyclone=vortex(p);
-        cover=max(cover,cyclone*smoothstep(.0,.24,material.x));
-        col=mix(col,vec3(.83,.91,.99),cover*(1.-frustum.z));
+        if(frustum.z<1.&&material.x>0.){
+          vec2 slope=vec2(sin(eye.z),cos(eye.z))*eye.y/max(.18,eye.x);
+          col=remoteBanks(col,p,slope,vec3(-.65,-.45,.61),air.x,view.z,material.x*(1.-frustum.z));
+          float cyclone=vortex(p)*smoothstep(.0,.24,material.x);
+          col=mix(col,vec3(.83,.91,.99),cyclone*(1.-frustum.z));
+        }
       }
       if(outer){
         col*=mix(light,clamp(.86+.13*p.x-.08*p.y,.62,1.12),apron*(1.-homeStrength))*material.z;
@@ -848,7 +850,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       col*=light*material.z;
       float horizon=1.-smoothstep(-s*1.55-.08,-s*.55,q.y);
       float fog=smoothstep(1.13,1.205,r+.028*world.y+.035*(f-.5)+.055*(.5-detail));
-      float vapor=textureLod(vaporNoise,vec3(.24+p.x*.48+air.x*.05,.44+p.y*.63,.17),0.).r;
+      float vapor=textureLod(vaporNoise,vec3(.24+p.x*.48+air.x*.05,.44+p.y*.63,.17),1.).r;
       float fogLight=sat(.27+.66*f+.3*vapor);
       vec3 vaporColor=mix(vec3(.015,.048,.095),vec3(.125,.24,.346),fogLight);
       vaporColor+=vec3(.14,.22,.266)*horizon;
@@ -1597,8 +1599,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   channel(11,'windMap',720,361,gl.RGBA,gl.RGBA8,null);
   gl.activeTexture(gl.TEXTURE12);
   gl.bindTexture(gl.TEXTURE_3D,gl.createTexture());
-  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-  gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,32,32,32,0,gl.RGBA,gl.UNSIGNED_BYTE,noiseField);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAX_LEVEL,1);
+  const split=4*64**3;
+  gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,64,64,64,0,gl.RGBA,gl.UNSIGNED_BYTE,noiseField.subarray(0,split));
+  gl.texImage3D(gl.TEXTURE_3D,1,gl.RGBA8,32,32,32,0,gl.RGBA,gl.UNSIGNED_BYTE,noiseField.subarray(split));
   gl.uniform1i(uniform('vaporNoise'),12);
   channel(14,'ridgeMap',512,512,gl.RGBA,gl.RGBA8,packRims(polarRelief.texture(makeRidges(),offsets,shelfField())));
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
@@ -1769,7 +1774,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     const fast=transitPass&&o.lowMotion;
     // At country scale, avoid enabling full cloud self-shadow and a
     // high-DPI terrain pass in the same frame on small devices.
-    const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
+    const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):0;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
     const lens=v.flight.scale;
     // Start one octave ahead of the first regional link. Do not make
@@ -1847,7 +1852,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       gl.uniform4f(cameraLoc,f.tx,f.ty,f.z,f.D);
       gl.uniform4f(frustumLoc,f.gain,near,volume,plateReady?o.hiveFade:0);
       gl.uniform2f(centerLoc,f.x0*canvas.width/innerWidth,f.y0*canvas.height/innerHeight);
-      const height=(.011-.0075*volume)*o.cloudHeight/100;
+      const height=(.011*(1-volume)+.00048*volume)*o.cloudHeight/100;
       gl.uniform4f(met,o.airtime,height,samples,mode);
     }
     function setTerrain(u){

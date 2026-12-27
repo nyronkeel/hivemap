@@ -141,6 +141,8 @@ scripts=re.findall(script_pattern,pref,re.M)
 # the portable edition never has to request a script beside the HTML file.
 if 'city-data.js' not in scripts:
     scripts.insert(scripts.index('city-catalog.js'),'city-data.js')
+if 'city-aliases.js' not in scripts:
+    scripts.insert(scripts.index('city-catalog.js'),'city-aliases.js')
 if 'water-data.js' not in scripts:
     scripts.insert(scripts.index('city-catalog.js'),'water-data.js')
 if 'orloj-model.js' not in scripts:

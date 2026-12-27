@@ -17,11 +17,27 @@ const create=Function('Carto','innerWidth','innerHeight','reduced','renderer',[
     const closePanel=()=>{},stage={setPointerCapture(){}},$=()=>({}),v=true,mode='hive';
     let dirty=false;
   `,input,`return {cam,goal,stage,zoom,manualZoom,pan,turn,moveByKey,streetTarget,descend,landHere,hiveVisibility,
-    getView,constrain,advanceCamera,cameraMoving,startingTilt,nearestYaw,set lens(value){streetLens=value}}`
+    getView,constrain,advanceCamera,followCamera,cameraMoving,startingTilt,nearestYaw,set lens(value){streetLens=value}}`
 ].join('\n')).bind(null,require('../projection.js'));
 const near=(x,y)=>assert(Math.abs(x-y)<1e-8,x+' != '+y);
 const offset=c=>Math.hypot(c.tx,c.ty);
 for(const [w,h] of [[960,600],[375,667]]){
+  // A missed display interval advances the approach by its real duration.
+  // A reversal must use the visible pose without replaying the old flight.
+  {
+    const late=create(w,h,false),reference=create(w,h,false);
+    for(const seconds of [.3,1.4,.4]){
+      for(const map of [late,reference]){
+        if(seconds===.3)map.landHere();
+        if(seconds===.4)map.manualZoom(.8);
+      }
+      late.followCamera(seconds);
+      for(let i=0;i<seconds*30;i++)reference.advanceCamera(1/30);
+      for(const key in late.cam)near(late.cam[key],reference.cam[key]);
+    }
+    late.followCamera(2);
+    assert(!late.cameraMoving());
+  }
   // Reverse a wheel gesture, then aim at the sky from the same street.
   // The target may be 20 m away, but the lens must stay at eye height.
   const street=create(w,h,false,{}),limit=33554432;

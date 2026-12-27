@@ -87,7 +87,7 @@ function prepareFields(linear=false){
         if(warmWeather&&fields.weather)meteo.prime(fields.weather);
         resolve(fields);
       }else{
-        try{resolve({noise:noiseVolume(),...Carto.textureFields(linear)})}
+        try{resolve({noise:noiseVolume(true),...Carto.textureFields(linear)})}
         catch(error){reject(error)}
       }
     }
@@ -101,7 +101,7 @@ function prepareFields(linear=false){
         ${noiseVolume}
         ${createProjection}
         ${warmWeather?simulatedWeather:''}
-        const ridges=makeRidges(),shelf=makeGlacier(),noise=noiseVolume();
+        const ridges=makeRidges(),shelf=makeGlacier(),noise=noiseVolume(true);
         const {offsets,encoded}=createProjection(${OUTER_RATIO}).textureFields(${!!linear});
         const buffers=[ridges.buffer,shelf.buffer,noise.buffer,offsets.buffer,encoded.buffer];
         const weather=${warmWeather?'simulatedWeather()':'null'};

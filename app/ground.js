@@ -337,7 +337,7 @@ const groundGLSL=`
         // A 3D seam crosses both the slope and the cliff. Integer axes
         // keep the same exposure when the 4096 m floating origin moves.
         vec3 vein=vec3(mat2(37.,-31.,21.,40.)*u,relief*34.+dot(u,vec2(7.,-4.)));
-        vec4 bed=textureLod(vaporNoise,vein+rock*.18,0.)-.5;
+        vec4 bed=textureLod(vaporNoise,vein+rock*.18,1.)-.5;
         float seam=dot(bed,vec4(.50,.26,.18,.06))*(1.-smoothstep(2.,17.,pixel));
         float shelf=cold*smoothstep(.53,.87,hill.z+.36*seam-.20*rock);
         vec3 granite=mix(vec3(.386,.372,.348),vec3(.78,.844,.92),shelf);

@@ -932,7 +932,7 @@ function cityProgram(gl,batch){
   air.shader(gl.FRAGMENT_SHADER,`#version 300 es
   precision highp float;
   uniform vec4 weather,light,catalog;
-  uniform vec4 cloudFlow;
+  uniform vec4 cloudFlow,bankParams;
   uniform vec2 cloudLight;
   uniform highp sampler3D vaporNoise;
   ${cloudDeckGLSL}
@@ -960,23 +960,26 @@ function cityProgram(gl,batch){
       vec4 stars=textureLod(starMap,vec2(st.x,1.-st.y),0.);
       sky=mix(sky*(1.-catalog.w),stars.rgb/max(vec3(.08),light.rgb),stars.a*catalog.z);
     }
-    if(weather.x>.001){
-      // The sky ray is in local east/south coordinates. Use the same
-      // two wind phases as the flight so midnight and phase wraps are smooth.
-      float t=fract(weather.z),blend=smoothstep(.03,.97,t);
-      vec2 p=cloudFlow.xy+ray.xy*(.031/(h+.16))-cloudFlow.zw*t;
-      vec3 bank=deckPattern(p,cloudFlow.zw,blend,1.);
-      vec3 q=cloudPlane(p)*54.+.43*bank.yzx;
-      vec3 drift=cloudPlane(cloudFlow.zw)*54.;
-      vec4 n=advectedNoise(q,q+drift,blend)-.5;
-      float crest=dot(n,vec4(.51,.28,.14,.07));
-      float body=bank.x+.33*crest;
-      float amount=deckCover(weather.x,body);
-      float relief=clamp(.67*body-.34*crest+.19*weather.x,.0,.58);
-      float scattering=pow(max(0.,dot(ray,vec3(cloudLight,weather.y))),8.);
-      vec3 grey=mix(vec3(.98,.99,1.),vec3(.36,.43,.54),relief);
-      grey+=vec3(.24,.18,.11)*scattering*(1.-.65*amount);
-      sky=mix(sky,grey,smoothstep(.04,.94,amount));
+    if(weather.x>.001&&bankParams.x>.00001){
+      float top=bankParams.x,bottom=min(.00008,.2*top),span=top-bottom;
+      float enter=0.,path=4.5*span;
+      if(abs(ray.z)>1.e-7){
+        vec2 bounds=(vec2(bottom,top)-bankParams.z)/ray.z;
+        enter=max(0.,min(bounds.x,bounds.y));
+        path=min(path,max(bounds.x,bounds.y)-enter);
+      }else if(bankParams.z<=bottom||bankParams.z>=top)path=0.;
+      if(path>0.&&enter<.032){
+        float phase=fract(weather.z);
+        vec2 radial=cloudFlow.xy/max(.000001,length(cloudFlow.xy));
+        float c=max(.18,sqrt(max(0.,1.-dot(cloudFlow.xy,cloudFlow.xy))));
+        vec2 travel=1.5707963*(vec2(radial.y,-radial.x)*cloudFlow.z/c+radial*cloudFlow.w*c);
+        vec3 first=vec3(cloudFlow.xy,bankParams.z)+ray*enter;
+        vec3 sunDir=normalize(vec3(cloudLight,weather.y));
+        vec4 cloud=marchBank(first,ray,path,vec2(bottom,top),travel,phase,weather.x,
+                            .33,sunDir,int(bankParams.w),bankParams.w<6.?-1.:bankParams.w>=18.?1.:0.);
+        float haze=1.-smoothstep(.003,.032,enter)*(1.-smoothstep(.01,.14,abs(ray.z)));
+        sky=mix(sky,cloud.rgb+sky*cloud.a,haze*bankParams.y*smoothstep(.0,.16,weather.x));
+      }
     }
     float sunset=1.-smoothstep(.0,.18,abs(weather.y));
     sky+=vec3(.33,.096,.022)*sunset*exp(-h*7.);
@@ -1386,7 +1389,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       skyProgram=pair.sky;
       caster=pair.cast;
       if(caster)castU={tile:gl.getUniformLocation(caster,'tile'),drift:gl.getUniformLocation(caster,'drift')};
-      if(skyProgram)skyU=Object.fromEntries(['lens','basis','weather','light','terrain','horizon','catalog','starMap','cloudFlow','cloudLight','vaporNoise'].map(k=>[k,gl.getUniformLocation(skyProgram,k)]));
+      if(skyProgram)skyU=Object.fromEntries(['lens','basis','weather','light','terrain','horizon','catalog','starMap','cloudFlow','bankParams','cloudLight','vaporNoise'].map(k=>[k,gl.getUniformLocation(skyProgram,k)]));
       const common=['heights','lens','frame','focus','basis','eye','chunk','neighbors','diagonals',
         'light','weather','solar','aerial','swell','tileSpan'];
       const uniforms=(pass,keys)=>Object.fromEntries(keys.map(k=>[k,gl.getUniformLocation(pass,k)]));
@@ -1949,11 +1952,18 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(fadeSky>0){
       gl.useProgram(skyProgram);expose(skyU);
       const direction=(visible.weather.direction||0)*RAD;
-      // Meteorological bearings point upwind. Express 40 minutes of
-      // travel in the same units as the projected sky at a 2 km base.
-      const travel=(visible.weather.wind||0)*2400*.031/2000;
-      gl.uniform4f(skyU.cloudFlow,f.tx,f.ty,-Math.sin(direction)*travel,Math.cos(direction)*travel);
-      gl.uniform2f(skyU.cloudLight,o.shading?east:0,o.shading?south:0);
+      // Same disk origin, scale, phase and wind as the approaching camera.
+      // The forecast determines coverage, the user sets optical strength.
+      const travel=(visible.weather.wind||0)*2400/20015115;
+      gl.uniform4f(skyU.cloudFlow,f.ex??f.tx,f.ey??f.ty,-Math.sin(direction)*travel,Math.cos(direction)*travel);
+      const samples=!o.volume?5:o.moving||o.playbackPreview?12:o.quality>1?48:32;
+      gl.uniform4f(skyU.bankParams,.00048*(o.cloudHeight??90)/100,1-(1-o.clouds*.01)**4,
+                   eyeHeight/2e7,samples);
+      // The sky ray is in map space. Rotate geographic east and south
+      // into the disk frame before sampling towards the light.
+      const bearing=Math.atan2(f.ex??f.tx,f.ey??f.ty);
+      const s=Math.sin(bearing),c=Math.cos(bearing);
+      gl.uniform2f(skyU.cloudLight,o.shading?east*c+south*s:east,o.shading?south*c-east*s:south);
       gl.uniform1i(skyU.vaporNoise,12);
       if(lensPose)skyline??=createSkyline(()=>{dirty=true});
       const line=level>.99?skyline?.sample(...observer,altitude+visible.deckLift):null;

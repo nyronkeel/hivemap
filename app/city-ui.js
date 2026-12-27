@@ -24,13 +24,47 @@ function cityVisit(lat,lon,range=1100,tilt=54){
   }
   goal.zoom=hi;matchMode();dirty=true;
 }
-function cityFind(q){
+let countryIndex,qualifiers;
+function countrySearch(query){
+  const fold=CityCatalog.fold;
+  if(!countryIndex){
+    // XK is present in the gazetteer but has no separate outline.
+    qualifiers=new Map();
+    countryIndex=[];
+    for(const [place,labels] of HiveI18n.countryLabels([...NATIONS,{iso:'XK'}])){
+      const keys=[...new Set(labels.map(fold))];
+      for(const key of keys)qualifiers.set(key,place.iso);
+      if(place.code)countryIndex.push({place,keys});
+    }
+    countryIndex.sort((a,b)=>a.place.name.localeCompare(b.place.name,HiveI18n.language));
+  }
+  const term=fold(query),exact=[],prefix=[],other=[];
+  for(const {place,keys} of countryIndex){
+    if(keys.includes(term))exact.push(place);
+    else if(keys.some(key=>key.startsWith(term)))prefix.push(place);
+    else if(keys.some(key=>key.includes(term)))other.push(place);
+  }
+  // A country qualifier filters before ranking, so a less populous
+  // namesake cannot be crowded out by suggestions from other countries.
+  const parts=query.split(/\s*[,;]\s*/);
+  if(!exact.length&&parts.length===2&&parts.every(Boolean)){
+    const order=/^[a-z]{2}$/i.test(parts[0])&&parts[1].length>2?[0,1]:[1,0];
+    for(const i of order){
+      const cc=qualifiers.get(fold(parts[i]));
+      if(cc)return {names:[],city:parts[1-i],cc};
+    }
+  }
+  return {names:exact.concat(prefix,other),city:query,countryFirst:exact.length>0};
+}
+function cityFind(q,cc,countryFirst){
   cityResults=[];CityCatalog.search('',null);
   const box=$('#nearby');
   box.replaceChildren();
-  const compact=s=>s.toLocaleLowerCase().normalize('NFD').replace(/[\u0300-\u036f\s.\-]/g,'').replaceAll('ё','е');
+  box.removeAttribute('aria-busy');
+  delete box.dataset.submit;
+  const compact=CityCatalog.fold;
   const term=compact(q);
-  const hits=gpu?CityGeo.samples.filter(a=>compact(a[1]+' '+a[4]).includes(term)):[];
+  const hits=gpu&&!cc?CityGeo.samples.filter(a=>!term||[a[1],a[4]].some(n=>compact(n).includes(term))):[];
   if(hits.length){
     const h=document.createElement('h3');h.textContent=tr("Offline cities");box.append(h);
     const grid=document.createElement('div');grid.className='options';
@@ -44,17 +78,24 @@ function cityFind(q){
     else if(!cityResults.length)box.textContent=tr("Enter a latitude from −84 to 84° and a longitude from −180 to 180°");
     return;
   }
-  if(!term)return;
+  if(!term||term.includes('|'))return;
+  if(!countryFirst)box.setAttribute('aria-busy','true');
   CityCatalog.search(q,places=>{
     if(!box.isConnected)return;
     for(const place of places){
-      if(hits.some(a=>Math.abs(a[2]-place.lat)+Math.abs(a[3]-place.lon)<.15))continue;
-      addCityResult(place.lat,place.lon,place.name,place.cc,1400);
+      if(hits.some(a=>compact(a[1])===compact(place.name)&&
+        Math.abs(a[2]-place.lat)+Math.abs(a[3]-place.lon)<.15))continue;
+      let label=HiveI18n.regionName(place.cc);
+      if(places.some(p=>p!==place&&p.name===place.name&&p.cc===place.cc))
+        label+=' · '+place.lat+'°, '+place.lon+'°';
+      addCityResult(place.lat,place.lon,place.name,label,1400,place.exact);
     }
+    box.removeAttribute('aria-busy');
     if(!box.querySelector('button')&&!$('#results').children.length)
       $('#results').textContent=tr("No matches. Enter a country name or coordinates.");
-  });
-  if(!gpu)return;
+    if(box.dataset.submit&&document.activeElement===$('#countryQuery'))selectSearchResult();
+  },cc);
+  if(!gpu||cc)return;
   const seen=new Set();
   for(const t of renderer.districts.tiles.values())for(const s of [...(t.streets||[]),...(t.labels||[])]){
     if(seen.size===7)return;
@@ -64,12 +105,16 @@ function cityFind(q){
     addCityResult(...CityGeo.geo(t.x+s.x,t.y+s.y),name,tr("Nearby"),190);
   }
 }
-function addCityResult(lat,lon,name,place,range){
+function addCityResult(lat,lon,name,place,range,exact=false){
   if(!Number.isFinite(lat+lon)||Math.abs(lat)>84||Math.abs(lon)>180)return;
   const b=document.createElement('button'),label=document.createElement('span'),side=document.createElement('small');
   label.textContent=name;side.textContent=place;b.append(label,side);b.className='country';
   b.dataset.do='place-'+cityResults.push([lat,lon,range]);
-  $('#nearby').append(b);
+  const box=$('#nearby');
+  if(exact){
+    b.dataset.exact='true';
+    box.insertBefore(b,box.querySelector(':scope > :not([data-exact])'));
+  }else box.append(b);
 }
 function cityGo(cmd){
   if(cmd==='street-pose'){applyStreetFields();return true}

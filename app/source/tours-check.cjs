@@ -29,6 +29,10 @@ for(const id of ['hive','sky','earth']){
   }
   tours.start(id);
   assert(tours.active()&&state().hidden);
+  tours.step(duration+1.75);
+  assert.deepEqual(state().cam,tours.pose(id,duration+1.75),'late frame lagged behind the route');
+  tours.stop();
+  tours.start(id);
   for(let i=0;i<duration*10;i++){
     tours.step(.1);
     const {cam,goal}=state();
