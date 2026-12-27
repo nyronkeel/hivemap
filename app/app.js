@@ -877,6 +877,10 @@ async function captureSnapshot(file,caption,decorate){
       if(!ready||renderer!==engine||innerWidth!==w||innerHeight!==h||performance.now()>deadline)
         throw Error('Snapshot interrupted');
       if(renderer.busy?.()){await new Promise(requestAnimationFrame);continue}
+      // A frozen view must never re-enable a data source the user
+      // turned off while waiting for the GPU or a missing tile.
+      frame.options.onlineCities &&= o.onlineCities;
+      frame.options.onlineWeather &&= o.onlineWeather;
       const live={cam,goal,o,streetLens,time,elapsed,mistClock,cloudShift,selectedCode,wide,v,bodies};
       try{
         ({cam,options:o,lens:streetLens,time,elapsed,mistClock,cloudShift,selectedCode}=frame);

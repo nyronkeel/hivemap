@@ -26,7 +26,7 @@ jobs:
           for file in app/*.js app/source/flight-profile.cjs; do node --check "$file"; done
           node app/source/city-catalog-check.cjs --all
           for check in motion snapshot hive-camera hive-motion antialias shader ground ocean \
-            city-relief city-stream city-decode city-mesh city-plan street flight-stream tile \
+            city-relief city-stream city-network city-decode city-mesh city-plan street flight-stream tile \
             weather weather-worker visual local-weather language observer orloj; do
             node "app/source/$check-check.cjs"
           done

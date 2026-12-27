@@ -53,17 +53,18 @@ async function checkCapture(){
     const ready=true,gpu=true,innerWidth=391,innerHeight=802,navigator={deviceMemory:8};
     const Lookout={active:()=>false,withSnapshot:(w,h,fn)=>fn()},Telescope={active:()=>false};
     const messages=[],notice=m=>messages.push(m),tr=m=>m;
-    let cam={yaw:45},goal={yaw:125},o={quality:.7,playbackPreview:true},streetLens={field:56};
+    let cam={yaw:45},goal={yaw:125},o={quality:.7,playbackPreview:true,onlineCities:true,onlineWeather:true},streetLens={field:56};
     let time=1000,elapsed=2,mistClock=3,cloudShift=4,selectedCode='UA',wide,v,bodies;
     let dirty=false,snapshotPending=false,busy=true,attempts=0,copies=0,saves=0;
     const renderer={busy:()=>busy},snapshotLoading=()=>false;
-    const requestAnimationFrame=cb=>{busy=false;time=1100;cam.yaw=49;streetLens.field=25;cb()};
-    const setTimeout=cb=>{time=1500;cam.yaw=91;cb()};
+    const requestAnimationFrame=cb=>{busy=false;time=1100;cam.yaw=49;streetLens.field=25;o.onlineWeather=false;cb()};
+    const setTimeout=cb=>{time=1500;cam.yaw=91;o.onlineCities=false;o.onlineWeather=true;cb()};
     const layer=(w,h)=>({canvas:{width:w,height:h}});
     function renderFrame(shot,size){
       assert(snapshotPending);assert.equal(time,1000);assert.equal(cam.yaw,45);
       assert.equal(goal.yaw,45);assert.equal(streetLens.field,56);
       assert.equal(o.quality,1.4);assert(!o.playbackPreview);
+      assert.equal(o.onlineCities,attempts===0);assert.equal(o.onlineWeather,false);
       assert.deepEqual(size,shot.canvas);
       if(++attempts===1)return false;
       if(fail)throw Error('lost context');
@@ -77,6 +78,7 @@ async function checkCapture(){
       assert.equal(attempts,2);assert.equal(saves,fail?0:1);assert.equal(copies,saves);
       assert.equal(time,1500);assert.equal(cam.yaw,91);assert.equal(goal.yaw,125);
       assert.equal(streetLens.field,25);assert.equal(o.quality,.7);assert(o.playbackPreview);
+      assert(!o.onlineCities&&o.onlineWeather);
       assert(!snapshotPending&&!encodingSnapshot&&dirty);
       assert.equal(messages.length,fail?2:1);
     });

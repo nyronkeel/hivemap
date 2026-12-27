@@ -262,13 +262,19 @@ function cityProgram(gl,batch){
       float relief=0.;
       if(pixel<4.){
         float stain=leafGroup(uv*vec2(.144,.31)+seed*13.);
-        float runoff=1.-smoothstep(.15,3.8,edge);
-        relief=((.28+.28*runoff)*stain-.16*runoff)*(1.-smoothstep(1.,4.,pixel));
+        // Weathering spans the entire footprint. A triangle knows
+        // only its own perimeter segments, so a wide distance-based
+        // stain would expose its diagonals near a shared corner.
+        relief=.28*stain*(1.-smoothstep(1.,4.,pixel));
         if(pixel<.45){
           float streak=leafGroup(uv*(gravel?vec2(3.21):vec2(.52,3.7))+variant*81.);
           relief+=(gravel?.24:.12)*streak*(1.-smoothstep(.07,.45,pixel));
         }
-        if(!gravel){
+        if(gravel){
+          // Bridge the gap between broad patches and individual stones
+          // when the camera is just above the roof.
+          if(pixel<.18)relief+=.31*leafGroup(mat2(7.,4.,-4.,7.)*uv)*(1.-smoothstep(.052,.18,pixel));
+        }else{
           // Continuous standing seams or bonded membrane laps. No
           // cross joints. Average each rib at its projected width.
           float frequency=metal?1.82:.84;

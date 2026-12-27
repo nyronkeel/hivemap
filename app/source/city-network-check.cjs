@@ -192,7 +192,10 @@ async function providers(){
       if(code==='coast'||code==='labels')return {buildings:[],roads:[],rivers:[],streets:[],
         labels:[{name:'Island'}],areas:code==='coast'?[coast]:[]};
       return {buildings:code==='empty'?[]:[{id:code}],roads:code==='full'?[{kind:'minor'}]:[],
-        labels:[],streets:[],areas:code==='empty'?[]:code==='partial'?[{kind:'park'}]:[{kind:'park'},{kind:'water'}],rivers:[]};
+        labels:[],streets:[],areas:code==='empty'?[]:code==='partial'?[{kind:'park',rings:[ring(.3,.4,.12)]}]:[
+          {kind:'park',rings:[ring(.3,.4,.12)]},
+          {kind:'water',rings:[ring(.68,.57,.012)]}
+        ],rivers:[]};
     });
   // Sample transparent pixels after composition in tile and street coordinates.
   const dry=new Uint8Array(169).fill(1),shore=Uint8Array.from(dry,(_,i)=>Number(i%13<6));
@@ -302,6 +305,7 @@ async function providers(){
   assert(jobs.every(t=>t.roads.length===1&&t.buildings.length===1));
   assert.equal(jobs.filter(t=>t.buildings[0].id==='partial').length,1);
   assert(jobs.every(t=>t.areas.map(a=>a.kind).join(',')==='park,water'));
+  assert(jobs.every(t=>t.areas[1].still),'small water polygons stay sheltered after provider fallback');
   assert.deepEqual(Array.from(maps.at(-1).slice(0,4)),[128,0,0,255]);
   // Only the secondary road request stalls. Its deadline must not erase
   // the primary footprints, including on a later close-up.
