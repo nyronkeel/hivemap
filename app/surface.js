@@ -417,7 +417,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     // Same quadratic reconstruction as CityCoast.shore. Positive offshore,
     // in approximate metres. Keep the polar insert and both ice belts intact.
     ${coastGLSL}
-    vec2 shoreline(vec2 uv,float radius,vec2 offsetM){
+    vec2 shoreline(vec2 uv,float radius,vec2 offsetM,out vec2 inland){
+      inland=vec2(0.);
       if(demOrigin.z<1.5||radius<=.062||radius>=.827)return vec2(0.);
       vec2 st=uv-demOrigin.xy;
       st=vec2(fract(st.x)*18.,st.y*9.);
@@ -429,8 +430,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         float distanceM=length(offsetM);
         if(distanceM<5000.)pos=mix(coastLocal(offsetM),pos,smoothstep(1000.,5000.,distanceM));
       }
-      float dry=coastCoverage(pos);
+      float dry=coastCoverage(pos,inland);
       return vec2((.5-dry)*1570.,weight);
+    }
+    vec2 shoreline(vec2 uv,float radius,vec2 offsetM){
+      vec2 inland;
+      return shoreline(uv,radius,offsetM,inland);
     }
     ${rimGLSL}
     vec4 plateAt(vec2 xy){
@@ -706,6 +711,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     #endif
     #if !defined(AIR_RESOLVE) && !defined(GROUND_PASS)
     ${caveMistGLSL}
+    ${offshoreGLSL}
     vec3 iceWorlds(vec2 p,float r){
       vec2 xy=p/world.x;
       vec2 uv=.5+p/(2.*HIVE);
@@ -715,6 +721,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       // A dedicated geometry pass covers the ice, water and weather.
       // Only a thin seam around the chart can expose this underlay.
       return mix(terrain,caveMist(ridgeMap,p,air.x,world.y),smoothstep(8.9,9.27,r))*material.z;
+    }
+    vec3 shelfHaze(vec2 p){
+      float cloud=fbm(p*5.)+.16*noise(p*25.);
+      return mix(vec3(.015,.048,.095),vec3(.14,.265,.391),cloud)*material.z;
     }
     vec3 beyond(vec2 p,vec2 physical,vec2 q,float r,vec3 direction,float footprint){
       float a=eye.z,s=eye.x;
@@ -764,16 +774,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
           vec3 cap=vec3(0.,0.,1.55/(k==0?1.12:233./448.));
           weights=sunWeights(pos,homeSources[k],homeSources[k+1],cap);
         }
-        vec3 reflected=reflect(direction,vec3(0.,0.,1.));
-        vec2 highlights=max(vec2(0.),vec2(dot(reflected,primary),dot(reflected,secondary)));
-        float glint=dot(weights,pow(highlights,vec2(22.)))*air.z;
         if(refine){
           vec2 xy=p/world.x;
           vec4 plate=plateAt(xy);
           vec3 coast=plate.rgb;
           float edge=coast.g-plateAt(xy-vec2(1.)/patchInfo.z).g;
           coast*=clamp(1.0+edge*(material.w-1.)*.6,.7,1.3);
-          coast+=vec3(.08,.11,.13)*glint*(1.-smoothstep(.045,.22,coast.r));
       #ifdef TRANSIT_PASS
           coast*=1.+.25*frustum.y*(fbm(xy*8300.)-.5);
       #elif !defined(SURVEY_PASS)
@@ -797,13 +803,6 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
             vec3 land=mix(coast,alpine,max(.89*mountain,steep*.68));
             float shade=clamp(1.+.81*light+.48*grain+.32*scree+.146*grit,.26,1.68);
             vec3 sea=coast*(1.+.11*grain+.11*scree+.07*grit);
-            if(mask.a<.99&&swell.y>0.){
-              float px=footprint*world.x;
-              vec4 wv=waveField(xy*740.,px/740.,.72);
-              float shallow=smoothstep(.045,.40,coast.g-coast.r);
-              sea+=waterLight(wv,direction,primary,shallow)*(.67*weights.x);
-              if(weights.y>0.)sea+=waterLight(wv,direction,secondary,shallow)*(.67*weights.y);
-            }
             coast=mix(coast,mix(sea,land*shade,mask.a),frustum.y);
           }
       #endif
@@ -822,10 +821,15 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         if(density>95.){
           vec3 terrain=col;
           if(dry>.001)terrain=landDetail(col,p*3.1,density/3.1,mask.r,.28*mask.r,material.w);
-          if(dry<.999)col=seaDetail(col,p*2.7,density/2.7,glint,swell.x,swell.y);
+          if(dry<.999)col=seaDetail(col,p*2.7,density/2.7,swell.x,swell.y);
           col=mix(col,terrain,dry);
         }
       #endif
+        if(dry<.999){
+          float beam=weights.x*offshoreLobe(direction,primary);
+          if(weights.y>0.)beam+=weights.y*offshoreLobe(direction,secondary);
+          col=mix(col,offshoreLight(col,direction,beam,p*9.,footprint/9.),1.-dry);
+        }
         if(waterTap.w>0.&&dry<1.)
           col+=impactLight(physical,footprint*world.x)*(1.-dry);
         if(frustum.z<1.&&material.x>0.){
@@ -840,8 +844,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         if(apron<1.||frustum.w==1.&&bay.a==1.)return col;
         vec3 exterior=frustum.w>0.?iceWorlds(p,r):vec3(0.);
         if(frustum.w<1.){
-          float cloud=fbm(p*5.)+.16*noise(p*25.);
-          vec3 haze=mix(vec3(.015,.048,.095),vec3(.14,.265,.391),cloud)*material.z;
+          vec3 haze=shelfHaze(p);
           exterior=mix(haze,exterior,frustum.w);
           // Haze follows the true divide. A radial cutoff obscures only
           // the six corners and makes the shelf look like an empty disk.
@@ -895,11 +898,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       water+=vec3(.012,.065,.09)*smoothstep(.05,.4,albedo.b-albedo.r);
       float ripple=noise(p/world.x*vec2(120.,210.))-.5;
       float gleam=exp(-13.*dot(lightDir,lightDir))*smoothstep(.02,.42,alt)*(1.-frustum.y);
-      water+=vec3(1.,.75,.41)*gleam*(.36+ripple*.23)*air.z;
       vec3 surface=mix(water,soil,land);
       float density=footprint*world.x;
       #ifndef SURVEY_PASS
       vec2 district=districtMask(physical,density);
+      float beam=0.;
       #endif
       if(world.w>.5){
         vec2 xy=p/world.x;
@@ -948,26 +951,20 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         // Keep the original sea wherever the base map already has water.
         terrain=mix(terrain,riverTint,district.g*land);
         land*=1.-district.g;
-      #ifdef TRANSIT_PASS
         if(frustum.y>.001){
+          vec3 light=normalize(mix(vec3(-.69,-.47,.66),flightSun(xy),sun.w));
+          if(land<.999)beam=offshoreLobe(direction,light);
+      #ifdef TRANSIT_PASS
           float ridge=fbm(xy*5600.)-.49;
           float grain=noise(xy*72000.)-.5;
           terrain*=1.+(.42*ridge+.10*grain)*frustum.y;
-          if(land<.99&&swell.y>0.){
-            float px=footprint*world.x;
-            vec4 w=waveField(xy*740.,px/740.,.68);
-            terrain+=waterLight(w,direction,flightSun(xy),.35)*smoothstep(850.,2800.,px)*.74*(1.-land)*frustum.y;
-          }
-        }
       #else
-        if(frustum.y>.001){
           // High frequency detail is generated in equal world units on both axes.
           const float d=.000053;
           const vec2 taps[4]=vec2[4](vec2(d,0.),vec2(-d,0.),vec2(0.,d),vec2(0.,-d));
           vec2 slopeXY=vec2(0.);
           for(int i=0;i<min(4,terrainSteps);++i)slopeXY+=taps[i]*chartHeightAt(xy+taps[i]);
           vec3 normal=normalize(vec3(-slopeXY,2.*d*d));
-          vec3 light=normalize(mix(vec3(-.69,-.47,.66),flightSun(xy),sun.w));
           float diffuse=max(.0,dot(normal,light));
           float ridge=fbm(xy*5600.+fbm(xy*450.)*2.)-.49;
           float grit=noise(xy*72000.)-.5;
@@ -992,20 +989,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
           vec3 alpineStone=mix(snow,stone,smoothstep(.26,.88,ledge));
           rock=mix(rock,alpineStone*shadow,.88*alpine);
           vec3 ocean=terrain*(.99+.12*ridge+.044*grit);
-          if(land<.99&&swell.y>0.){
-            float px=footprint*world.x;
-            float shelf=smoothstep(.045,.40,terrain.g-terrain.r);
-            vec4 ripples=waveField(xy*740.,px/740.,.68);
-            if(px>7800.)ripples+=.48*waveField(xy.yx*5900.,px/5900.,.83)*smoothstep(7800.,21000.,px);
-            ocean+=waterLight(ripples,direction,light,shelf)*smoothstep(850.,2800.,px)*.74;
-          }
-          float glitter=pow(max(0.,dot(reflect(direction,vec3(0.,0.,1.)),light)),35.);
-          ocean+=vec3(.61,.56,.45)*glitter*(.49+.71*ridge)*air.z;
           terrain=mix(terrain,mix(ocean,rock,land),frustum.y);
+      #endif
         }
       #endif
-      #endif
-        terrain+=vec3(.92,.73,.45)*gleam*(.35+.2*ripple)*air.z*(1.-land);
         surface=terrain;
       }
       #ifndef SURVEY_PASS
@@ -1039,10 +1026,20 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
           }
           dry=landDetail(surface,p/world.x,density,hei,abs(relief)*.49,material.w);
         }
-        if(soilWeight<.999)surface=seaDetail(surface,p/world.x,density,gleam*air.z,swell.x,swell.y);
+        if(soilWeight<.999)surface=seaDetail(surface,p/world.x,density,swell.x,swell.y);
         surface=mix(surface,dry,soilWeight);
       }
       #endif
+      // Classify coasts and alpine snow before adding reflected sunlight.
+      // A bright patch on the sea must never pick up the rock material.
+      if(wet>.001){
+        float glow=gleam*air.z*(.35+.20*ripple);
+        surface=mix(surface,vec3(.98,.82,.59),wet*glow);
+      #ifndef SURVEY_PASS
+        if(world.w>.5&&frustum.y>.001)
+          surface=mix(surface,offshoreLight(surface,direction,beam,p/world.x*56.,density/56.),wet*frustum.y);
+      #endif
+      }
       #ifndef SURVEY_PASS
       if(world.w>.5&&land>.001&&frustum.x>0.){
         float snow=smoothstep(.46,.69,min(surface.r,surface.b));
@@ -1183,6 +1180,20 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       #else
       if(fade<.001)discard;
       #endif
+      #ifdef SURVEY_PASS
+      // Empty pixels beyond the last headland have no chart, shelf,
+      // emitter or local atmosphere. Finish those rays before any of the
+      // expensive material branches. Keep the same retreat and alpha.
+      if(eye.w==0.&&world.x<.9&&r>=1.82&&!sky){
+        vec4 bay=textureLod(overview,.5+.25*p,0.);
+        if(bay.a==0.){
+          vec3 farColor=frustum.w>0.?iceWorlds(p,r):vec3(0.);
+          if(frustum.w<1.)farColor=mix(shelfHaze(p),farColor,frustum.w);
+          color=vec4(farColor,fade);
+          return;
+        }
+      }
+      #endif
       // Keep the ray marcher at one call site. Software GL implementations
       // inline the entire volume shader at each call during compilation.
       #ifdef CENTER_PASS
@@ -1227,9 +1238,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
             // Each sun casts its own shadow, including paired systems.
             float t=smoothstep(-.052,.052,r-233./448.);
             vec2 flux=vec2(0.);
-            for(int k=0;k<2;k++){
+            // Only the narrow saddle between the two caps has two
+            // contributors. Both limits are exact outside that strip.
+            for(int k=t<=0.?1:0;k<(t>=1.?1:2);k++){
               float weight=k==0?t:1.-t;
-              if(weight<=0.)continue;
               int base=k*4;
               vec4 s0=homeSources[base],s1=homeSources[base+1];
               vec2 visibility=vec2(1.);
@@ -1709,7 +1721,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     await batch.ready();
   }
   draw.keepsFrame=!!gl.getContextAttributes()?.preserveDrawingBuffer;
-  const queue=mapFrameQueue(gl,draw,compact);
+  const queue=mapFrameQueue(gl,draw);
   return draw;
   // The external lands are out of range at eye level inside Earth. Borrow
   // their RGBA slot for the transparent catalogue to stay within 16 units.

@@ -144,7 +144,7 @@ const terrainMaterials=`
     colour+=vec3(.022,.016,.005)*field*a;
     return mix(base,colour,on);
   }
-  vec3 seaDetail(vec3 c,vec2 p,float px,float sunGlint,float time,float wind){
+  vec3 seaDetail(vec3 c,vec2 p,float px,float time,float wind){
     float on=smoothstep(75.,1400.,px);
     if(on<=0.)return c;
     float clear=smoothstep(.118,.405,c.g-c.r);
@@ -163,10 +163,8 @@ const terrainMaterials=`
     vec3 turquoise=c*vec3(.69,1.04,.99)+vec3(.015,.039,.037);
     turquoise+=vec3(.035,.32,.28)*clamp(channels,-.40,.42);
     vec3 result=mix(deep,turquoise,shoal);
-    float light=smoothstep(.095,.49,train);
     float resolved=smoothstep(1200.,26000.,px);
-    result+=vec3(.055,.105,.134)*train*(.24+.52*wind)*(.44+.56*resolved)
-           +vec3(.085,.119,.13)*light*sunGlint;
+    result+=vec3(.055,.105,.134)*train*(.24+.52*wind)*(.44+.56*resolved);
     return mix(c,max(vec3(.0),result),on);
   }
 `;

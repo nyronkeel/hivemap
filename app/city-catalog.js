@@ -6,7 +6,7 @@ const CityCatalog=(()=>{
   const cells=new Uint32Array(64801),decoder=new TextDecoder();
   // The full index is only needed for a place search or a close approach.
   // An overview, a hive flight and a zoomed-out map use just city-packs.js.
-  let loading,pending=true,version,aliases,extra;
+  let loading,pending=true,version,aliases,extra,localized,refresh;
   function unpack(data){
     const compressed=Uint8Array.fromBase64?Uint8Array.fromBase64(data):Uint8Array.from(atob(data),c=>c.charCodeAt(0));
     return new Response(new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip')));
@@ -30,17 +30,40 @@ const CityCatalog=(()=>{
     }
     cells.fill(count,b);
   }
-  async function loadAliases(){
-    if(!globalThis.cityAliases)await atlasScript('city-aliases.js');
-    const data=globalThis.cityAliases;
-    globalThis.cityAliases=null;
+  async function names(file,key,field){
+    if(!globalThis[key])await atlasScript(file);
+    const data=globalThis[key];
+    globalThis[key]=null;
     if(data.version!==version)throw Error('Place index version mismatch');
-    const lines=(await unpack(data.data).text()).split('\n');
-    if(lines.length!==rows.length/5)throw Error('Unexpected alias count');
-    extra=lines;
+    const lines=(await unpack(data[field]).text()).split('\n');
+    if(lines.length!==rows.length/5)throw Error('Unexpected place name count');
+    return lines;
+  }
+  async function loadAliases(){
+    extra=await names('city-aliases.js','cityAliases','data');
+  }
+  async function localize(){
+    const code=typeof HiveI18n==='undefined'?'en':HiveI18n.language;
+    try{localized=await names('city-locales.js','cityLocales',code)}
+    catch(error){
+      localized=[];refresh=null;
+      console.warn('Localized place names unavailable',error);
+      return;
+    }
+    if(typeof dirty!=='undefined')dirty=true;
+    const callback=refresh;refresh=null;
+    callback?.();
+  }
+  // Only the open search can need a relabel. Do not retain a chain
+  // of stale DOM nodes if the optional request never completes.
+  function onLabels(callback){
+    if(!localized)refresh=callback;
   }
   function load(){
-    return loading??=decode().catch(error=>{console.warn('Place index unavailable',error)}).finally(()=>{
+    return loading??=decode().then(()=>{
+      // Geometry and search can use the base index immediately.
+      void localize();
+    }).catch(error=>{console.warn('Place index unavailable',error)}).finally(()=>{
       pending=false;
       if(typeof dirty!=='undefined')dirty=true;
     });
@@ -50,9 +73,11 @@ const CityCatalog=(()=>{
     let end=start+2;
     while(bytes[end]!==10&&bytes[end]!==124)end++;
     const lat=rows[j]/1e5,lon=rows[j+1]/1e5;
-    let ring;
+    let ring,primary;
     return {id,lat,lon,population:rows[j+2],cc:String.fromCharCode(bytes[start],bytes[start+1]),
-      name:decoder.decode(bytes.subarray(start+2,end)),measured:!!rows[j+4],
+      // Cached urban groups keep their outlines when names arrive.
+      get name(){return localized?.[id]||(primary??=decoder.decode(bytes.subarray(start+2,end)))},
+      measured:!!rows[j+4],
       get ring(){
         if(!rows[j+4])return null;
         if(!ring){
@@ -133,9 +158,7 @@ const CityCatalog=(()=>{
     callback(ids.map(i=>{
       const p=place(i);
       const label=expand(rowLabel(i).slice(2),extra[i]);
-      const exact=label.split('|').find(s=>fold(s)===currentQuery);
-      p.exact=!!exact;
-      if(exact&&/[а-яіїєґ]/.test(currentQuery))p.name=exact;
+      p.exact=label.split('|').some(s=>fold(s)===currentQuery);
       return p;
     }));
   }
@@ -151,7 +174,7 @@ const CityCatalog=(()=>{
     deliver({id,ids:hits.ids()});
   }
   function search(q,callback,cc){
-    request++;reply=null;
+    request++;reply=refresh=null;
     const key=fold(q);
     if(!key||key.includes('|'))return;
     if(pending){
@@ -190,5 +213,5 @@ const CityCatalog=(()=>{
   function dry(lat,lon){
     return (CityCoast.shore(lat,lon)??1)>=.56;
   }
-  return {get ready(){return load()},get pending(){return pending},near,search,dry,fold};
+  return {get ready(){return load()},get pending(){return pending},near,search,onLabels,dry,fold};
 })();

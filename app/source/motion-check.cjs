@@ -40,27 +40,31 @@ reducedFade.hold(frame);reducedFade.reveal();
 // A delayed fence may still be pending on the next animation frame.
 // Keep input responsive without letting submissions grow unbounded.
 {
-  let polls=0,flushes=0;
+  let polls=0,flushes=0,current;
   const draw={},freed=[],gl={
     drawingBufferWidth:1152,drawingBufferHeight:576,TIMEOUT_EXPIRED:1,
-    fenceSync:()=>({ready:false}),clientWaitSync:f=>{polls++;return f.ready?0:1},
+    fenceSync:()=>current={ready:false},clientWaitSync:(f,flags,timeout)=>{
+      assert.equal(timeout,0);assert.equal(flags,0);polls++;return f.ready?0:1;
+    },
     deleteSync:f=>freed.push(f),flush:()=>flushes++
   };
   const make=Function('activeDraw',read('shader')+';return mapFrameQueue')(true);
   const queue=make(gl,draw);
   queue.finish();
-  assert(!draw.busy()&&polls===0&&flushes===0);
-  assert(draw.busy(true));
+  assert(draw.busy()&&polls===1&&flushes===0);
   const ready=draw.lastFrameReady();
-  queue.finish();assert(draw.busy()&&!ready());
+  for(let i=0;i<30;i++)assert(draw.busy()&&!ready());
+  assert.equal(freed.length,0);
+  current.ready=true;
+  assert(!draw.busy()&&ready());
+  queue.finish();assert(draw.busy()&&ready());
   assert.equal(flushes,0);
   queue.release();assert(!draw.busy()&&ready()&&freed.length===2);
   gl.drawingBufferWidth=480;gl.drawingBufferHeight=270;
-  queue.finish();assert(!draw.busy());
   queue.finish();assert(draw.busy(),'small drawing buffer added a frame of latency');
   queue.release();
-  const compact=make(gl,draw,true);
-  compact.finish();assert(draw.busy());compact.release();
+  queue.finish();queue.finish();assert(draw.busy());queue.release();
+  assert.equal(freed.length,5);
 }
 // Do not reallocate the screen, depth and colour targets to save
 // less than 4% at the viewport ceiling. A clean run restores full size.
@@ -202,7 +206,7 @@ for(let i=0;i<4;i+=2){
     const ready=true,playing=true,seeking=false,realtime=false,speed=3600,active='';
     const innerWidth=384,innerHeight=708,document={hidden:false},pacing=framePacer();
     const Lookout={active:()=>true,detached:()=>true,seaVisible:()=>false};
-    let tickFrame=0,last=null,elapsed=0,time=0,dirty=false;
+    let tickFrame=0,last=null,elapsed=0,time=0,dirty=false,snapshotPending=false;
     const nextTick=()=>{},clock=nextTick,render=nextTick,setTime=t=>{time=t};
     return t=>{tick(t);return time};
   `)(framePacer);

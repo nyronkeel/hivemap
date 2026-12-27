@@ -89,16 +89,29 @@ function cityFind(q,cc,countryFirst){
   if(!countryFirst)box.setAttribute('aria-busy','true');
   CityCatalog.search(q,places=>{
     if(!box.isConnected)return;
+    const buttons=[];
+    function region(place){
+      let label=HiveI18n.regionName(place.cc);
+      if(places.some(p=>p!==place&&p.name===place.name&&p.cc===place.cc))
+        label+=' · '+place.lat+'°, '+place.lon+'°';
+      return label;
+    }
     for(const place of places){
       // An offline landmark is a shortcut, not the ranked city centre.
       // Keep Paris, France ahead of its namesakes even with the Opéra shortcut.
       if(!place.exact&&hits.some(a=>compact(a[1])===compact(place.name)&&
         Math.abs(a[2]-place.lat)+Math.abs(a[3]-place.lon)<.15))continue;
-      let label=HiveI18n.regionName(place.cc);
-      if(places.some(p=>p!==place&&p.name===place.name&&p.cc===place.cc))
-        label+=' · '+place.lat+'°, '+place.lon+'°';
-      addCityResult(place.lat,place.lon,place.name,label,1400,place.exact);
+      const button=addCityResult(place.lat,place.lon,place.name,region(place),1400,place.exact);
+      if(button)buttons.push([button,place]);
     }
+    // Keep focus, scroll and the original navigation targets intact.
+    if(buttons.length)CityCatalog.onLabels(()=>{
+      if(!box.isConnected)return;
+      for(const [button,place] of buttons){
+        button.firstElementChild.textContent=place.name;
+        button.lastElementChild.textContent=region(place);
+      }
+    });
     box.removeAttribute('aria-busy');
     if(!box.querySelector('button')&&!$('#results').children.length)
       $('#results').textContent=tr("No matches. Enter a country name or coordinates.");
@@ -109,7 +122,7 @@ function cityFind(q,cc,countryFirst){
   for(const t of renderer.districts.tiles.values())for(const s of [...(t.streets||[]),...(t.labels||[])]){
     if(seen.size===7)return;
     const name=HiveI18n.streetName(s);
-    if(!name||seen.has(name)||!compact([s.name,s.ru,s.en].join(' ')).includes(term))continue;
+    if(!name||seen.has(name)||!HiveI18n.streetNames(s).some(label=>compact(label).includes(term)))continue;
     seen.add(name);
     addCityResult(...CityGeo.geo(t.x+s.x,t.y+s.y),name,tr("Nearby"),190);
   }
@@ -124,6 +137,7 @@ function addCityResult(lat,lon,name,place,range,exact=false){
     b.dataset.exact='true';
     box.insertBefore(b,box.querySelector(':scope > :not([data-exact])'));
   }else box.append(b);
+  return b;
 }
 function cityGo(cmd){
   if(cmd==='street-pose'){applyStreetFields();return true}

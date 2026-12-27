@@ -196,9 +196,10 @@ assert.equal(fringe[15],127);
 assert.deepEqual([...shore],[24,69,99,0,82,125,130,64,57,103,121,128,100,102,105,128]);
 assert.equal(riverEdges(shore,2),9,'only the lower left pixel contains opaque river water');
 // A change of tile at the same physical point adds whole cycles only.
-for(const key of ['kx','ky','bend']){
-  const line=source.split('\n').find(s=>s.includes(' '+key+'='));
-  const cycles=line.match(/(?:vec4|mat2)\(([^)]+)\)/)[1].split(',').map(Number);
+const waveSource=fs.readFileSync(__dirname+'/../waves.js','utf8');
+for(const [shader,term] of [[source,'vec2 bend='],[waveSource,'vec2 p=mat2('],[waveSource,'vec2 cap=mat2(']]){
+  const line=shader.split('\n').find(s=>s.includes(term));
+  const cycles=line.match(/mat2\(([^)]+)\)/)[1].split(',').map(Number);
   assert.equal(cycles.length,4);assert(cycles.every(Number.isInteger));
 }
 const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';return THREE')();

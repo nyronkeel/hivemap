@@ -20,6 +20,7 @@ function raster(x,y,n,last=n-1){
 
 const accepted=[],discarded=[],maps=[],patches=[],requests=[],local=[],jobs=[];
 const pending=new Set();
+const uncached='14/5005/6005'; // Valid response above the 1.5 MB cache admission limit.
 let hold=()=>false,peak=0,vectorPeak=0,workers=0,running=0,maxJobs=0;
 function fetch(url,{signal,credentials}){
   const m=url.match(/(\d+\/\d+\/\d+)\.(?:pbf\.gz|png)$/);
@@ -32,7 +33,11 @@ function fetch(url,{signal,credentials}){
     signal.addEventListener('abort',()=>{pending.delete(request);reject(signal.reason)},{once:true});
     request.release=()=>resolve({
       ok:true,headers:{get:()=>null},
-      arrayBuffer:async()=>new TextEncoder().encode(key).buffer
+      arrayBuffer:async()=>{
+        const data=new TextEncoder().encode(key);
+        if(key!==uncached)return data.buffer;
+        const large=new Uint8Array(1500001);large.set(data);return large.buffer;
+      }
     });
     if(!hold(key))request.release();
   }).finally(()=>pending.delete(request));
@@ -40,8 +45,10 @@ function fetch(url,{signal,credentials}){
 class Worker{
   constructor(){workers++}
   terminate(){workers--}
-  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry}){
-    jobs.push({key:Buffer.from(bytes).toString(),x,y,z,patch,focus,size,census,dry});
+  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry,bands,refine,width}){
+    const key=Buffer.from(bytes).subarray(0,32).toString().replace(/\0+$/,'');
+    jobs.push({key,x,y,z,patch,focus,size,census,dry,bands,refine,width});
+    structuredClone(bytes,{transfer:[bytes]});
     maxJobs=Math.max(maxJobs,++running);
     queueMicrotask(()=>{running--;this.onmessage({data:{id,pixels:new Uint8Array(4)}})});
   }
@@ -202,14 +209,46 @@ async function test(){
   assert(requests.every(r=>r.credentials==='omit'));
   const prev=new Map(stream.tiles),removed=discarded.length;
   stream.update(a);await next();assert.equal(requests.length,13);
-  stream.update(b);await next();checkGrid(b);
+  const centre=prev.get('14/5004/6004');
+  const bands=[208,620].map(width=>({x:.25,y:.75,width,size:512}));
+  stream.update(b);
+  assert.equal(stream.extend(centre,bands),false,'retained tiles wait for the base window');
+  await next();checkGrid(b);
   assert.equal(discarded.length-removed,5);
   assert.equal(requests.length,18); // four old tiles and all DEM parents reused
   for(const [k,t] of prev)if(stream.tiles.has(k))assert.equal(stream.tiles.get(k),t);
   assert(jobs.every(j=>j.key===`${j.z}/${j.x}/${j.y}`));
-  assert(stream.refine(b.x,b.y,128));await next();
+  const side=stream.tiles.get('14/5005/6004');
+  assert(stream.refine(b.x,b.y,128));
+  assert.equal(stream.extend(side,bands),false,'the eye patch takes priority');
+  await next();
   assert.equal(requests.length,18);assert.equal(patches.length,1);
   assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'14/5004/6004');
+
+  // Both longer footprints travel in one idle job. A turn must not
+  // enqueue another background job before an incoming near request.
+  const startBands=jobs.length,oldFocus=centre.lastFocus;
+  centre.blocks={drawRange:{count:200000}};
+  assert(stream.extend(centre,bands));
+  assert.equal(centre.lastFocus,oldFocus,'only the near job may move the mesh focus');
+  assert.equal(stream.extend(side,bands),false);
+  assert(stream.refine(b.x,b.y,88));
+  await next();
+  assert.equal(jobs.length,startBands+2);
+  const [extended,nearby]=jobs.slice(startBands);
+  assert.equal(extended.key,centre.key);assert.equal(extended.patch,true);
+  assert.deepEqual(extended.bands,bands);assert.deepEqual(extended.focus,bands[0]);
+  assert.equal(extended.refine,false,'distance bands do not rebuild dense buildings');
+  assert.equal(nearby.width,88);assert.equal(nearby.bands,undefined);
+  assert(nearby.refine);assert.equal(centre.lastFocus,nearby.focus);
+  assert.equal(patches.at(-2).t,centre);assert.deepEqual(patches.at(-2).bands,bands);
+  assert.equal(patches.at(-1).width,88);
+  assert.equal(requests.length,18,'both jobs must reuse the cached vector tile');
+  assert.equal(stream.extend(stream.tiles.get(uncached),bands),false);
+  await next();
+  assert.equal(requests.length,18,'a cache miss must not trigger a repeat download');
+  assert.equal(jobs.length,startBands+2);
+  assert.equal(maxJobs,1);
 
   // Abandon an entire region in flight and ignore all its failed callbacks.
   const n=accepted.length,h=maps.length;
@@ -236,6 +275,9 @@ async function test(){
   assert([...stream.tiles.values()].every(t=>t.born&&!t.error));
   assert(stream.refine(3141.5,5926.5,194));await next();
   assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'');
+  assert(stream.extend(stream.tiles.get('14/3141/5926'),bands));await next();
+  assert.equal(jobs.at(-1).key,'');assert.deepEqual(jobs.at(-1).bands,bands);
+  assert.equal(requests.length,count,'generated streets stay offline at every distance');
   stream.reset();
   // Loading a distant city must not build all nine reliefs in the
   // first frame, nor publish a partially stitched height field.

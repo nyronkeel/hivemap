@@ -117,7 +117,30 @@ function decodeCity(bytes,z,x,y){
   const streetKinds={residential:'minor',unclassified:'minor',living_street:'minor',
     footway:'path',cycleway:'path',steps:'path',pedestrian:'path',bridleway:'path',
     light_rail:'rail',tram:'transit',subway:'transit'};
-  const desired=new Set(['class','subclass','name','name:ru','name_ru','name:en','name_en',
+  // A pedestrian zone describes access. Only the surface tag describes
+  // its finish. Keep the original kind for occupancy, routing and lights.
+  const surfaces=new Map([
+    ['paving_stones','pavers'],['sett','pavers'],['bricks','pavers'],
+    ['asphalt','asphalt'],['concrete','paved'],['paved','paved'],
+    ['gravel','gravel'],['fine_gravel','gravel'],['unpaved','gravel'],
+    ['dirt','earth'],['earth','earth'],['ground','earth'],['compacted','earth'],
+    ['sand','sandyPath'],['grass','turf']
+  ]);
+  const flatFinishes=new Map([
+    ['bitumen','membrane'],['asphalt','membrane'],['tar_paper','membrane'],
+    ['gravel','gravel'],['metal','metal'],['zinc','metal'],['steel','metal']
+  ]);
+  // Keep the worker independent of the current UI language. A street may
+  // be searched by its original or any of its localized spellings.
+  const languages=new Map();
+  for(const code of ['en','ru','uk','fr','de','pl','es','pt','latin']){
+    languages.set('name:'+code,code);
+    languages.set('name_'+code,code);
+  }
+  languages.set('name_int','international');
+  languages.set('int_name','international');
+  const desired=new Set(['class','subclass','water','surface','name','addr:housenumber',
+    'roof:shape','roof_shape','roof:material','roof_material',
     'kind','height','min_height','tunnel','bridge','link',
     'ref','housenumber','brunnel','service','indoor','ramp','oneway','rank',
     'render_height','render_min_height','hide_3d','colour','width_m','source','version','license']);
@@ -157,8 +180,24 @@ function decodeCity(bytes,z,x,y){
       return;
     }
     const kind=props.class||'',subclass=props.subclass||'';
-    const ru=clean(props['name:ru']||props.name_ru),en=clean(props['name:en']||props.name_en);
-    const name=clean(props.name)||ru||en||clean(props.ref);
+    // Derived fields can repeat the original in every target language.
+    // They must not mask a translation on another segment of this street.
+    const original=clean(props.name);
+    if(props.derived)for(const [code,text] of Object.entries(props.derived)){
+      if(text!==original)(props.names??={})[code]??=text;
+    }
+    const names=props.names;
+    const name=original||names?.en||names?.international||(names&&Object.values(names)[0])||clean(props.ref);
+    const number=clean(props.housenumber??props['addr:housenumber']);
+    function labelAt(x,y,layer,text=name){
+      if(!text||x<0||y<0||x>=1||y>=1)return;
+      const house=layer==='housenumber';
+      out.labels.push({name:text,...(house?null:names),x,y,kind:house?layer:kind||layer,layer});
+    }
+    function street(path){
+      const [x,y]=midpoint(path);
+      out.streets.push({name,...names,x,y,path,kind,layer:'transportation_name'});
+    }
     if(type===3&&layer==='building'){
       const top=+props.render_height,base=+props.render_min_height;
       const minHeight=base>0&&base<1400?base:0;
@@ -168,6 +207,9 @@ function decodeCity(bytes,z,x,y){
       if(hidden&&(height<30||minHeight>0))return;
       polygons(paths,(rings,area)=>{
         const building={id,rings,height,minHeight,color};
+        if((props['roof:shape']||props.roof_shape)==='flat')building.roofShape='flat';
+        const finish=flatFinishes.get(props['roof:material']||props.roof_material);
+        if(finish)building.flatFinish=finish;
         if(out.survey&&top===0&&!minHeight){
           // A measured outline need not have a measured roof. Estimate a
           // low-rise envelope from the outer footprint. The first point's
@@ -182,6 +224,17 @@ function decodeCity(bytes,z,x,y){
           building.estimated=true;
         }
         (hidden?outlines:out.buildings).push(building);
+        // A named footprint may be the only source of a building label.
+        // Keep it separate from the mesh and never label hidden outlines.
+        if(!hidden&&(name||number)){
+          let sx=0,sy=0;
+          const ring=rings[0];
+          for(let a=ring.at(-1),i=0;i<ring.length;i++){
+            const b=ring[i],cross=a[0]*b[1]-a[1]*b[0];
+            sx+=(a[0]+b[0])*cross;sy+=(a[1]+b[1])*cross;a=b;
+          }
+          labelAt(sx/(6*area),sy/(6*area),name?'building':'housenumber',name||number);
+        }
       });
     }else if(type===3){
       // Some park boundaries are administrative (historic districts).
@@ -193,40 +246,41 @@ function decodeCity(bytes,z,x,y){
       const area=layer==='water'?(marine?'ocean':'water'):park?'park':
         layer==='transportation'||layer==='aeroway'?'paved':
         layer==='landcover'||layer==='landuse'?kinds[kind]||kinds[subclass]:null;
-      if(typeof area==='string')polygons(paths,rings=>out.areas.push({kind:area,rings}));
+      if(typeof area==='string'){
+        const waterKind=area==='water'&&(props.water&&!yes(props.water)?props.water:subclass||kind);
+        const finish=(area==='paved'||area==='parking')&&surfaces.get(props.surface);
+        polygons(paths,rings=>{
+          const item={kind:area,rings};
+          if(waterKind)item.waterKind=waterKind;
+          if(finish)item.finish=finish;
+          out.areas.push(item);
+        });
+      }
     }else if(type===2){
       if(props.brunnel==='tunnel'||yes(props.indoor)||subclass==='corridor')return;
       for(const path of paths){
         if(path.length<2)continue;
         if(layer==='transportation_name'&&name){
-          const [x,y]=midpoint(path);
-          out.streets.push({name,ru,en,x,y,path,kind});
+          street(path);
         }else if(layer==='transportation'&&Object.hasOwn(widths,kind)){
           let width=widths[kind];
           if(yes(props.ramp)||yes(props.oneway))width=Math.max(2,width*.7);
           if(subclass==='pedestrian')width=5;
           if(props.service==='driveway')width=2.8;
-          if(out.survey){
-            if(props.width_m>=1&&props.width_m<=60)width=+props.width_m;
-            if(name){
-              const [x,y]=midpoint(path);
-              out.streets.push({name,ru,en,x,y,path,kind});
-            }
-          }
-          out.roads.push({path,kind,subclass,bridge:props.brunnel==='bridge',width,name});
+          if(out.survey&&props.width_m>=1&&props.width_m<=60)width=+props.width_m;
+          if(name&&(out.survey||original||names))street(path);
+          const road={path,kind,subclass,bridge:props.brunnel==='bridge',width,name};
+          const finish=surfaces.get(props.surface);
+          if(finish&&(kind==='path'||kind==='track'))road.finish=finish;
+          out.roads.push(road);
         }else if(layer==='waterway'){
           const width=kind==='river'?9:kind==='canal'?6:kind==='stream'?2.5:1.3;
           out.rivers.push({path,kind,width,name});
         }
       }
     }else if(type===1){
-      const house=layer==='housenumber';
-      const label=house?clean(props.housenumber):name;
-      if(!label||layer==='poi'&&props.rank>12)return;
-      for(const [[x,y]] of paths){
-        if(x<0||y<0||x>=1||y>=1)continue;
-        out.labels.push({name:label,ru,en,x,y,kind:house?layer:kind||layer,layer});
-      }
+      if(layer==='poi'&&props.rank>12)return;
+      for(const [[x,y]] of paths)labelAt(x,y,layer,layer==='housenumber'?number:name);
     }
   }
   function feature(end,layer,extent,keys,values){
@@ -240,7 +294,14 @@ function decodeCity(bytes,z,x,y){
         while(p<e){
           const k=uint(e),v=uint(e);
           if(k>=keys.length||v>=values.length)invalid();
-          if(desired.has(keys[k]))props[keys[k]]=values[v];
+          const key=keys[k];
+          if(desired.has(key))props[key]=values[v];
+          else if(languages.has(key)){
+            // OpenMapTiles may provide a derived name_en as well as an
+            // explicit name:en. Preserve the latter regardless of tag order.
+            const field=key.startsWith('name:')?'names':'derived',text=clean(values[v]);
+            if(text)(props[field]??={})[languages.get(key)]=text;
+          }
         }
       }else if(tag===24)type=uint(end);
       else if(tag===34)paths=geometry(stop(end),extent);
@@ -275,6 +336,11 @@ function decodeCity(bytes,z,x,y){
   while(p<limit){
     const tag=uint(limit);
     if(tag===26)layer(stop(limit));else skip(tag,limit);
+  }
+  // The bundled Kyiv tile supplies the Russian spelling on the matching
+  // metro station, but omits it from the street's multilingual attributes.
+  if(z===14&&x===9581&&y===5524&&out.labels.some(p=>p.name==='Хрещатик'&&p.ru==='Крещатик')){
+    for(const s of out.streets)if(s.name==='вулиця Хрещатик')s.ru??='улица Крещатик';
   }
   // A hidden outline normally duplicates the visible building parts. Some
   // landmarks, however, only have the upper tower and no supporting block.

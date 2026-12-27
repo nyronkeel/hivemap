@@ -213,12 +213,13 @@ function makeOptics(gl,redraw){
   },fail);
   return {
     gl,get failed(){return failed},get ready(){return !!uniform&&!failed},
-    expose(catalog,p,t,wave,focus,x,y,diam,room){
+    expose(catalog,p,t,wave,focus,x,y,diam,room,snapshotSize){
       if(!this.ready||disposed)return;
       // Stable allocation throughout the flight. Bound expensive volume
       // samples by the available eyepiece size, independent of screen DPI.
       const k=Math.min(devicePixelRatio,1.5,500/room,Math.sqrt(1050000/(innerWidth*innerHeight)));
-      const w=Math.max(1,Math.round(innerWidth*k)),h=Math.max(1,Math.round(innerHeight*k));
+      const w=snapshotSize?.w??Math.max(1,Math.round(innerWidth*k));
+      const h=snapshotSize?.h??Math.max(1,Math.round(innerHeight*k));
       frame??=gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER,frame);
       try{
@@ -231,7 +232,7 @@ function makeOptics(gl,redraw){
           gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,target,texture,0);
           gl.bindTexture(target,catalog);
           if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)
-            return fail('Incomplete sky target');
+            throw new Error('Incomplete sky target');
           width=w;height=h;
         }
         gl.viewport(0,0,w,h);gl.useProgram(job.program);
@@ -241,8 +242,11 @@ function makeOptics(gl,redraw){
         gl.uniform3f(uniform.tint,p.rgb[0]/255,p.rgb[1]/255,p.rgb[2]/255);
         gl.uniform4f(uniform.image,x/innerWidth,y/innerHeight,3.06*innerWidth/diam,-3.06*innerHeight/diam);
         renderMapPass(gl,job.program);
-      }catch(error){fail(error)}
-      finally{
+      }catch(error){
+        // A rejected export allocation must not disable live stellar light.
+        if(snapshotSize){width=height=0;throw error}
+        fail(error);
+      }finally{
         gl.bindFramebuffer(gl.FRAMEBUFFER,null);
         gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
         gl.activeTexture(gl.TEXTURE5);gl.bindTexture(target,failed?catalog:texture);

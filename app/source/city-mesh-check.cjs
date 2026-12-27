@@ -218,6 +218,12 @@ for(const reverse of [false,true]){
     assert.equal(marked.length,10*24);
     assert.equal(marked[2],house.height,'explicit roof records take priority');
   }
+  const flat=mesh([{...house,roofShape:'flat'}],1000);
+  for(const [finish,band] of [['membrane',2],['gravel',3],['metal',4]]){
+    const marked=mesh([{...house,roofShape:'flat',flatFinish:finish}],1000);
+    for(let i=6;i<48;i+=8)assert.equal(Math.floor(marked[i]),band);
+    assert.deepEqual(marked.subarray(48),flat.subarray(48),'wall materials stay independent');
+  }
   for(const [height,minHeight] of [[32,0],[57,9.6]]){
     const block=mesh([{...house,parcel:true,height,minHeight}],1000);
     assert.equal(block.length,(minHeight?22:20)*24);

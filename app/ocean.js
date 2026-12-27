@@ -1,4 +1,30 @@
 'use strict';
+// At chart scale a pixel spans many waves. Integrate their slope
+// distribution around the half-vector instead of drawing kilometre crests.
+const offshoreGLSL=`
+  float offshoreLobe(vec3 ray,vec3 source){
+    vec3 h=source-ray;
+    float variance=.006+.027*swell.y;
+    float slope2=dot(h.xy,h.xy)/max(.0001,h.z*h.z);
+    return exp2(-1.4427*slope2/variance)*smoothstep(.0,.09,source.z);
+  }
+  vec3 offshoreLight(vec3 sea,vec3 ray,float beam,vec2 p,float density){
+    float edge=clamp(1.+ray.z,0.,1.);
+    float f=.0204+.63*edge*edge*edge*edge*edge;
+    vec3 body=mix(sea,vec3(.39,.55,.69),f);
+    float energy=beam*swell.z;
+    if(energy>.001&&swell.y>0.&&density>8.){
+      // The four octaves at LOD 1 have 4, 8, 16 and 32 samples per period.
+      // A slanted slice keeps the wind field anchored across camera turns.
+      vec3 uv=vec3(p,dot(p,vec2(.31,-.27)))+swell.x*vec3(.007,-.004,.021);
+      vec4 gust=textureLod(vaporNoise,uv,1.)-.5;
+      vec4 band=vec4(8.,16.,32.,64.);
+      vec4 resolved=smoothstep(band,band*2.,vec4(density));
+      energy*=1.+min(1.,swell.y)*dot(gust*resolved,vec4(.19,.28,.46,.78));
+    }
+    return mix(body,vec3(.97,.945,.88),energy/(.91+energy));
+  }
+`;
 function oceanState(v,o){
   const level=4.64*o.waterLevel*.01;
   const volume=o.ocean?1-ease01((v.zoom-.222)/.192):0;
@@ -107,23 +133,24 @@ function createOcean(gl,main,batch){
           return;
         }
       }
-      vec4 w=waveField(p*1.22,pitch*toEye.z/1.22,.91-.12*smoothstep(7.4,9.1,r));
-      w+=waterImpact(p,footprint)*film;
+      // LOD 0 contains cloud density. Wind and chop live at LOD 1.
+      float t=frame.w*.014;
+      float windSpan=float(textureSize(waves,1).x)*footprint;
+      vec2 resolved=1.-smoothstep(vec2(.38),vec2(.95),windSpan*vec2(.18,1.34));
+      vec3 a=textureLod(waves,vec3(p*.36,t*.71),1.).rgb-.5;
+      vec4 w=waterImpact(p,footprint)*film;
+      w.w+=max(0.,dot(a.gb,vec2(.43,.58))-.07)*resolved.x*swell.y;
       // Bright, narrow caustics on the submerged ice and dome roofs.
       float focus=w.w*w.w+smoothstep(.105,.4,w.w)*.34;
       vec3 caustic=vec3(.103,.39,.45)*focus*amount*exp2(-.39*path)*smoothstep(.0,.45,abs(eyeZ-sea.x));
       base=mix(scattering,base+caustic,transmission);
       if(film>0.){
-        float t=frame.w*.014;
         // The ocean is a perspective plane. Its projected texel density
         // falls at the far wall and again when the ray grazes the film.
         float grainSpan=float(textureSize(grain,0).x)*footprint;
-        float windSpan=float(textureSize(waves,0).x)*footprint;
-        vec3 a=textureLod(waves,vec3(p*.119,t*.41),0.).rgb;
-        vec3 b=textureLod(waves,vec3(p.yx*vec2(.34,.74)-a.rg*.055,t),0.).rgb;
-        vec2 resolved=1.-smoothstep(vec2(.6),vec2(1.75),windSpan*vec2(.119,.74));
+        vec2 b=textureLod(waves,vec3(p.yx*vec2(.68,1.34)-a.rg*.055,t),1.).ba-.5;
         // Filter short crosswind ripples separately from long swells.
-        vec2 n=.91*w.xy+swell.y*((a.rg-.5)*(.34*resolved.x)+(b.gb-.5)*(.42*resolved.y));
+        vec2 n=.91*w.xy+swell.y*(a.gb*(.40*resolved.x)+b*(.33*resolved.y));
         float chop=textureLod(grain,p.yx*vec2(.52,1.32)+n*.025+t*.19,max(0.,log2(1.32*grainSpan))).r;
         n+=swell.y*vec2(.22,-.14)*(chop-.37);
         float edge=smoothstep(.0,.20,path);
@@ -170,7 +197,7 @@ function createOcean(gl,main,batch){
         // Broaden the microfacet lobe where capillaries are subpixel.
         vec3 halfVector=normalize(key+toEye);
         float nh=clamp(dot(normal,halfVector),0.,1.);
-        float rough=.003+.023*smoothstep(.018,.093,footprint);
+        float rough=.007+.023*smoothstep(.018,.093,footprint);
         float den=1.-nh*nh*(1.-rough);
         float glint=smoothstep(.0,.32,9.55-length(p+sun.xy*((3.98-sea.x)/sun.z)))*swell.z*(1.-.73*daylight.x)*rough/max(.000001,den*den)*.008;
         // Apply absorption to the transmitted light only. The reflected
@@ -179,6 +206,9 @@ function createOcean(gl,main,batch){
         vec3 surface=sqrt(mix(deep*deep,reflection*reflection,fresnel)+glint*vec3(1.,.945,.84)*daylight.y);
         surface+=vec3(.014,.095,.105)*exp2(-path*3.);
         surface+=vec3(.011,.051,.056)*swell.y*max(0.,dot(normal.xy,key.xy));
+        // A soft shoulder preserves contrast through bright sun glitter.
+        vec3 excess=max(surface-.78,vec3(0.));
+        surface-=excess*excess/(.22+excess);
         float crest=smoothstep(.27,.65,w.w+.60*(chop-.42));
         float foam=w.z*(.23+.46*chop)+swell.w*swell.y*.54*crest;
         surface=mix(surface,vec3(.79,.93,.97),min(.83,foam));

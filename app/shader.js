@@ -28,34 +28,34 @@ function retireMapContext(canvas){
   mapEngines.get(canvas.getContext('webgl2'))?.renderer.dispose();
 }
 
-// Bound driver latency without stalling motion while the browser reports
-// the previous frame. Street links and world flights use the same policy.
-function mapFrameQueue(gl,draw,compact=false){
-  const fences=[];
-  // Only test the fence which can prevent a submission. Polling both
-  // slots on every RAF makes two trips through the driver for no gain.
-  draw.busy=(playback=false)=>{
-    const limit=compact||playback?1:2;
-    while(fences.length>=limit){
-      if(gl.clientWaitSync(fences[0],0,0)===gl.TIMEOUT_EXPIRED)return true;
-      gl.deleteSync(fences.shift());
-    }
+// At most one map frame in flight. Query without a driver wait before
+// preparing a new camera pose, uploading tiles or starting any passes.
+function mapFrameQueue(gl,draw){
+  let pending=null;
+  function release(){
+    if(pending)gl.deleteSync(pending);
+    pending=null;
+  }
+  draw.busy=()=>{
+    if(!pending)return false;
+    if(gl.clientWaitSync(pending,0,0)===gl.TIMEOUT_EXPIRED)return true;
+    release();
     return false;
   };
   draw.lastFrameReady=()=>{
-    const fence=fences.at(-1);
-    return ()=>!fence||!fences.includes(fence)||gl.clientWaitSync(fence,0,0)!==gl.TIMEOUT_EXPIRED;
+    const fence=pending;
+    return ()=>fence!==pending||!draw.busy();
   };
   return {
     finish(){
-      const fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
-      if(fence)fences.push(fence);
+      // An explicit snapshot may render outside RAF. A later fence
+      // includes every preceding command on this context.
+      release();
+      pending=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
       // The end of RAF already submits an interactive WebGL frame.
       if(!activeDraw)gl.flush();
     },
-    release(){
-      while(fences.length)gl.deleteSync(fences.pop());
-    }
+    release
   };
 }
 

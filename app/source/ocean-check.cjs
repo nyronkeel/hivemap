@@ -195,7 +195,7 @@ for(const key of ['a','b']){
   const [a,b,c,d]=axes;
   near(a*c+b*d,0);
   near(Math.hypot(a,b),Math.hypot(c,d));
-  const span=Number(expression(shore,new RegExp('swatch\\('+key+',5.,([.0-9]+)/pixel')));
+  const span=Number(expression(shore,new RegExp('swatch\\('+key+',5.,([.0-9]+)/footprint')));
   assert((Math.hypot(a,b)+bend)*span<=4096,'wave filter undersamples warped fronts');
 }
 console.log('OK — projected wave footprints and periodic wind scales');
@@ -242,7 +242,7 @@ console.log('OK — six land samples and 14 ocean gaps');
 // number of intervening frames (pause, a dropped frame or context restore).
 const water=Function('Hive','Carto',[read('scene'),read('flight'),read('ocean'),read('waves'),
   read('surface').split('async function createSurface')[0],
-  'return {seaSpectrum,seaBands,waterContact,setWaterTap,chartBounds}'].join('\n'))(Hive,Carto);
+  'return {seaSpectrum,surfProfiles,seaBands,waterContact,setWaterTap,chartBounds}'].join('\n'))(Hive,Carto);
 const simulate=water.seaSpectrum(),first=simulate(15).slice();
 assert.equal(first.length,64*64*2*4);
 // The two bands share the same slopes but use different height scales.
@@ -253,18 +253,22 @@ for(const layer of [0,1]){
   const scale=unpack(layer,(...values)=>values,(a,b,t)=>a*(1-t)+b*t);
   assert.deepEqual(scale,[layer?1/800:1/80,1/320,1/320,1/128]);
 }
-const cycles=Number(expression(district,/vec3\(pos\*([\d.]+)\+bend,0\.\)/));
-const shortCycles=Number(expression(district,/vec2 chop=pos\*([\d.]+)\+/));
+const cycles=Number(expression(district,/swellHit\(spectrum,uv\*([\d.]+)\+bend/));
+const shortCycles=Number(expression(district,/windChop\(spectrum,pos\*([\d.]+)\+/));
 assert(Number.isInteger(cycles)&&cycles>0&&shortCycles===cycles*8);
-const parallax=Function('lift','band','ray','max','return '+expression(district,/float shift=([^;]+);/));
-for(const z of [-1,-.28,-.04,0]){
-  const h={x:.8},ray={z};
-  const shift=parallax(.64,h,ray,Math.max);
-  assert(shift<0&&shift>=-4,'crest must move toward the eye with bounded parallax');
-  near(parallax(.64,{x:-h.x},ray,Math.max),-shift);
-  near(parallax(0,h,ray,Math.max),0);
+const crest=Function('h','return '+expression(waves,/float crestHeight\(float h\)\{\s*return ([^;]+);/));
+// The front/back interval must contain the displaced surface for every
+// possible packed value. Crest shaping must preserve the order of samples.
+const bounds=expression(waves,/float front=-min\(([^;]+);/);
+const [front,back]=bounds.match(/[\d.]+(?=\*scale)/g).map(Number);
+let previous=-Infinity;
+for(let i=0;i<256;i++){
+  const h=crest((i-128)/80);
+  assert(h>previous&&h<=front&&h>=-back);
+  previous=h;
 }
-console.log('OK — city wave periods, height decoding and grazing parallax');
+assert(crest(.8)>.8&&crest(-.8)>-.8&&crest(-.8)<0);
+console.log('OK — city wave periods, height decoding and intersection bounds');
 let changed=0;
 const next=simulate(15+1/30);
 for(let layer=0;layer<2;layer++){
@@ -285,19 +289,72 @@ for(let layer=0;layer<2;layer++){
 assert(changed>4096);
 assert.deepEqual(simulate(15),first);
 assert.deepEqual(water.seaSpectrum()(15),first);
-let uploads=0;
+// A resting lake on either bed must neither drift nor generate foam.
+// The packed field is sampled using GL_LINEAR, including the time seam.
+const calm=water.surfProfiles(0),surf=water.surfProfiles();
+assert.equal(surf.length,32768);
+for(const firstRow of [0,64]){
+  let release=-1,previous=32,compression=0,reverse=0,forward=0;
+  for(let t=0;t<64;t++){
+    const row=(firstRow+t)*256;
+    const next=(firstRow+(t+1)%64)*256;
+    for(let i=0;i<62;i++){
+      const k=row+i*4;
+      assert(calm[k]===128&&calm[k+2]===128&&!calm[k+3]);
+      assert(Math.abs(surf[k]-surf[next+i*4])<40,'water level discontinuity');
+      forward=Math.max(forward,surf[k+2]-128);
+      reverse=Math.max(reverse,128-surf[k+2]);
+      compression=Math.max(compression,surf[k+3]);
+    }
+    const distance=surf[row+248]/8;
+    assert(distance<=previous+.25,'bore travelled offshore');
+    previous=distance;
+    if(surf[row+252]===128){
+      assert(release<0&&surf[row+250]>112&&surf[row+251]>90);
+      release=distance;
+    }
+  }
+  assert(forward>30&&reverse>30&&compression>220,'missing hydraulic jump or return flow');
+  assert(firstRow?release>9&&release<14:release>24&&release<30,'wrong depth of breaking');
+}
+// A vertical ray through a folded quadratic has two intersections.
+// The upper, outward-facing crossing is visible. The same solver must
+// accept a linear arc (quadratic term zero) without dividing by zero.
+const arcRoot=Function('a','b','c','const sqrt=Math.sqrt,det=b*b-a*c;return '+
+  expression(waves,/float s=(b<0\.\?[^;]+);/));
+near(arcRoot(1,-.5,.1875),.75);
+near(arcRoot(0,.5,-.35),.35);
+near(arcRoot(-1,.5,-.1875),.25);
+console.log('OK — still water, surf propagation, depth-limited release and folded crest roots');
+let uploads=0,profiles=0;
 const bindings=[],waveTexture={};
 const update=water.seaBands({TEXTURE0:33984,activeTexture(unit){bindings.push(unit)},
   createTexture:()=>waveTexture,bindTexture(_,texture){assert.equal(texture,waveTexture)},
-  texStorage3D(){},texParameteri(){},texSubImage3D(...args){uploads++;assert.equal(args.at(-1).length,32768)}});
+  texStorage3D(...args){assert.equal(args.at(-1),4)},texParameteri(){},
+  texSubImage3D(...args){
+    assert.equal(args.at(-1).length,32768);
+    if(args[4]===2){profiles++;assert.deepEqual(args.at(-1),surf)}
+    else{assert.equal(args[4],0);uploads++}
+  }});
+assert.equal(profiles,0);
 for(const [waves,waveTime] of [[0,0],[82,1],[82,1],[0,2],[82,2]])update({waves,waveTime});
 assert.equal(update({waves:82,waveTime:2},5),update({waves:82,waveTime:2}));
 assert.deepEqual(bindings.slice(-2),[33989,33986],'city and ocean share the same texture on separate units');
 assert.equal(uploads,2);
+assert.equal(profiles,1);
 console.log('OK — two wave bands, wrapped normals, replay and paused uploads');
 
 const marine=Function('TAU',[read('marine'),read('vessels'),
-  'return {vesselMesh,seaHeight,vesselPose,seaLane,riverCourse}'].join('\n'))(2*Math.PI);
+  'return {vesselMesh,seaHeight,riverHeight,vesselPose,seaLane,riverCourse}'].join('\n'))(2*Math.PI);
+// At zero phase and UV, bilinear filtering averages all four corners.
+// Both paths must agree with the displaced crest after a tile change.
+const corners=[0,63,4032,4095].reduce((sum,i)=>sum+first[4*i],0)/4;
+const elevation=crest((corners-128)/80);
+const river=(x,y)=>marine.riverHeight(first,x,y,15,1600);
+near(river(.177,.81),river(1.177,-.19));
+near(marine.riverHeight(null,.1,.2,15,1600),0);
+near(marine.riverHeight(first,0,0,0,1600),.19*1600/(128*cycles)*elevation);
+near(marine.seaHeight(first,0,0,0),1.66*elevation);
 for(const kind of [0,1]){
   const {vertices,indices}=marine.vesselMesh(kind);
   assert(vertices.every(Number.isFinite)&&indices.every(i=>i<vertices.length/9));

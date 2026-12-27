@@ -66,7 +66,7 @@ const camera=Function('Astronomy','Carto',[
   const lights=[],moon=(c,x,y,r,phase,dir)=>lights.push({x,y,r,phase,dir});
   drawSun=(c,x,y,r,settings,t)=>lights.push({x,y,r,bloom:settings.bloom,t});
   const Horizon={release:noop,paint:()=>fallbackPaints++};
-  const innerWidth=900,innerHeight=600,devicePixelRatio=1,ready=true,reduced=false;
+  const innerWidth=900,innerHeight=600,devicePixelRatio=1,ready=true,reduced=false,snapshotPending=false;
   const minZoom=()=>1,maxZoom=()=>gpu?33554432:256,tiled=()=>true,meteo={cloudAt:()=>({cloud:0,time:null})};
   const o={lat:50.45,lon:30.52,terrain:100,sun:true,moon:true,autoPhase:true,phase:32,sunSize:129,moonSize:136,bloom:96};
   const initial={zoom:1,tilt:39,tx:0,ty:0,yaw:-12};
