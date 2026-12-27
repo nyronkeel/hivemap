@@ -3,7 +3,6 @@ Usage: python3 -B app/source/city-aliases.py cities1000.zip app/city-data.js > a
 """
 import base64
 import gzip
-import json
 from pathlib import Path
 import re
 import struct
@@ -12,39 +11,27 @@ import unicodedata
 import zipfile
 
 
-ROMAN = {c: s.strip('_') for c, s in zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяієїґ",
-         "a b v g d e e zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya i ye yi g".split())}
-TABLE = str.maketrans(ROMAN)
-
-
 def fold(word):
     return re.sub(r"[\u0300-\u036f\s.'’ʼ-]", "", unicodedata.normalize("NFD", word.lower()))
 
 
 def aliases(packed, alternates):
-    # The original generator takes the first few Cyrillic names, often
-    # missing the local spelling. Keep Latin transliterations only when
-    # GeoNames also explicitly lists that spelling for this same record.
-    options = alternates.split(',')
-    cyrillic = [s for s in options if 2 <= len(s) < 36 and
-                re.fullmatch(r"[А-Яа-яЁёІіЇїЄєҐґ.'’ʼ -]+", s)]
-    latin = {fold(s) for s in options if s.isascii() and 2 <= len(s) < 36}
+    # Match the attested names in their original scripts. Reject codes,
+    # numbers and separators reserved for the packed index.
     seen = {fold(s) for s in packed}
-    words = packed.copy()
-    for name in cyrillic:
+    words = []
+    for name in alternates.split(','):
+        if not 1 <= len(name) < 60 or re.fullmatch(r"[A-Z]{2,4}", name):
+            continue
+        if not any(c.isalpha() for c in name) or not all(
+                c.isalpha() or c in " .'’ʼ-·" or unicodedata.category(c).startswith('M')
+                for c in name):
+            continue
         key = fold(name)
-        if len(key) >= 2 and key not in seen:
+        if key and key not in seen:
             seen.add(key)
             words.append(name)
-    # Store only the indices of names with a verified romanization.
-    # They refer to this row's names including the additional ones above.
-    indices = []
-    for i, name in enumerate(words):
-        key = fold(name.lower().translate(TABLE))
-        if key in latin and key not in seen:
-            seen.add(key)
-            indices.append(str(i))
-    return '|'.join(words[len(packed):]+indices)
+    return '|'.join(words)
 
 
 def supplement(source, encoded):
@@ -76,5 +63,4 @@ if __name__ == '__main__':
     encoded = re.search(r'globalThis.cityData="([^"]+)";', pack.read_text())[1]
     result = supplement(source, encoded)
     print('// GeoNames cities1000 (CC BY 4.0), https://www.geonames.org/ · Selected by source/city-aliases.py')
-    table = json.dumps(ROMAN, ensure_ascii=False, separators=(',', ':'))
-    print(f'globalThis.cityAliases={{version:"{encoded[-16:]}",roman:{table},data:"{result}"}};')
+    print(f'globalThis.cityAliases={{version:"{encoded[-16:]}",data:"{result}"}};')

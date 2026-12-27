@@ -20,7 +20,7 @@ const packed={};
 Function('globalThis',source('city-data'))(packed);
 Function('globalThis',source('city-aliases'))(packed);
 const catalogSource=source('city-catalog').replace('return {get ready()',
-  'return {audit:()=>({rows,extra,roman,rowLabel,expand,matches,place}),get ready()');
+  'return {audit:()=>({rows,extra,rowLabel,expand,matches,place}),get ready()');
 const {catalog,geo}=Function('globalThis','Worker','fetch',[
   catalogSource,source('cities'),
   'return {catalog:CityCatalog,geo:CityGeo}'
@@ -42,6 +42,8 @@ function checkCountries(){
       names.add(catalog.fold(text));
       const {names:matches,countryFirst}=find(text);
       assert(countryFirst&&matches.includes(country),country.code+' '+text);
+      assert.equal(find('Test city, '+text).cc,country.iso,text);
+      assert.equal(find(text+', Test city').cc,country.iso,text);
     }
     assert.equal(find('Test city, '+country.code).cc,country.iso);
   }
@@ -53,6 +55,7 @@ function checkCountries(){
   for(const query of ['XK, Pristina','Pristina, Kosovo','Косово, Приштина'])
     assert.equal(find(query).cc,'XK',query);
   assert.equal(find('US, Lebanon').cc,'US');
+  for(const q of ['Bo, Sierra Leone','Bo, SLE','Bo, SL'])assert.equal(find(q).cc,'SL',q);
   assert.equal(find('GA').names[0].iso,'GA');
   assert.equal(find('49.98177, 36.25475').cc,undefined);
   console.log('Countries and territories',codes.size,'unique search keys',names.size);
@@ -60,12 +63,12 @@ function checkCountries(){
 }
 function checkAll(){
   const i18n=checkCountries();
-  const {rows,extra,roman,rowLabel,expand,matches,place}=catalog.audit();
+  const {rows,extra,rowLabel,expand,matches,place}=catalog.audit();
   assert.equal(extra.length,rows.length/5);
   const regions=new Set();
   let variants=0,enriched=0,shared=0,maxGroup=0;
   // Group by exact key to test every namesake together. This avoids
-  // rescanning the entire catalogue for each of the 366k spellings.
+  // rescanning the entire catalogue for each spelling.
   const groups=new Map(),indexed=[];
   for(let id=0;id<rows.length/5;id++){
     const row=rowLabel(id),p=place(id);
@@ -75,7 +78,7 @@ function checkAll(){
     assert(Math.abs(p.lat)<=84&&Math.abs(p.lon)<=180);
     if(!regions.has(p.cc))assert(i18n.regionName(p.cc));
     regions.add(p.cc);
-    const label=expand(row.slice(2),extra[id],roman);
+    const label=expand(row.slice(2),extra[id]);
     indexed.push(p.cc+'|'+catalog.fold(label));
     if(extra[id])enriched++;
     for(const name of label.split('|')){
@@ -144,6 +147,10 @@ async function test(){
   assert.deepEqual(ids(await search('sao paulo')),ids(normal));
   assert.equal(packed.cityAliases,null);
   const cases=[
+    ['FR',48.85,2.35,'Paris'],
+    ['JP',35.69,139.69,'Tokyo','東京'],
+    ['DE',48.14,11.58,'Munich','München'],
+    ['CZ',50.08,14.42,'Prague','Praha'],
     ['UA',49.98,36.25,'Харьков','Харків','Kharkiv','Kharkov',"Khar'kov"],
     ['UA',50.45,30.52,'Київ','Киев','Kyiv','Kiev'],
     ['UA',49.84,24.02,'Львів','Львов','Lviv','Lvov'],
@@ -152,7 +159,7 @@ async function test(){
   ];
   for(const [cc,lat,lon,...queries] of cases)for(const q of queries){
     const [city]=await search(q);
-    assert(city?.cc===cc&&Math.hypot(city.lat-lat,city.lon-lon)<.1,q);
+    assert(city?.exact&&city.cc===cc&&Math.hypot(city.lat-lat,city.lon-lon)<.1,q);
   }
   const common=await search('San Antonio');
   assert(common.length>8);

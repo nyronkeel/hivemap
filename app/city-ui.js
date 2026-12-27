@@ -46,13 +46,20 @@ function countrySearch(query){
   }
   // A country qualifier filters before ranking, so a less populous
   // namesake cannot be crowded out by suggestions from other countries.
-  const parts=query.split(/\s*[,;]\s*/);
-  if(!exact.length&&parts.length===2&&parts.every(Boolean)){
-    const order=/^[a-z]{2}$/i.test(parts[0])&&parts[1].length>2?[0,1]:[1,0];
-    for(const i of order){
-      const cc=qualifiers.get(fold(parts[i]));
-      if(cc)return {names:[],city:parts[1-i],cc};
+  if(!exact.length){
+    // Keep punctuation inside a localized region name. Prefer city, country
+    // in ambiguous cases such as Bo, Sierra Leone. An uppercase ISO prefix
+    // can explicitly qualify a city that is also a country name.
+    let prefix,suffix;
+    for(const separator of query.matchAll(/[,;]/g)){
+      const left=query.slice(0,separator.index).trim(),right=query.slice(separator.index+1).trim();
+      if(!left||!right)continue;
+      const a=qualifiers.get(fold(left)),b=qualifiers.get(fold(right));
+      if(a)prefix={names:[],city:right,cc:a};
+      if(b)suffix??={names:[],city:left,cc:b};
     }
+    if(prefix&&/^[A-Z]{2}\s*[,;]/.test(query)&&!/[;,]\s*[A-Z]{2}$/.test(query))return prefix;
+    if(suffix||prefix)return suffix||prefix;
   }
   return {names:exact.concat(prefix,other),city:query,countryFirst:exact.length>0};
 }
@@ -83,7 +90,9 @@ function cityFind(q,cc,countryFirst){
   CityCatalog.search(q,places=>{
     if(!box.isConnected)return;
     for(const place of places){
-      if(hits.some(a=>compact(a[1])===compact(place.name)&&
+      // An offline landmark is a shortcut, not the ranked city centre.
+      // Keep Paris, France ahead of its namesakes even with the Opéra shortcut.
+      if(!place.exact&&hits.some(a=>compact(a[1])===compact(place.name)&&
         Math.abs(a[2]-place.lat)+Math.abs(a[3]-place.lon)<.15))continue;
       let label=HiveI18n.regionName(place.cc);
       if(places.some(p=>p!==place&&p.name===place.name&&p.cc===place.cc))

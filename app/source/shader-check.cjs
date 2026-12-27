@@ -22,14 +22,18 @@ const check={
         if(flags?.length!==1||flags[0]!=='#define '+name.toUpperCase()+'_PASS')
           throw Error('Wrong terrain sector for '+name);
       }
+      // Exercise both WebGL 2 distance attachments, including the fallback
+      // used without EXT_color_buffer_float. Validate both grid variants.
       const variants=[input];
+      if(/^#define PACKED_AIR$/m.test(input))variants.push(input.replace('#define PACKED_AIR',''));
       if(terrainRanges.includes(name)||['earth','resolve','march'].includes(name))
-        variants.push(input.replace('#version 300 es','#version 300 es\n#define LINEAR_GRID'));
+        variants.push(...variants.map(s=>s.replace('#version 300 es','#version 300 es\n#define LINEAR_GRID')));
       for(const source of variants){
         const r=spawnSync('glslangValidator',['--stdin','-S',stage],{input:source,encoding:'utf8'});
         if(r.error)throw r.error;
         if(r.status)throw Error(name+' '+stage+' '+r.stdout+' '+r.stderr);
-        console.log('OK',name,stage,source===input?'':'linear');
+        console.log('OK',name,stage,/^#define PACKED_AIR$/m.test(source)?'packed':'',
+          /^#define LINEAR_GRID$/m.test(source)?'linear':'');
       }
     }};
   },afterLink(){}

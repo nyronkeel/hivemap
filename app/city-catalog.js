@@ -6,7 +6,7 @@ const CityCatalog=(()=>{
   const cells=new Uint32Array(64801),decoder=new TextDecoder();
   // The full index is only needed for a place search or a close approach.
   // An overview, a hive flight and a zoomed-out map use just city-packs.js.
-  let loading,pending=true,version,aliases,extra,roman;
+  let loading,pending=true,version,aliases,extra;
   function unpack(data){
     const compressed=Uint8Array.fromBase64?Uint8Array.fromBase64(data):Uint8Array.from(atob(data),c=>c.charCodeAt(0));
     return new Response(new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip')));
@@ -37,7 +37,7 @@ const CityCatalog=(()=>{
     if(data.version!==version)throw Error('Place index version mismatch');
     const lines=(await unpack(data.data).text()).split('\n');
     if(lines.length!==rows.length/5)throw Error('Unexpected alias count');
-    roman=data.roman;extra=lines;
+    extra=lines;
   }
   function load(){
     return loading??=decode().catch(error=>{console.warn('Place index unavailable',error)}).finally(()=>{
@@ -87,17 +87,8 @@ const CityCatalog=(()=>{
   function fold(s){
     return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f\s.'’ʼ-]/g,'');
   }
-  // Extra spellings precede numeric references to the names whose
-  // transliterations GeoNames also lists for this particular city.
-  function expand(label,line,table){
-    if(!line)return label;
-    const names=label.split('|');
-    for(const word of line.split('|')){
-      if(/^\d+$/.test(word)){
-        names.push(names[+word].toLowerCase().replace(/[а-яёіїєґ]/g,c=>table[c]));
-      }else names.push(word);
-    }
-    return names.join('|');
+  function expand(label,line){
+    return line?label+'|'+line:label;
   }
   function matches(q,cc){
     const hits=[],prefix='|'+q,exact=prefix+'|';
@@ -121,7 +112,7 @@ const CityCatalog=(()=>{
     onmessage=({data})=>{
       if(data.names){
         names=new TextDecoder().decode(data.names).trimEnd().split('\n').map((s,i)=>
-          s.slice(0,2)+'|'+fold(expand(s.slice(2),data.extra?.[i],data.roman)));
+          s.slice(0,2)+'|'+fold(expand(s.slice(2),data.extra?.[i])));
         pop=data.pop;return;
       }
       const hits=matches(data.q,data.cc);
@@ -141,7 +132,7 @@ const CityCatalog=(()=>{
     reply=null;
     callback(ids.map(i=>{
       const p=place(i);
-      const label=expand(rowLabel(i).slice(2),extra[i],roman);
+      const label=expand(rowLabel(i).slice(2),extra[i]);
       const exact=label.split('|').find(s=>fold(s)===currentQuery);
       p.exact=!!exact;
       if(exact&&/[а-яіїєґ]/.test(currentQuery))p.name=exact;
@@ -154,7 +145,7 @@ const CityCatalog=(()=>{
     const hits=matches(q,cc),max=rows.length/5;
     for(let i=0;i<max&&request===id;i++){
       const label=rowLabel(i);
-      hits.add(i,label.slice(0,2)+'|'+fold(expand(label.slice(2),extra?.[i],roman)),rows[i*5+2]);
+      hits.add(i,label.slice(0,2)+'|'+fold(expand(label.slice(2),extra?.[i])),rows[i*5+2]);
       if(i%4096===4095)await new Promise(r=>setTimeout(r,0));
     }
     deliver({id,ids:hits.ids()});
@@ -192,7 +183,7 @@ const CityCatalog=(()=>{
         if(reply)localSearch(currentQuery,request,currentCountry);
       };
       worker.onmessage=({data})=>{if(worker)deliver(data)};
-      worker.postMessage({names,pop,extra,roman},[names.buffer,pop.buffer]);
+      worker.postMessage({names,pop,extra},[names.buffer,pop.buffer]);
     }
     worker.postMessage({id:request,q:key,cc});
   }
