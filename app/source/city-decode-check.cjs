@@ -63,6 +63,70 @@ assert.equal(alternate.roads[0].kind,'minor');
 assert.equal(alternate.roads[0].bridge,true);
 assert.equal(alternate.areas[0].kind,'ocean');
 assert.deepEqual(decode(new Uint8Array(),14,0,0).buildings,[]);
+// Both tile schemas carry localized names. A tile may put derived names
+// after explicit translations, or supply only a translation.
+function named(layer,type,properties){
+  const entries=Object.entries(properties);
+  const geometry=type===1?[9,4,4]:type===2?line:geom([next]);
+  return bytes(3,...string(1,layer),
+    ...bytes(2,...bytes(2,...entries.flatMap((_,i)=>[i,i])),24,type,...bytes(4,...geometry)),
+    ...entries.flatMap(([key])=>string(3,key)),...entries.flatMap(([,text])=>bytes(4,...string(1,text))),
+    40,32,120,2);
+}
+const translations={en:'Market',uk:'Ринок',ru:'Рынок',de:'Markt',fr:'Marché',es:'Mercado',pl:'Rynek',pt:'Mercado'};
+const fields=Object.fromEntries(Object.entries(translations).map(([code,text])=>['name:'+code,text]));
+const localized=decode(Uint8Array.from([
+  ...named('street_labels',2,{name:'Trh',...fields,name_en:'Trh',name_de:'Trh',kind:'residential'}),
+  ...named('streets',2,{name_de:'Trh',name:'Trh',name_uk:'Ринок',kind:'residential'}),
+  ...named('pois',1,{name:'Trh',...fields}),
+  ...named('building',3,{name:'Trh',...fields}),
+  ...named('addresses',1,{'addr:housenumber':'14a',...fields}),
+  ...named('place',1,{name_pl:'Rynek'}),
+  ...named('transportation_name',2,{name:'Клов','name:latin':'Klov',name_int:'Klov',name_ru:'Клов'}),
+]),14,0,0);
+assert.equal(localized.streets[1].uk,'Ринок');
+assert.equal(localized.streets[2].latin,'Klov');
+assert.equal(localized.streets[2].international,'Klov');
+assert.equal(localized.labels.find(p=>p.layer==='place').name,'Rynek');
+const house=localized.labels.find(p=>p.layer==='housenumber');
+assert.equal(house.name,'14a');assert(!house.en);
+const {names:exported,markStillWater,palette,waterRoute}=Function(fs.readFileSync(root+'city-worker.js','utf8')
+  .replace('self.onmessage=','return {names,markStillWater,palette,waterRoute};self.onmessage=')+';return cityWorker()')();
+// A public square beside a fountain is not evidence of paving stones.
+// The same path can change finish without changing its routing class.
+{
+  const district=decode(Uint8Array.from([
+    ...named('transportation',3,{class:'path',subclass:'pedestrian'}),
+    ...named('water',3,{class:'lake'}),
+    ...named('street_polygons',3,{kind:'pedestrian',surface:'paving_stones'}),
+    ...named('streets',2,{kind:'footway',surface:'fine_gravel'}),
+    ...named('transportation',2,{class:'path',surface:'asphalt'}),
+    ...named('transportation',2,{class:'path',surface:'grass'}),
+    ...named('transportation',2,{class:'track',surface:'sand'}),
+    ...named('building',3,{'roof:shape':'flat','roof:material':'gravel'}),
+    ...named('buildings',3,{roof_shape:'flat',roof_material:'zinc'})
+  ]),14,0,0);
+  assert.deepEqual(district.areas.map(a=>[a.kind,a.finish]),[
+    ['paved',undefined],['water',undefined],['paved','pavers']]);
+  assert.deepEqual(district.roads.map(r=>[r.kind,r.finish]),[
+    ['path','gravel'],['path','asphalt'],['path','turf'],['track','sandyPath']]);
+  assert.notEqual(palette.turf,palette.grass);
+  assert.notEqual(palette.sandyPath,palette.sand);
+  assert.deepEqual(district.buildings.map(b=>[b.roofShape,b.flatFinish]),[['flat','gravel'],['flat','metal']]);
+  for(const [kind,tone] of Object.entries(palette)){
+    if(!tone)continue;
+    const [red,green]=Buffer.from(tone.slice(1),'hex');
+    assert(kind==='pavers'?red-green>=28:red-green<=24,kind+' district-grid joint mask');
+  }
+}
+localized.streets[1].x=.5;localized.streets[1].y=.5;
+const prepared=exported(localized);
+assert.equal(prepared.streets.length,2);
+const street=prepared.streets.find(s=>s.name==='Trh');
+assert(!street.path);assert.equal(street.x,.5);
+for(const p of [street,...['poi','building'].map(layer=>prepared.labels.find(p=>p.layer===layer))]){
+  for(const [code,text] of Object.entries(translations))assert.equal(p[code],text,code);
+}
 // Only a neighbouring wing with a shared wall corroborates an omitted
 // main building. A tower inside a courtyard must not fill that courtyard.
 const wing=[[24,0],[32,0],[32,24],[24,24]];
@@ -88,6 +152,38 @@ const water=bytes(3,...string(1,'water'),...classes.flatMap((_,i)=>feature(0,i))
 const wet=decode(Uint8Array.from(water),14,0,0);
 assert.deepEqual(wet.areas.map(a=>a.kind),classes.flatMap((_,i)=>Array(2).fill(i<2?'ocean':'water')));
 assert.equal(wet.areas[0].rings.length,2);
+assert.deepEqual(wet.areas.slice(4).map(a=>a.waterKind),classes.slice(2).flatMap(c=>[c,c]));
+markStillWater(wet.areas,1600);
+assert.deepEqual(wet.areas.filter(a=>a.still).map(a=>a.waterKind),['pond','pond','swimming_pool','swimming_pool']);
+const pools=decode(Uint8Array.from([
+  ...named('water_polygons',3,{kind:'pool'}),
+  ...named('water',3,{class:'water',subclass:'fountain'}),
+  ...named('water',3,{class:'lake',water:'pond'}),
+  ...named('waterway',2,{class:'river'})
+]),14,0,0);
+markStillWater(pools.areas,1600);
+assert.deepEqual(pools.areas.map(a=>a.waterKind),['pool','fountain','pond']);
+assert(pools.areas.every(a=>a.kind==='water'&&a.still));
+assert.equal(pools.rivers[0].kind,'river');
+// The same interior ring spans 75 or 150 metres. Never infer a small
+// pond from the visible part of a clipped lake or an explicit river.
+function still(span,ring,waterKind){
+  const area={kind:'water',rings:[ring],waterKind};
+  markStillWater([area],span);
+  return !!area.still;
+}
+const square=[[.25,.25],[.375,.25],[.375,.375],[.25,.375]];
+assert(still(600,square));
+assert(!still(1200,square));
+assert(still(600,square,'lake'));
+assert(!still(1200,square,'lake'));
+assert(!still(600,square,'river'));
+assert(!still(600,square.map(([x,y])=>[x-.25,y])));
+assert(!still(600,square.map(([x,y])=>[x,y+.64])));
+assert.equal(palette.still,'#395279');
+const route=color=>waterRoute(Buffer.alloc(32*32*4,Buffer.from(color.slice(1)+'80','hex')),400,32,[]);
+assert(route(palette.water));
+assert.equal(route(palette.still),undefined);
 for(const malformed of [tile.slice(0,-1),Uint8Array.of(26,3,10,4,0),Uint8Array.of(128),Uint8Array.of(3)]){
   assert.throws(()=>decode(malformed,14,0,0),/Invalid vector tile/);
 }
@@ -101,7 +197,12 @@ for(const xyz of ['14/9581/5524','12/2074/1409']){
     assert(data.buildings.length>300);
     assert(data.buildings.some(b=>b.rings.length>1));
     assert(data.buildings.every(b=>b.height>b.minHeight&&b.minHeight>=0));
-    assert(data.streets.some(s=>s.name.includes('Хрещатик')));
+    const road=data.streets.find(s=>s.name==='вулиця Хрещатик');
+    assert.equal(road.ru,'улица Крещатик');
+    assert.equal(road.uk,road.name);
+    assert.equal(road.en,'Khreshchatyk Street');
+    const city=data.labels.find(p=>p.layer==='place'&&p.name==='Київ');
+    for(const code of Object.keys(translations))assert(city[code],code);
     assert(data.areas.some(a=>a.kind==='forest'));
   }
   real++;

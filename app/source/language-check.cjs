@@ -13,6 +13,7 @@ function openMap(href){
   const document={documentElement:{},body:{querySelectorAll:()=>[]},createTreeWalker:()=>({nextNode:()=>null})};
   const map=load(location,storage,document,{},strings);
   assert.equal(document.documentElement.lang,map.language);
+  assert(document.title.startsWith('HIVEMAP · '));
   return {map,location};
 }
 for(const base of ['https://example.test/','file:///HiveMap.html']){
@@ -29,6 +30,32 @@ for(const base of ['https://example.test/','file:///HiveMap.html']){
   assert.equal(openMap(start).map.language,'en');
 }
 assert(!storage.written);
+{
+  const place={name:'Local',en:'Market',uk:'Ринок',ru:'Рынок',de:'Markt',fr:'Marché',es:'Mercado',pl:'Rynek',pt:'Mercado'};
+  const street={layer:'transportation_name',name:'Alder Street'};
+  const fallback=['Alder Street','улица Alder','вулиця Alder','Rue Alder','Alder Straße','ulica Alder','Calle Alder','Rua Alder'];
+  for(const [i,code] of ['en',...names].entries()){
+    const {map}=openMap('https://example.test/?lang='+code);
+    for(const layer of ['place','poi','building','transportation_name']){
+      const feature={...place,layer};
+      assert.equal(map.streetName(feature),place[code]);
+      for(const name of Object.values(place))assert(map.streetNames(feature).includes(name));
+    }
+    assert.equal(map.streetName({...place,layer:'housenumber',name:'14a'}),'14a');
+    assert.equal(map.streetName(street),fallback[i]);
+    assert(map.streetNames(street).includes(fallback[i]));
+    assert.equal(map.streetName({...street,layer:'poi'}),street.name);
+    assert.equal(map.streetName({...street,name:'Bergstraße'}),'Bergstraße');
+  }
+  const {map}=openMap('https://example.test/?lang=ru');
+  assert.equal(map.streetName({...street,name:'вулиця Миру'}),'улица Миру');
+  assert.equal(map.streetName({...street,name:'Липський провулок'}),'Липський переулок');
+  assert.equal(map.streetName({...street,name:'South Avenue'}),'проспект South');
+  assert.equal(map.streetName({...street,name:'Main Lane'}),'переулок Main');
+  const latin=openMap('https://example.test/?lang=fr').map;
+  assert.equal(latin.streetName({name:'Клов',latin:'Klov'}),'Klov');
+  assert.equal(latin.streetName({name:'Клов'}),'Клов');
+}
 for(const [key,row] of Object.entries(strings)){
   assert.equal(row.length,names.length,key);
   row.forEach((value,i)=>{

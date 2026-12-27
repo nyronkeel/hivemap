@@ -38,9 +38,16 @@ const wakeGLSL=`
         float extent=mix(.50,beam,abs(dot(dir,bounce.xy)));
         float along=across/max(extent,.01),h=travel*bounce.z;
         float roof=.113+.147*(1.-smoothstep(.42,.88,along));
-        float body=(1.-smoothstep(.80,1.05,along))*(1.-smoothstep(roof,roof+.04,h));
-        vec3 hull=mix(vec3(.017,.044,.071),vec3(.45,.55,.61),smoothstep(.092,.13,h));
-        base=mix(base,hull,.57*body*amount*(1.-smoothstep(.29,.92,bounce.z)));
+        // A far hull spans only a fraction of the unresolved wave normals.
+        // Fade both ends of its angular footprint instead of cutting the
+        // reflected hull at the horizontal plane of a passing wave.
+        float blur=min(.28,.025+.052*travel+.24*pixel/lengthM);
+        float body=(1.-smoothstep(.74,1.1+blur,along))*smoothstep(0.,blur,h)*
+                   (1.-smoothstep(roof-blur*.45,roof+blur,h));
+        float deck=smoothstep(.092-.5*blur,.13+.5*blur,h);
+        vec3 hull=mix(vec3(.017,.044,.071),vec3(.45,.55,.61),deck);
+        float coverage=1./(1.+.41*travel+travel*travel*min(1.,swell.y));
+        base=mix(base,hull,.58*body*amount*coverage*(1.-smoothstep(.29,.92,bounce.z)));
       }
       if(aft<-.18||aft>4.7||side>.33+.42*aft)continue;
       float shadow=1.-smoothstep(.74,1.3,length(vec2(side/(beam*1.52),(aft-.45)*1.69)));
@@ -86,9 +93,19 @@ function seaHeight(data,x,y,time){
   if(!data)return 0;
   const u=(x/128+.042*Math.sin(TAU*((11*x+3*y)/4096+.00062*time)))*64-.5;
   const v=(y/128+.042*Math.sin(TAU*((15*y-7*x)/4096-.00039*time)))*64-.5;
+  return 1.66*crestProbe(data,u,v);
+}
+function riverHeight(data,x,y,time,span){
+  if(!data)return 0;
+  const u=(x*30+.055*Math.sin(TAU*(3*x+2*y)+time*.13))*64-.5;
+  const v=(y*30+.055*Math.sin(TAU*(3*y-4*x)-time*.09))*64-.5;
+  return .19*(span/(128*30))*crestProbe(data,u,v);
+}
+function crestProbe(data,u,v){
   const i=Math.floor(u),j=Math.floor(v),a=u-i,b=v-j;
   const l=(i&63)*4,r=((i+1)&63)*4,t=(j&63)*256,s=((j+1)&63)*256;
-  return ((1-b)*((1-a)*data[t+l]+a*data[t+r])+b*((1-a)*data[s+l]+a*data[s+r])-128)/80;
+  const h=((1-b)*((1-a)*data[t+l]+a*data[t+r])+b*((1-a)*data[s+l]+a*data[s+r])-128)/80;
+  return h+.25*(h*h-.1521);
 }
 
 // Average the waterline at two cross sections and midships. A long keel
@@ -242,8 +259,10 @@ function createFleet(gl,job){
         const right=ex*Math.cos(v.a)-ey*Math.sin(v.a);
         const forward=Math.max(.001,eye*v.s-back*v.c);
         const pixel=forward/focal*Math.max(1,Math.hypot(forward,v.c*right)/Math.max(.001,eye));
-        const resolved=ease01((drop-.04)/.17)*(1-ease01((pixel-.38)/1.52))*(1-ease01((pixel-.72)/3.48));
-        return seaHeight(data,px*scale+u,py*scale+w,o.waveTime)*Math.min(1.3,o.waves*.01)*water*resolved;
+        const footprint=Math.max(.21*pixel,Math.sqrt(pixel*Math.hypot(ex,ey,eye)/focal));
+        const resolved=ease01((drop-.008)/.039)*(1-ease01((footprint-.72)/1.68))*(1-ease01((footprint-.72)/3.48));
+        const gain=Math.min(5.8*drop/1.66,Math.min(1.3,o.waves*.01)*water*resolved);
+        return seaHeight(data,px*scale+u,py*scale+w,o.waveTime)*gain;
       };
       const {lift,axes}=vesselPose(kind,dx,dy,height);
       boats.push({kind,x:rx,y:ry,z:lift-eye,axes,visible});
@@ -251,7 +270,7 @@ function createFleet(gl,job){
     return boats.length>0;
   }
   const curvature=new Float32Array(2);
-  function river(anchor,tiles,eye,rise,o,launchFade){
+  function river(anchor,tiles,eye,rise,o,launchFade,data,focal){
     const {m,span,ox,oy,left,top,amount}=anchor;
     tracks.fill(0);boats.length=0;
     for(const [tile,fade] of tiles){
@@ -269,7 +288,14 @@ function createFleet(gl,job){
       const height=(u,w)=>{
         const east=(m[3]*u-m[2]*w)/(m[0]*m[3]-m[1]*m[2]);
         const south=(m[0]*w-m[1]*u)/(m[0]*m[3]-m[1]*m[2]);
-        return rise(px+east,py+south)-eye+.037*o.waves*.01*Math.sin(1.62*o.waveTime+u*.36+w*.29);
+        const level=rise(px+east,py+south)-eye;
+        const distance=Math.hypot(x+u,y+w,level);
+        const drop=-level/Math.max(.001,distance);
+        if(drop<=.008||!data)return level;
+        const pixel=distance*(128*30)/(span*focal*Math.sqrt(drop));
+        const resolved=ease01((drop-.008)/.039)*(1-ease01((pixel-.72)/1.68))*(1-ease01((pixel-.72)/3.48));
+        const gain=Math.min(5.8*drop/.19,Math.min(1.3,o.waves*.01)*resolved);
+        return level+riverHeight(data,px+east,py+south,o.waveTime,span)*gain;
       };
       const {lift,axes}=vesselPose(0,dx,dy,height);
       boats.push({kind:0,x,y,z:lift,dx,dy,axes,visible,dist,bend:route.bend});

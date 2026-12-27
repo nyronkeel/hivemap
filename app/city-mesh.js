@@ -381,9 +381,11 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         const d=Math.abs(a-b);
         return d===1||d===edges-1;
       }
-      // Positive values from one up identify generated caps. Measured
-      // buildings retain their own finish and material conventions.
-      const slab=b.parcel&&b.covering!=null?1+covering:
+      // [1,2) identifies generated caps. Explicit flat-roof materials
+      // occupy separate bands with an ID-based fraction for weathering.
+      // Keep that code out of wall and pitched-roof vertices.
+      const finish=b.flatFinish==='membrane'?2:b.flatFinish==='gravel'?3:b.flatFinish==='metal'?4:0;
+      const slab=finish?finish+.99*variation:b.parcel&&b.covering!=null?1+covering:
         seed<0||b.roof||b.roofShape||b['roof:shape']?seed:covering;
       // Flat caps have no horizontal normal. Reuse those two channels
       // for metric coordinates along the longest exterior edge. A single

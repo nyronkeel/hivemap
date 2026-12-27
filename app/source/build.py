@@ -139,12 +139,9 @@ script_pattern=r'^[ \t]*<script defer src="([^"]+)"></script>[ \t]*\n'
 scripts=re.findall(script_pattern,pref,re.M)
 # The web version defers this download. Embed it ahead of its decoder so
 # the portable edition never has to request a script beside the HTML file.
-if 'city-data.js' not in scripts:
-    scripts.insert(scripts.index('city-catalog.js'),'city-data.js')
-if 'city-aliases.js' not in scripts:
-    scripts.insert(scripts.index('city-catalog.js'),'city-aliases.js')
-if 'water-data.js' not in scripts:
-    scripts.insert(scripts.index('city-catalog.js'),'water-data.js')
+for pack in ('city-data.js','city-aliases.js','city-locales.js','water-data.js'):
+    if pack not in scripts:
+        scripts.insert(scripts.index('city-catalog.js'),pack)
 if 'orloj-model.js' not in scripts:
     scripts.insert(scripts.index('orloj-tower.js'),'orloj-model.js')
 if not set(base_scripts)<=set(scripts) or scripts[-1]!='app.js':

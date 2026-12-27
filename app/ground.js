@@ -88,7 +88,8 @@ function groundCache(gl,redraw){
     fetchNext();
     return layers;
   }
-  return {bind,blend,stats:()=>({loading,bytes:layers[0].bytes+layers[1].bytes,
+  return {bind,blend,stats:()=>({loading,refining:layers.some(l=>l.wanted&&l.texture&&performance.now()-l.stamp<360),
+    bytes:layers[0].bytes+layers[1].bytes,
     ready:layers.every(l=>l.wanted&&l.amount===1),
     resident:layers.filter(l=>l.texture).map(l=>l.name)})};
 }
@@ -118,7 +119,7 @@ const coastGLSL=`
   vec2 coastLocal(vec2 metres){
     return coastAxes[0]*metres.x+coastAxes[1]*metres.y+coastAxes[3];
   }
-  float coastCoverage(vec2 pos){
+  float coastCoverage(vec2 pos,out vec2 inland){
     ivec2 ij=ivec2(clamp(floor(pos)+coastAxes[2],vec2(0.),vec2(1199.)));
     ivec2 at=ivec2(ij.x/6+200*((ij.y/2)%6),1200+ij.y/12);
     uvec4 stripe=uvec4(texelFetch(closeHeight,at,0)*255.+.5);
@@ -126,8 +127,19 @@ const coastGLSL=`
     vec2 t=fract(pos);
     vec2 a=.5*(1.-t)*(1.-t),b=.5*t*t;
     vec3 middle=vec3((rows>>1u)&1u);
-    vec3 field=middle+(vec3(rows&1u)-middle)*a.x+(vec3((rows>>2u)&1u)-middle)*b.x;
+    vec3 left=vec3(rows&1u)-middle,right=vec3((rows>>2u)&1u)-middle;
+    vec3 field=middle+left*a.x+right*b.x;
+    // Differentiate the very same quadratic mask, in metres. A flat
+    // beach still has a wave direction even where the DEM is level.
+    vec3 dx=right*t.x-left*(1.-t.x);
+    vec2 g=vec2(dx.y+(dx.x-dx.y)*a.y+(dx.z-dx.y)*b.y,
+                (field.z-field.y)*t.y-(field.x-field.y)*(1.-t.y));
+    inland=vec2(dot(g,coastAxes[0]),dot(g,coastAxes[1]));
     return field.y+(field.x-field.y)*a.y+(field.z-field.y)*b.y;
+  }
+  float coastCoverage(vec2 pos){
+    vec2 inland;
+    return coastCoverage(pos,inland);
   }
 `;
 const groundHeightGLSL=`
@@ -251,10 +263,10 @@ const groundGLSL=`
       waterBase=mix(sea,mask.water,mask.shoal);
       if(ice>0.)base=mix(base,shelfAlbedo(mask,shelfChart.xy,shelfPx,hill,0.),ice);
     }
-    vec2 shore=vec2(0.);
+    vec2 shore=vec2(0.),inland=vec2(0.);
     float r=length(xy);
     if(demOrigin.z>1.5&&r>.062&&r<.827){
-      shore=shoreline(diskUV(xy,true),r,rd.xy*metres);
+      shore=shoreline(diskUV(xy,true),r,rd.xy*metres,inland);
       shore.y*=1.-smoothstep(220.,1600.,pixel);
       if(abs(shore.x)<110.){
         // A small stationary irregularity below the survey grid. Keep
@@ -266,6 +278,9 @@ const groundGLSL=`
       land=mix(land,1.-smoothstep(-aa,aa,shore.x),shore.y);
     }
     vec4 surf=vec4(0.);
+    vec3 breaker=vec3(0.);
+    Roller roller=stillRoller();
+    vec2 district=districtMask(xy,METRES/pixel);
     bool fallback=shore.y<1.&&blue>.07&&relief<.0017&&(relief>.000001||blue<.94);
     if(pixel<24.&&cold<1.&&(fallback||(shore.y>0.&&abs(shore.x)<74.))){
       // Measure from the midpoint of the same colour and height ramps
@@ -282,13 +297,12 @@ const groundGLSL=`
       // even as that height scale tends to zero.
       d=mix(d,min(d,depth),smoothstep(.0,.00013,frustum.x));
       float cover=fallback?smoothstep(.07,.34,blue)*(1.-smoothstep(.0012,.0017,relief)):0.;
-      cover=(1.-cold)*mix(cover,1.,shore.y);
+      cover=(1.-cold)*mix(cover,1.,shore.y)*(1.-district.g);
       d=mix(d,shore.x,shore.y);
-      surf=breakers(p,pixel,d,uphill,cover,land);
+      surf=breakers(p,pixel,d,uphill,inland,cover,rd,metres,land,breaker,roller);
     }
     // The local pass uses the same projected channel mask as the flight.
     // Share its coverage with waves, highlights and the land compositor.
-    vec2 district=districtMask(xy,METRES/pixel);
     float river=district.g*land;
     land-=river;
     vec3 result=vec3(0.);
@@ -306,7 +320,7 @@ const groundGLSL=`
       float offsetM;
       vec3 sea=mix(waterBase,vec3(.036,.16,.27),shore.y*(1.-blue));
       sea=mix(sea,riverTint,river);
-      result=closeWater(sea,p,metres,max(.0001,waterPixel),rd,light,shoal,offsetM);
+      result=closeWater(sea,p,metres,max(.0001,waterPixel),rd,light,shoal,district.g,breaker,roller,offsetM);
       metres+=offsetM*(1.-land);
     }
     if(land>0.){

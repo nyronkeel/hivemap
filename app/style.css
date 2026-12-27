@@ -40,7 +40,7 @@ h1{justify-self:start;position:relative;isolation:isolate;text-shadow:0 1px 5px 
 @media(max-width:1670px){.subtitle{display:none}}
 .logo{width:46px;height:44px;filter:drop-shadow(0 1px 3px #041327) drop-shadow(0 0 9px #55cfff36)}
 .brand{font-weight:750;font-size:22px;letter-spacing:.1em;white-space:nowrap;text-shadow:0 1px 3px #031022,0 0 7px #031022,0 2px 18px #031022}
-.brand span{color:#9cecff;font-weight:580}
+.brand span,#loading strong span{color:#9cecff}
 .subtitle{padding-left:20px;margin-left:6px;border-left:1px solid #d6e8ff40;color:#bacbdf;font-weight:470;font-size:14px}
 #modes{display:flex;gap:3px;padding:5px;border-radius:18px}
 #modes button{min-height:40px;padding:0 18px;font-size:13px;font-weight:560;white-space:nowrap}

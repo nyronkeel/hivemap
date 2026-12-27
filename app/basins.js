@@ -150,8 +150,9 @@ function createBasins(gl,main,shaders,prepared){
     ${basinRelief}
     uniform sampler2D atlas,rock,mosaic,centralCoast;
     uniform highp sampler3D vaporNoise;
+    ${offshoreGLSL}
     ${cloudDeckGLSL}
-    uniform vec4 optics,detail;
+    uniform vec4 optics,detail,lens;
     uniform float drift;
     uniform bool travel;
     in vec2 world;
@@ -210,30 +211,33 @@ function createBasins(gl,main,shaders,prepared){
       float floorZ=elevation(data.rg);
       float ice=smoothstep(.04,.84,data.b);
       int zone=ownerAt(uv),i=zone*4;
-      float level=homes[zone].z;
+      vec4 home=homes[zone];
+      float level=home.z;
       vec3 N=vec3(0.,0.,1.);
       float stepSize=max(.010,.73/density);
       vec2 dt=vec2(stepSize/(2.*span),0.);
       // Classify at the original 2048² resolution, not on the coarse
       // triangle grid. The same depth field still drives absorption.
-      bool frozen=level>0.&&homes[zone].w>0.&&data.b<.75;
-      if(level>0. && floorZ<level){
+      bool frozen=level>0.&&home.w>0.&&data.b<.75;
+      bool wet=level>0.&&floorZ<level;
+      // Reflections and the cloud tops use the same local light rays.
+      vec2 weights=vec2(0.);
+      vec3 primary=vec3(0.),secondary=vec3(0.);
+      if(wet||optics.y>0.){
+        vec4 a=lamps[i],b=lamps[i+1];
+        weights=sunWeights(p,a,b,home.xyw);
+        primary=emitterDirection(a,p);
+        secondary=emitterDirection(b,p);
+      }
+      if(wet){
         float depth=level-floorZ;
         float transmission=exp(-depth*15.);
-        float glitter=textureLod(rock,vec2(p.x,p.y*2.6)+vec2(.0,drift),lod).r;
-        vec4 a=lamps[i],b=lamps[i+1];
-        vec2 weights=sunWeights(p,a,b,homes[zone].xyw);
-        vec3 sun=emitterDirection(a,p),other=emitterDirection(b,p);
-        vec3 reflection=vec3(eye.yx*eye.w,eye.z);
-        vec2 lobes=max(vec2(0.),vec2(dot(reflection,sun),dot(reflection,other)));
-        float glint=dot(weights,pow(lobes,vec2(8.)))*eye.w;
         vec3 shallows=mix(vec3(.009,.050,.117),vec3(.045,.48,.57),transmission);
-        vec3 sea=mix(rgb,shallows,.31)+vec3(.23,.32,.37)*glint*optics.z*(.38+.9*glitter);
-        sea+=vec3(.22,.26,.27)*smoothstep(.73,.98,glitter)*glint*optics.z;
-        sea=mix(rgb,sea,smoothstep(.0,.027,depth));
+        float water=smoothstep(.0,.027,depth);
+        vec3 sea=mix(rgb,shallows,.31*water);
         // Anchor fractured ice to the bathymetry. Resolve open leads on
         // the shelf and retain dark water between the offshore floes.
-        float packIce=0.;
+        float packIce=0.,iceWash=0.;
         if(frozen||depth<.095){
           float driftIce=textureLod(rock,p*.129,max(1.25,log2(66./density))).r;
           float grain=textureLod(rock,p.yx*.53+.031*driftIce,max(1.,log2(271./density))).r;
@@ -251,32 +255,46 @@ function createBasins(gl,main,shaders,prepared){
             reach=max(banks.x,banks.y)*(1.-smoothstep(.059,.095,depth));
             edge+=.18*data.b-.045;
           }
-          float slab=packSample(p*.246,density/.246);
-          float freeze=edge+.71*(slab-.61)-.62*(1.-reach);
-          packIce=smoothstep(.76-width,.76+width,freeze)*smoothstep(.002,.011,depth);
-          packIce*=smoothstep(.0,.32,reach)*smoothstep(.07,.31,slab);
-          vec3 floe=glacierMaterial(1.,0.,.0,grain,0.,slab);
-          sea=mix(sea,floe,packIce);
+          // A zero reach masks out both the slab and its leading foam.
+          if(reach>0.){
+            float slab=packSample(p*.246,density/.246);
+            float freeze=edge+.71*(slab-.61)-.62*(1.-reach);
+            packIce=smoothstep(.76-width,.76+width,freeze)*smoothstep(.002,.011,depth);
+            packIce*=smoothstep(.0,.32,reach)*smoothstep(.07,.31,slab);
+            // A floating edge can meet the swell over deep water. Use
+            // the ice contour itself and keep foam on the exposed side.
+            float lead=(.76-freeze)/width;
+            if(density>18.&&lead>-.5&&lead<1.&&swell.w*swell.y>0.){
+              iceWash=hiveSurf(max(0.,lead),p*5.7,grain,density*.05)*
+                      smoothstep(.07,.31,slab)*smoothstep(.0,.32,reach)*.71;
+            }
+            vec3 floe=glacierMaterial(1.,0.,.0,grain,0.,slab);
+            sea=mix(sea,floe,packIce);
+          }
         }
-        if((!travel||density>125.||waterTap.w>0.)&&density>18.&&swell.y>0.&&packIce<1.){
-          float fetchFactor=.4+.6*smoothstep(.001,.043,depth);
-          vec4 waves=waveField(p*4.3,density/4.3,fetchFactor);
-          waves+=waterImpact(p,1./density);
-          vec3 ray=-vec3(eye.yx*eye.w,eye.z);
-          vec3 shine=weights.x*waterLight(waves,ray,sun,transmission);
-          if(weights.y>0.)shine+=weights.y*waterLight(waves,ray,other,transmission);
-          sea+=shine*(.41*smoothstep(18.,52.,density)*(1.-packIce));
+        if(packIce<1.){
+          // Invert the same perspective lens and yaw as the water above
+          // the domes. Both emitters share the ray through this fragment.
+          vec2 offset=(vec2(gl_FragCoord.x,size.y-gl_FragCoord.y)-lens.xy)*lens.z;
+          vec2 along=vec2(offset.x,eye.z*offset.y-eye.w);
+          vec3 ray=normalize(vec3(mat2(eye.x,-eye.y,eye.y,eye.x)*along,-eye.z-eye.w*offset.y));
+          float beam=weights.x*offshoreLobe(ray,primary);
+          if(weights.y>0.)beam+=weights.y*offshoreLobe(ray,secondary);
+          if(!travel)sea=mix(seaDetail(sea,p*.29,density/.29,swell.x,swell.y),sea,packIce);
+          vec3 lit=offshoreLight(sea,ray,beam,p*.92,density/.92);
+          if(waterTap.w>0.)lit+=impactLight(p,density);
+          sea=mix(sea,lit,water*(1.-packIce));
         }
-        if(!travel&&packIce<1.)sea=mix(seaDetail(sea,p*.29,frame.z*3.45,glint*optics.z,swell.x,swell.y),sea,packIce);
         // Use the uncompressed seabed, including inlets between the ice
         // rings. Vary the width of the shoal with the local wave energy.
+        float wash=iceWash;
         if(depth<.026&&swell.w*swell.y>0.&&packIce<1.&&density>18.){
           float surfDepth=.013+.008*min(1.3,swell.y);
           float mip=max(0.,log2(1.76*float(textureSize(rock,0).x)/density));
           float grit=textureLod(rock,p*1.76+vec2(.02,-.018)*swell.x,mip).r;
-          float wash=hiveSurf(depth/surfDepth,p*5.7,grit,density*.05);
-          sea=mix(sea,vec3(.78,.93,.97),wash*smoothstep(18.,58.,density)*(1.-packIce));
+          wash=max(wash,hiveSurf(depth/surfDepth,p*5.7,grit,density*.05));
         }
+        sea=mix(sea,vec3(.78,.93,.97),wash*smoothstep(18.,58.,density)*(1.-packIce));
         rgb=sea;
       }else{
         float l=h(uv-dt),u=h(uv-dt.yx),b=h(uv+dt.yx),a=h(uv+dt);
@@ -311,8 +329,7 @@ function createBasins(gl,main,shaders,prepared){
         rgb=mix(rgb,shore.rgb,shore.a*(1.-ice));
       }
       if(optics.y>0.){
-        vec2 weights=sunWeights(p,lamps[i],lamps[i+1],homes[zone].xyw);
-        vec3 lamp=weights.x*emitterDirection(lamps[i],p)+weights.y*emitterDirection(lamps[i+1],p);
+        vec3 lamp=weights.x*primary+weights.y*secondary;
         vec2 slope=eye.yx*eye.w/max(.18,eye.z);
         rgb=remoteBanks(rgb,p,slope,lamp,drift,frame.z,min(1.,optics.y*1.16));
       }
@@ -327,20 +344,25 @@ function createBasins(gl,main,shaders,prepared){
           const float cells=256.;
           vec2 tile=uv*cells-.5,f=fract(tile);
           vec2 corner=(floor(tile)+.5)/cells,offset=vec2(1./cells,0.);
-          int nearZone[4]=int[4](ownerAt(corner),ownerAt(corner+offset),
-                                 ownerAt(corner+offset.yx),ownerAt(corner+offset.xx));
-          vec4 blend=vec4(1.-f.x,f.x,1.-f.x,f.x)*vec4(1.-f.y,1.-f.y,f.y,f.y);
-          vec2 sharedFlux=vec2(0.),across=vec2(0.);
-          int last=-1;
-          for(int k=0;k<4;k++){
-            int next=nearZone[k];
-            if(next==zone)sharedFlux+=blend[k]*flux;
-            else{
-              if(next!=last){across=zonalFlux(next,p,N,z);last=next;}
-              sharedFlux+=blend[k]*across;
+          ivec4 zones=ivec4(ownerAt(corner),ownerAt(corner+offset),
+                           ownerAt(corner+offset.yx),ownerAt(corner+offset.xx));
+          // Interior ice has exactly the receiver's irradiance. Collect
+          // weights by emitter first so a bent border or junction never
+          // traces the same sun twice, even on diagonally opposite taps.
+          if(any(notEqual(zones,ivec4(zone)))){
+            vec4 weight=vec4(1.-f.x,f.x,1.-f.x,f.x)*vec4(1.-f.y,1.-f.y,f.y,f.y);
+            vec2 sharedFlux=vec2(0.);
+            for(int k=0;k<4;k++){
+              if(zones[k]<0)continue;
+              int next=zones[k];
+              bvec4 same=equal(zones,ivec4(next));
+              vec2 value=flux;
+              if(next!=zone)value=zonalFlux(next,p,N,z);
+              sharedFlux+=dot(weight,vec4(same))*value;
+              zones=ivec4(mix(vec4(zones),vec4(-1.),same));
             }
+            flux=mix(flux,sharedFlux,ice);
           }
-          flux=mix(flux,sharedFlux,ice);
         }
         rgb=lightLand(rgb,flux);
       }

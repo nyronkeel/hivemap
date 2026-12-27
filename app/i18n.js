@@ -39,11 +39,52 @@ const HiveI18n=(()=>{
     return list.map(place=>[place,[place.name,place.localName,place.iso,place.code,place.iso==='GB'?'UK':null,
       ...locales.map(d=>d.of(place.iso))].filter(Boolean)]);
   }
+  // Rows follow codes. Translate only a separate road type at an expected
+  // end of a labelled street, never a business, house number or name part.
+  const roadTypes=[
+    ['Street','улица','вулиця','Rue','Straße','ulica','Calle','Rua'],
+    ['Lane','переулок','провулок','Ruelle','Gasse','zaułek','Callejón','Travessa'],
+    ['Avenue','проспект','проспект','Avenue','Allee','aleja','Avenida','Avenida'],
+    ['Road','дорога','дорога','Route','Straße','droga','Carretera','Estrada'],
+    ['Boulevard','бульвар','бульвар','Boulevard','Boulevard','bulwar','Bulevar','Avenida'],
+    ['Square','площадь','площа','Place','Platz','plac','Plaza','Praça']
+  ];
+  const suffix=new Map(),prefix=new Map();
+  for(const row of roadTypes)for(const [i,word] of row.entries()){
+    const key=word.toLowerCase(),lang=codes[i];
+    if(['en','ru','uk','de'].includes(lang)&&!suffix.has(key))suffix.set(key,row);
+    if(lang!=='en'&&lang!=='de'&&!prefix.has(key))prefix.set(key,row);
+  }
+  const cyrillic=language==='ru'||language==='uk';
+  function roadName(name){
+    const first=name.indexOf(' '),last=name.lastIndexOf(' ');
+    if(first<=0)return name;
+    const before=prefix.get(name.slice(0,first).toLowerCase());
+    const after=suffix.get(name.slice(last+1).toLowerCase());
+    if(!!before===!!after)return name;
+    const row=before||after,word=row[column+1];
+    const original=before?name.slice(0,first):name.slice(last+1);
+    if(word.toLowerCase()===original.toLowerCase())return name;
+    const proper=before?name.slice(first+1):name.slice(0,last);
+    if(language==='en'||language==='de'||cyrillic&&after&&/[а-яіїє]/i.test(original))
+      return proper+' '+word;
+    return word+' '+proper;
+  }
   function streetName(place){
-    return place[language]||place.name||place.en||place.ru;
+    if(place.layer==='housenumber')return place.name;
+    if(place[language])return place[language];
+    let name=place.name;
+    if(!cyrillic&&name&&!/\p{Script=Latin}/u.test(name))
+      name=place.latin||place.international||place.en||name;
+    name||=place.international||place.latin||codes.map(code=>place[code]).find(Boolean);
+    return name&&place.layer==='transportation_name'?roadName(name):name;
+  }
+  function streetNames(place){
+    if(place.layer==='housenumber')return [place.name];
+    return [streetName(place),place.name,place.latin,place.international,...codes.map(code=>place[code])].filter(Boolean);
   }
   document.documentElement.lang=language;
-  document.title='Hive Map · '+translate('Honeycomb Earth Map');
+  document.title='HIVEMAP · '+translate('Honeycomb Earth Map');
   if(column>=0){
     // Translate the static markup before the application adds icons or binds controls.
     // Skip inline scripts, including the offline build's binary data blocks.
@@ -64,6 +105,6 @@ const HiveI18n=(()=>{
       }
     }
   }
-  return {language,decimal,translate,change,selector,localizeCountries,streetName,regionName,countryLabels};
+  return {language,decimal,translate,change,selector,localizeCountries,streetName,streetNames,regionName,countryLabels};
 })();
 function tr(key){return HiveI18n.translate(key)}

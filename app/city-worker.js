@@ -8,7 +8,12 @@ function cityWorker(){
     residential:'#bcb9a8',industrial:'#aaa9a1',commercial:'#c5bbac',farm:'#a19965',
     garden:'#74855b',lawn:'#919763',park:'#819864',grass:'#98a96d',forest:'#426647',
     sand:'#d5c59d',sports:'#73957a',parking:'#9f9e96',paved:'#b7b3a9',
-    walk:'#b1aa98',ocean:null,water:'#396779'
+    // Keep beach run-up and tree planting off surveyed paths.
+    sandyPath:'#c8ba99',turf:'#94a077',
+    // Pavers alone have R-G = 29. This survives finish()'s shared tint,
+    // and lets district-grid filter their joints with the colour footprint.
+    walk:'#b1aa98',earth:'#a48f6d',gravel:'#ae9f83',asphalt:'#777977',pavers:'#c2a596',
+    ocean:null,water:'#396779',pond:'#395279',still:'#395279'
   };
   const major=new Set(['motorway','trunk','primary','secondary','tertiary']);
   // Preserve the actual carriageways before flattening paths for camera
@@ -401,6 +406,27 @@ function cityWorker(){
     return data;
   }
 
+  // Classify once in source tile coordinates, before projecting street
+  // patches. A clipped fragment cannot establish the size of a lake.
+  function markStillWater(areas,span){
+    for(const area of areas){
+      if(area.kind!=='water')continue;
+      const type=area.waterKind;
+      if(type==='pond'||type==='swimming_pool'||type==='pool'||type==='fountain'){
+        area.still=true;
+        continue;
+      }
+      // Some providers use "lake" even for tiny ornamental pools.
+      // Keep short reaches of flowing water connected to their river.
+      if(type==='river'||type==='riverbank'||type==='stream'||type==='canal'||type==='drain'||type==='ditch')continue;
+      let left=1,top=1,right=0,bottom=0;
+      for(const [x,y] of area.rings[0]){
+        left=Math.min(left,x);top=Math.min(top,y);
+        right=Math.max(right,x);bottom=Math.max(bottom,y);
+      }
+      if(left>0&&top>0&&right<1&&bottom<1&&Math.max(right-left,bottom-top)*span<=85)area.still=true;
+    }
+  }
   function raster(data,span,size,lamps){
     if(ctx?.canvas.width!==size){
       ctx=new OffscreenCanvas(size,size).getContext('2d',{willReadFrequently:true});
@@ -432,11 +458,20 @@ function cityWorker(){
       ctx.fillRect(0,0,size,size);
     }
     const patches=Object.create(null);
-    for(const {rings,kind} of areas){
-      const path=patches[kind]??=new Path2D();
+    for(const {rings,kind,still,waterKind,finish} of areas){
+      // Separate natural banks from pool decks and fountain surrounds.
+      const pool=waterKind==='swimming_pool'||waterKind==='pool'||waterKind==='fountain';
+      const material=still?(pool?'still':'pond'):finish||kind;
+      const path=patches[material]??=new Path2D();
       for(const ring of rings)trace(path,ring,true);
     }
     for(const kind in palette){
+      // Paint damp earth underneath beaches, plazas, quays and paths.
+      // The water itself still clips their exact inner edge below.
+      if(kind==='sand'){
+        if(patches.water)stroke(patches.water,'#756848',Math.max(1.3,scale*4));
+        if(patches.pond)stroke(patches.pond,'#756848',Math.max(.7,scale*1.6));
+      }
       const path=patches[kind];
       if(!path)continue;
       if(kind==='ocean'){
@@ -447,7 +482,6 @@ function cityWorker(){
         ctx.globalCompositeOperation='source-over';
         continue;
       }
-      if(kind==='water')stroke(path,'#64796c',Math.max(1.3,scale*4));
       paint(path,palette[kind]);
       if(kind==='water')stroke(path,'#527d82',Math.max(.7,scale*1.6));
     }
@@ -460,9 +494,9 @@ function cityWorker(){
     // Batch the road network by material and width. A common casing pass
     // leaves intersections open. Bridge decks go above the ground network.
     const batches=new Map();
-    for(const {kind,width,bridge,path} of roads){
-      const key=kind+'_'+width+'_'+bridge;
-      if(!batches.has(key))batches.set(key,{kind,width,bridge,path:new Path2D()});
+    for(const {kind,width,bridge,path,finish} of roads){
+      const key=kind+'_'+width+'_'+bridge+'_'+(finish||'');
+      if(!batches.has(key))batches.set(key,{kind,width,bridge,finish,path:new Path2D()});
       trace(batches.get(key).path,path);
     }
     const groups=[...batches.values()].sort((a,b)=>a.width-b.width);
@@ -480,15 +514,15 @@ function cityWorker(){
           stroke(b.path,'#ccc8ba',curb);
           data.curb?.(b.path,curb,w,stroke);
         }
-        normal.push({path:b.path,w,artery,walk});
+        normal.push({path:b.path,w,artery,walk,finish:b.finish});
       }
-      for(const {path,w,artery,walk} of normal){
+      for(const {path,w,artery,walk,finish} of normal){
         // A 6.3 m avenue is just 2.2 texels at the compact tile size.
         // Offset the bright kerbs blended into its edges before linear
         // filtering. Keep surveyed widths and full-resolution paint.
         const narrow=w<3.6;
         const asphalt=artery?(narrow?'#505458':'#646669'):(narrow?'#626565':'#777977');
-        stroke(path,walk?'#c9bfa9':asphalt,w);
+        stroke(path,walk?palette[finish]||'#c9bfa9':asphalt,w);
       }
       if(data.markings)data.markings(elevated,stroke);
       else if(scale>.17){
@@ -721,7 +755,7 @@ function cityWorker(){
     return edges;
   }
   function streetPatch(data,span,size,focus,width){
-    if(!Number.isFinite(focus?.x)||!Number.isFinite(focus?.y)||!(width>=50&&width<=500))
+    if(!Number.isFinite(focus?.x)||!Number.isFinite(focus?.y)||!(width>=50&&width<=640))
       throw Error('Invalid street patch extent');
     const zoom=span/width,scale=size/width;
     const left=focus.x-.5/zoom,top=focus.y-.5/zoom;
@@ -836,11 +870,13 @@ function cityWorker(){
         }
         ctx.lineCap='butt';
         stroke(stripes,'#eee9d9cf',.45*scale);
-        stroke(edge,'#e1decbba',.14*scale);
-        stroke(divider,'#dedbca',.21*scale);
+        // A sub-texel line vanishes at oblique angles. Keep its filtered
+        // silhouette in the two cheaper rasters without changing the curb.
+        stroke(edge,'#e1decbba',Math.max(.49,.14*scale));
+        stroke(divider,'#dedbca',Math.max(.58,.21*scale));
         ctx.setLineDash([3.8*scale,5.2*scale]);
-        stroke(centre,'#ece8d6d5',.17*scale);
-        stroke(lane,'#ece8d6c6',.14*scale);
+        stroke(centre,'#ece8d6d5',Math.max(.58,.17*scale));
+        stroke(lane,'#ece8d6c6',Math.max(.49,.14*scale));
         ctx.setLineDash([]);
         ctx.lineCap='round';
       }
@@ -936,17 +972,21 @@ function cityWorker(){
   function names(data,focus){
     const dx=focus?.x??.5,dy=focus?.y??.5;
     const dist=t=>(t.x-dx)**2+(t.y-dy)**2;
-    const rank=t=>t.layer==='place'?0:t.layer==='housenumber'?3:t.layer==='poi'?2:1;
+    const rank=t=>t.layer==='place'?0:t.layer==='housenumber'?3:t.layer==='poi'||t.layer==='building'?2:1;
     const labels=data.labels.sort((a,b)=>rank(a)-rank(b)||dist(a)-dist(b)).slice(0,200);
     const best=new Map();
     for(const s of data.streets){
       if(s.x<0||s.x>=1||s.y<0||s.y>=1)continue;
       const old=best.get(s.name);
-      if(!old||dist(old)>dist(s))best.set(s.name,s);
+      // Separate segments of the same road often have different sets
+      // of translations. Keep the nearest anchor and fill missing names.
+      if(!old)best.set(s.name,s);
+      else if(dist(old)>dist(s))best.set(s.name,{...old,...s});
+      else best.set(s.name,{...s,...old});
     }
     // Street geometry is sent once as a transferred Float32Array below.
     const streets=[...best.values()].sort((a,b)=>major.has(b.kind)-major.has(a.kind)||dist(a)-dist(b))
-      .slice(0,400).map(({name,ru,en,x,y,kind})=>({name,ru,en,x,y,kind}));
+      .slice(0,400).map(({path,...label})=>label);
     return {streets,labels};
   }
 
@@ -1207,6 +1247,7 @@ function cityWorker(){
         data.surveyGround=true;
       }
     }
+    markStillWater(data.areas,span);
     return data;
   }
   self.onmessage=async({data:job})=>{
@@ -1228,6 +1269,11 @@ function cityWorker(){
       }
       const bridges=bridgeDecks(data,span);
       const surface=bridges?{...data,roads:bridges.roads}:data;
+      if(job.bands){
+        const bands=job.bands.map(b=>streetPatch(surface,span,b.size,b,b.width));
+        self.postMessage({id,bands},bands.map(b=>b.pixels.buffer));
+        return;
+      }
       if(patch){
         const {pixels,opaque}=streetPatch(surface,span,1024,focus,width);
         const {mesh,contact,groups}=refine?structures(data,span,focus,southSpan,size):{};
@@ -1236,6 +1282,7 @@ function cityWorker(){
       }
       const counts={buildings:data.buildings.length,roads:data.roads.length,areas:data.areas.length,
         survey:data.survey,
+        coast:data.areas.some(a=>a.kind==='ocean')&&data.areas.some(a=>a.kind!=='ocean'),
         water:!!data.rivers.length||data.areas.some(a=>a.kind==='water'||a.kind==='ocean'),
         tallest:data.buildings.reduce((h,b)=>Math.max(h,b.height),z===14&&x===8848&&y===5550?69.5:0)};
       const lamps=[],{pixels}=raster(surface,span,size,lamps);

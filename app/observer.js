@@ -4,7 +4,7 @@ const Lookout=(()=>{
   let modeName='',saved,canvas,c,dirtyView=true,lastKey='',lastSky;
   let yaw=Math.PI,pitch=.39,viewAngle=79,lines=true,showLines=null,bend=true,clouds=true;
   let chartLines=true,clockZero,hall,chosen=null,pan=null,zoomAnchor=0;
-  let width,height,ratio,cx,cy,radius,focal,top,bottom;
+  let width,height,ratio,cx,cy,radius,focal,top,bottom,snapshotSize;
   const touch=new Map(),visible=[],positions=Starlight.points.map(p=>({p}));
   const index=new Map(positions.map(b=>[b.p.hip,b])),pairs=StarCatalog.lines.map(hip=>index.get(hip));
   const wrap=d=>(d%360+360)%360,short=d=>wrap(d+180)-180;
@@ -201,7 +201,8 @@ const Lookout=(()=>{
     else if(!streetSky(sky,lat,lon))return;
     scene.catalog={canvas,revision,amount:observing?w:ease01(Math.log2(f.scale/1024)/2),
       exposure:observing?w*streetLens.exposure:0};
-    if(scope?.glass)scene.catalog.expose=scope.glass.expose;
+    if(scope?.glass)scene.catalog.expose=snapshotSize?
+      (gl,catalog)=>scope.glass.expose(gl,catalog,snapshotSize):scope.glass.expose;
   }
   // The same ephemeris and catalogue are visible during an ordinary flight.
   // Skip the upload entirely when no celestial body intersects the frustum.
@@ -237,7 +238,13 @@ const Lookout=(()=>{
   const label=b=>b.p.name||'HIP '+b.p.hip;
   const degree=v=>Math.abs(v)<.05?'0.0°':(v>0?'+':'')+v.toFixed(1)+'°';
   function sizeCanvas(limit){
-    width=innerWidth;height=innerHeight;ratio=Math.min(devicePixelRatio,1.8,Math.sqrt(limit/(width*height)));
+    width=innerWidth;height=innerHeight;
+    if(snapshotSize){
+      c=layer(snapshotSize.w,snapshotSize.h);canvas=c.canvas;
+      c.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
+      return;
+    }
+    ratio=Math.min(devicePixelRatio,1.8,Math.sqrt(limit/(width*height)));
     const w=Math.round(width*ratio),h=Math.round(height*ratio);
     if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
     c.setTransform(ratio,0,0,ratio,0,0);
@@ -477,7 +484,7 @@ const Lookout=(()=>{
     text('#lookBearing',flat()?(chosen?(tr("At the zenith ·")+" ")+(chosen.name||'HIP '+chosen.hip):tr("Tap the map to select a point")):
       modeName==='dome'&&Math.abs(pitch/RAD-90)<.05?tr("Zenith at center · visible stars"):bearing);
   }
-  function draw(sky=Sky.at(time)){
+  function draw(sky=Sky.at(time),overlay){
     if(scope&&!gpu){
       cx=innerWidth*.5;cy=innerHeight*.5;
       focal=normalFocal()*2**(scope.scale/8.5);
@@ -503,7 +510,8 @@ const Lookout=(()=>{
       // Project the same catalogue onto the geographical disk. A chosen
       // star's subpoint is where its true direction is the local zenith.
       const ref=ObserverMath.frame(0,0,time,false),buf={},origin=mapAnchor(v,o.lat,o.lon);
-      ctx.save();
+      overlay??=ctx;
+      overlay.save();
       for(const b of positions){
         const p=b.p;if(p.mag>3.1&&chosen!==p)continue;
         ref.at(p,buf);
@@ -511,14 +519,14 @@ const Lookout=(()=>{
         if(!pos||pos[0]<0||pos[0]>innerWidth||pos[1]<0||pos[1]>innerHeight)continue;
         if(chosen===p){
           if(origin){
-            ctx.beginPath();ctx.setLineDash([5,4]);ctx.moveTo(...origin);ctx.lineTo(...pos);
-            ctx.strokeStyle='#8de8ff';ctx.stroke();ctx.setLineDash([]);
+            overlay.beginPath();overlay.setLineDash([5,4]);overlay.moveTo(...origin);overlay.lineTo(...pos);
+            overlay.strokeStyle='#8de8ff';overlay.stroke();overlay.setLineDash([]);
           }
-          ctx.fillStyle='#fff';ctx.font='600 13px Inter,sans-serif';ctx.fillText(label(b),pos[0]+8,pos[1]);
+          overlay.fillStyle='#fff';overlay.font='600 13px Inter,sans-serif';overlay.fillText(label(b),pos[0]+8,pos[1]);
         }
-        if(lines||chosen===p)Starlight.dot(ctx,p,...pos,chosen===p?2:.78);
+        if(lines||chosen===p)Starlight.dot(overlay,p,...pos,chosen===p?2:.78);
       }
-      ctx.restore();return;
+      overlay.restore();return;
     }
     if(modeName==='clock'){
       const state=dialState(sky,frame);
@@ -597,7 +605,7 @@ const Lookout=(()=>{
     recover(keepGesture);
   }
   function open(name,center=false){
-    if(!ready)return;
+    if(!ready||snapshotPending)return;
     if(!activeView()){
       chosen=null;
       const settings={};
@@ -678,25 +686,25 @@ const Lookout=(()=>{
   }
   function photo(){
     if(flat()){$('#photo').click();return}
-    const copy=layer(canvas.width,canvas.height);
-    if(shared())capture(copy);else copy.drawImage(canvas,0,0);
-    copy.scale(ratio,ratio);copy.fillStyle='white';copy.font='12px Inter,sans-serif';
-    copy.shadowColor='#030916';copy.shadowBlur=5;
-    const stamp=$('#lookCoords').textContent+' · '+new Date(time).toISOString().slice(0,19).replace('T',' ')+' UTC';
-    copy.fillText(stamp,12,height-29,width-24);
-    copy.fillText(modeName==='clock'?(tr("Orloj ·")+" ")+$('#gears').selectedOptions[0].textContent:
-      modeName==='dome'?tr("XHIP · Sky"):$('#lookConditions').textContent+' · '+$('#lookModel').textContent,12,height-11,width-24);
-    const file=modeName;
-    copy.canvas.toBlob(blob=>{
-      if(!blob)return;
-      const link=document.createElement('a');link.download='HiveMap-'+file+'.png';link.href=URL.createObjectURL(blob);
-      link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);
-    });
+    const credit=modeName==='clock'?(tr("Orloj ·")+" ")+$('#gears').selectedOptions[0].textContent:
+      modeName==='dome'?tr("XHIP · Sky"):$('#lookConditions').textContent+' · '+$('#lookModel').textContent;
+    captureSnapshot(modeName,credit);
   }
-  function capture(copy){
-    render();
-    if(!gpu){copy.drawImage(canvas,0,0,copy.canvas.width,copy.canvas.height);return}
-    for(const layer of [stars,earth,front])copy.drawImage(layer,0,0,copy.canvas.width,copy.canvas.height);
+  // Keep the lens and all projections in CSS pixels. Only the sky raster
+  // changes density. On an ordinary flight streetSky allocates it on demand.
+  function withSnapshot(w,h,callback){
+    if(flat()||!gpu&&!activeView())return callback(canvas);
+    const live=canvas,context=c;
+    snapshotSize={w,h};dirtyView=true;lastKey='';
+    try{
+      if(activeView())sizeCanvas();
+      return callback(canvas);
+    }finally{
+      if(canvas!==live)canvas.width=canvas.height=1;
+      snapshotSize=null;canvas=live;c=context;
+      // Force another upload at screen resolution on the next live draw.
+      dirtyView=true;lastKey='';
+    }
   }
   function bind(){
     canvas=$('#localSky');c=canvas.getContext('2d');
@@ -776,6 +784,6 @@ const Lookout=(()=>{
     refresh();
   }
   return {active:activeView,flat,detached,seaVisible,bind,draw,exit,open,key,help,selectStar,refresh,measure,
-    prepare,step,recover,adjusting:()=>adjusting,restoreLens,follow,releaseScope,acquired,visible,capture,
+    prepare,step,recover,adjusting:()=>adjusting,restoreLens,follow,releaseScope,acquired,visible,withSnapshot,
     rotate,magnification,aimSoftware,dialState};
 })();

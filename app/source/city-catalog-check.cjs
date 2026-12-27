@@ -19,12 +19,23 @@ class LocalWorker{
 const packed={};
 Function('globalThis',source('city-data'))(packed);
 Function('globalThis',source('city-aliases'))(packed);
+Function('globalThis',source('city-locales'))(packed);
+const locales=packed.cityLocales;
+packed.cityLocales=null;
+let releaseLabels;
+const delayedLabels=new Promise(resolve=>{releaseLabels=resolve});
+async function loadAsset(file){
+  assert.equal(file,'city-locales.js');
+  await delayedLabels;
+  packed.cityLocales=locales;
+}
 const catalogSource=source('city-catalog').replace('return {get ready()',
-  'return {audit:()=>({rows,extra,rowLabel,expand,matches,place}),get ready()');
-const {catalog,geo}=Function('globalThis','Worker','fetch',[
+  'return {audit:()=>({rows,extra,rowLabel,expand,matches,place,localized}),'+
+  'async language(code){localized=await names("city-locales.js","cityLocales",code)},get ready()');
+const {catalog,geo}=Function('globalThis','Worker','fetch','atlasScript',[
   catalogSource,source('cities'),
   'return {catalog:CityCatalog,geo:CityGeo}'
-].join('\n'))(packed,LocalWorker,()=>assert.fail('search must stay local'));
+].join('\n'))(packed,LocalWorker,()=>assert.fail('search must stay local'),loadAsset);
 const search=(q,cc)=>new Promise(resolve=>catalog.search(q,resolve,cc));
 const ids=places=>places.map(p=>p.id);
 function checkCountries(){
@@ -63,7 +74,7 @@ function checkCountries(){
 }
 function checkAll(){
   const i18n=checkCountries();
-  const {rows,extra,rowLabel,expand,matches,place}=catalog.audit();
+  const {rows,extra,rowLabel,expand,matches,place,localized}=catalog.audit();
   assert.equal(extra.length,rows.length/5);
   const regions=new Set();
   let variants=0,enriched=0,shared=0,maxGroup=0;
@@ -74,7 +85,7 @@ function checkAll(){
     const row=rowLabel(id),p=place(id);
     assert.match(p.cc,/^[A-Z]{2}$/);
     assert.equal(p.cc,row.slice(0,2));
-    assert.equal(p.name,row.slice(2).split('|')[0]);
+    assert.equal(p.name,localized[id]||row.slice(2).split('|')[0]);
     assert(Math.abs(p.lat)<=84&&Math.abs(p.lon)<=180);
     if(!regions.has(p.cc))assert(i18n.regionName(p.cc));
     regions.add(p.cc);
@@ -117,7 +128,9 @@ function checkAll(){
 }
 async function test(){
   await catalog.ready;
+  assert.equal(catalog.pending,false);
   assert.equal(packed.cityData,null);
+  assert.equal(catalog.audit().localized,undefined);
   assert.equal(loads,0);
   const city=catalog.near(51.5,-.12,35);
   assert(city.length>5);
@@ -146,6 +159,19 @@ async function test(){
   assert(normal.length<=8);
   assert.deepEqual(ids(await search('sao paulo')),ids(normal));
   assert.equal(packed.cityAliases,null);
+  // The pending optional language file must not block outlines, search,
+  // or cancellation. Already-visible places update without a second search.
+  catalog.onLabels(stale);
+  const [result]=await search('Cologne','DE');
+  const [cached]=catalog.near(result.lat,result.lon,1);
+  assert.equal(result.name,'Köln');
+  assert.equal(cached.name,'Köln');
+  const updated=new Promise(resolve=>catalog.onLabels(resolve));
+  releaseLabels();
+  await updated;
+  assert.equal(result.name,'Cologne');
+  assert.equal(cached.name,'Cologne');
+  assert.equal(packed.cityLocales,null);
   const cases=[
     ['FR',48.85,2.35,'Paris'],
     ['JP',35.69,139.69,'Tokyo','東京'],
@@ -168,6 +194,25 @@ async function test(){
   assert(namesakes.every(p=>p.cc===common.at(-1).cc));
   if(process.argv.includes('--all'))checkAll();
   assert.equal(loads,1);
+  for(const [code,name] of Object.entries({ru:'Харьков',uk:'Харків',fr:'Kharkiv',
+    de:'Charkiw',pl:'Charków',es:'Jarkov',pt:'Carcóvia',en:'Kharkiv'})){
+    packed.cityLocales=locales;
+    await catalog.language(code);
+    const [city]=await search('Kharkov','UA');
+    assert.equal(city.name,name,code);
+    assert.equal(catalog.near(city.lat,city.lon,1)[0].name,name);
+    if(process.argv.includes('--all')){
+      const {localized,rowLabel,extra,expand}=catalog.audit();
+      let translated=0;
+      for(const [id,title] of localized.entries()){
+        if(!title)continue;
+        const label=expand(rowLabel(id).slice(2),extra[id]);
+        assert(catalog.fold(label).split('|').includes(catalog.fold(title)),code+' '+title);
+        translated++;
+      }
+      console.log(code,'localized labels distinct from primary names',translated);
+    }
+  }
   // A worker failing while a query is in flight must deliver the same
   // ranked aliases through the fallback, and never deliver them twice.
   const interrupted=search('são.paulo');
@@ -177,9 +222,9 @@ async function test(){
   catalog.search('london',stale);catalog.search('',null);
   const plain=await search('Sao-Paulo');
   assert.deepEqual(ids(plain),ids(normal));
-  assert.equal((await search('Харьков','UA'))[0]?.name,'Харьков');
+  assert.equal((await search('Харьков','UA'))[0]?.name,'Kharkiv');
   assert.equal((await search('Kharkov'))[0]?.cc,'UA');
-  assert.equal((await search('Київ'))[0]?.name,'Київ');
+  assert.equal((await search('Київ'))[0]?.name,'Kyiv');
   assert.equal(loads,1);
   console.log('OK — packed places, nearby lookup, mapped and estimated outlines, worker search, cancellation, fallback');
 }

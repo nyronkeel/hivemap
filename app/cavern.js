@@ -433,7 +433,7 @@ function createCavern(gl,main,preparedScene,shaders){
           vec2 water=P+view.xy*path;
           // One sample from the main ocean's wind volume. Fade the
           // shorter waves first when viewed at a grazing angle.
-          vec3 wind=textureLod(waves,vec3(water*vec2(.24,.39),swell.x*.014),0.).rgb;
+          vec3 wind=textureLod(waves,vec3(water*vec2(.24,.39),swell.x*.014),1.).rgb;
           vec2 ripple=(wind.gb-.5)*(1.-smoothstep(vec2(.08,.04),vec2(.43,.23),vec2(pixelSize)));
           vec3 wave=normalize(vec3(ripple*(.48*swell.y),1.));
           vec3 ray=reflect(-view,wave);

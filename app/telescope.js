@@ -57,11 +57,11 @@ const Telescope=(()=>{
       lit=b.alt>=0&&power>=21&&starX>-edge&&starX<innerWidth+edge&&starY>-edge&&starY<innerHeight+edge;
       return lit&&(!gpu||glowPass?.ready||glowPass?.failed);
     },
-    expose(gl,catalog){
+    expose(gl,catalog,snapshotSize){
       if(glowPass?.gl!==gl){
         glowPass?.release();glowPass=makeOptics(gl,Lookout.refresh);
       }
-      if(lit)glowPass.expose(catalog,current,elapsedLight,+wave.value/100,+focus.value/100,starX,starY,diam,room);
+      if(lit)glowPass.expose(catalog,current,elapsedLight,+wave.value/100,+focus.value/100,starX,starY,diam,room,snapshotSize);
     },
     paint(c){
       if(!lit||gpu&&!glowPass?.failed)return;
@@ -72,9 +72,11 @@ const Telescope=(()=>{
     }
   };
   function drawChart(){
-    const c=chart;
-    c.clearRect(0,0,innerWidth,innerHeight);
+    chart.clearRect(0,0,innerWidth,innerHeight);
     refresh=false;
+    reticle(chart);
+  }
+  function reticle(c){
     if(!aligned)return;
     const r=Math.max(15,Math.min(room*.48,diam*.46));
     c.strokeStyle=scale<42?'#85e5ff':'#5d849965';c.lineWidth=1.2;
@@ -102,7 +104,7 @@ const Telescope=(()=>{
   function frame(now){
     if(!active())return;
     pending=requestAnimationFrame(frame);
-    if(!ready||document.hidden){stamp=now;return}
+    if(!ready||document.hidden||snapshotPending){stamp=now;return}
     if(now-lastFrame<31&&!refresh)return;
     const dt=Math.min(.12,(now-stamp)/1000);
     stamp=now;lastFrame=now;
@@ -125,7 +127,7 @@ const Telescope=(()=>{
     }
   }
   function open(point=Starlight.points[0]){
-    if(!ready||active())return;
+    if(!ready||snapshotPending||active())return;
     if(activePanel())closePanel(false);
     zoom.value=90;scale=0;stamp=performance.now();lastFrame=0;
     identify(point);dialog.showModal();
@@ -145,14 +147,7 @@ const Telescope=(()=>{
     Lookout.rotate(dx,dy);
   }
   function save(){
-    const out=layer(field.width,field.height);
-    Lookout.capture(out);
-    out.drawImage(field,0,0);
-    out.canvas.toBlob(blob=>{
-      if(!blob)return;
-      const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-      a.download='HiveMap-HIP-'+current.hip+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
-    });
+    captureSnapshot('HIP-'+current.hip,tr("XHIP · Sky"),reticle);
   }
   function bind(){
     dialog=own('scope');field=own('constellations');chart=field.getContext('2d');
@@ -230,5 +225,8 @@ const Telescope=(()=>{
     glowPass?.release();glowPass=null;Lookout.follow(current,scale,glass);
     layout();
   }
-  return {active,bind,recover,open:p=>{heldAt=performance.now();open(p)}};
+  function loading(){
+    return active()&&gpu&&lit&&!!glowPass&&!glowPass.ready&&!glowPass.failed;
+  }
+  return {active,bind,recover,loading,open:p=>{heldAt=performance.now();open(p)}};
 })();

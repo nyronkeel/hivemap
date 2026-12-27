@@ -404,6 +404,9 @@ function cityStream(accept,discard,heights,detail){
         if(data?.more&&t.canFill&&!close){
           t.supplement=true;t.canFill=false;
           queue.unshift(t);
+        }else if(close?.bands){
+          if(data&&!data.error)detail(close,data);
+          else t.bandError=true;
         }else if(!data||data.error){
           forget(t.key);
           t.issue='decode';
@@ -438,7 +441,7 @@ function cityStream(accept,discard,heights,detail){
         focus.x+=(l.x+90*l.vc*l.dx-anchor.x)*l.close;
         focus.y+=(l.y+90*l.vc*l.dy-anchor.y)*l.close;
       }
-      const refine=!!close&&t.blocks?.drawRange?.count>188000&&t.lastFocus&&Math.hypot(focus.x-t.lastFocus.x,focus.y-t.lastFocus.y)*anchor.span>145;
+      const refine=!!close&&!close.bands&&t.blocks?.drawRange?.count>188000&&t.lastFocus&&Math.hypot(focus.x-t.lastFocus.x,focus.y-t.lastFocus.y)*anchor.span>145;
       if(!close||refine)t.lastFocus=focus;
       // Revisit a street from either side with the same metre grid. A scale
       // derived from the moving target shifts markings, lights and parking.
@@ -452,7 +455,7 @@ function cityStream(accept,discard,heights,detail){
       if(CityGeo.extensions.has(t.key))t.infill??=CityGeo.regions(x,y);
       worker.postMessage({id,bytes:buffer,z:14,x,y,focus,size:anchor.size,span,southSpan:t.southSpan,
         layers:t.layers,canFill:t.canFill&&!close,census:close?undefined:t.census,
-        districts:t.districts,infill:t.infill,dry:t.dry,patch:!!close,width:close?.width,refine},[buffer]);
+        districts:t.districts,infill:t.infill,dry:t.dry,patch:!!close,width:close?.width,bands:close?.bands,refine},[buffer]);
     }catch{finish()}
     finally{t.buffer=null}
   }
@@ -871,10 +874,25 @@ function cityStream(accept,discard,heights,detail){
     closeRequest={t,x,y,focus:{x:x-t.x,y:y-t.y},width,span:anchor.span};
     pump();return true;
   }
+  // Only spend idle worker time on the longer ground rays. Never displace
+  // the eye patch, re-download a tile or queue work for an old heading.
+  function extend(t,bands){
+    if(active||closeRequest||queue.length||!t.born||t.ctrl||t.bandError)return false;
+    const bytes=recall(t.key);
+    if(!bytes&&!t.districts)return false;
+    clearTimeout(workerTimeout);
+    t.buffer=bytes||new ArrayBuffer(0);
+    decode(t,{t,bands,focus:bands[0]});
+    return true;
+  }
   function issue(){
     for(const t of tiles.values())if(t.issue)return t.issue;
     for(const t of dem.values())if(t.issue)return t.issue;
     return '';
   }
-  return {tiles,update,reset,refine,issue,demReady:()=>demReady,demFailed:()=>[...dem.values()].some(t=>t.error)};
+  function loading(){
+    return !!(active||queue.length||closeRequest||pendingHeights.length||
+      [...tiles.values(),...dem.values()].some(t=>t.ctrl));
+  }
+  return {tiles,update,reset,refine,extend,issue,loading,demReady:()=>demReady,demFailed:()=>[...dem.values()].some(t=>t.error)};
 }

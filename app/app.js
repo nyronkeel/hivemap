@@ -134,6 +134,7 @@ function resize(){
   resolution();dirty=true;
 }
 let tickFrame=0,lastIdle=0;
+let snapshotPending=false,restoreDisplay=false;
 const heldKeys=new Map();
 function nextTick(){
   if(!tickFrame)tickFrame=requestAnimationFrame(tick);
@@ -231,6 +232,10 @@ function paintScene(view,options,sky,mosaic){
   }
 }
 function render(){
+  if(restoreDisplay){restoreDisplay=false;resolution()}
+  renderFrame(ctx);
+}
+function renderFrame(ctx,output){
   meteo.follow(time,playing?speed:0,o.onlineWeather);
   if(Lookout.active()&&Lookout.detached()){
     $('#cityCredit').hidden=true;renderer?.districts?.stop();dirty=false;Lookout.draw();return;
@@ -238,8 +243,8 @@ function render(){
   wide=getView();wide.zoom=cam.zoom;v={...wide,adjusted:tiled(),r:wide.r*(o.outer?OUTER_RATIO:1)};
   if(CityCatalog.pending&&v.adjusted&&(v.flight?.scale>=16||goal.zoom>64))void CityCatalog.ready;
   const sky=Sky.at(time);
-  o.moving=activeDraw||settling;
-  o.lowMotion=(activeDraw||playbackDraw)&&pacing.preview;
+  o.moving=!output&&(activeDraw||settling);
+  o.lowMotion=!output&&(activeDraw||playbackDraw)&&pacing.preview;
   o.cloudShift=cloudShift;
   o.fogTime=mistClock;o.waveTime=elapsed;
   if(stars.chart!==!o.outer)starfield(stars);
@@ -248,10 +253,10 @@ function render(){
   const placeholder=o.outer&&o.hive&&renderer.loadingCells?.();
   const pendingRim=o.outer&&o.hive&&renderer.hivePending?.();
   const clearOnly=!pendingRim&&!placeholder&&gpu&&o.outer&&o.hive&&cam.zoom<=Hive.passage.overlay&&!Lookout.flat();
-  if(!clearOnly||!emptyFront)beginOverlay(ctx,innerWidth,innerHeight);
-  emptyFront=clearOnly;
+  if(output||!clearOnly||!emptyFront)beginOverlay(ctx,innerWidth,innerHeight);
+  if(!output)emptyFront=clearOnly;
   const zoomApproach=activeDraw&&goal.zoom>cam.zoom&&goal.zoom>128;
-  const destination=gpu&&v.adjusted&&(selectedCode||zoomApproach)?(activeDraw?centralView(goal):v):null;
+  const destination=!output&&gpu&&v.adjusted&&(selectedCode||zoomApproach)?(activeDraw?centralView(goal):v):null;
   if(gpu){
     if(destination){
       atlas.prefetch(destination);
@@ -274,26 +279,39 @@ function render(){
   const scene={...o,simTime:time,orbit:orbitalBodies(v,o,sky),solidBodies:gpu,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
   if(gpu)Lookout.prepare(scene,sky);
   scene.streetOnly=!!renderer.districts?.covers(v,scene,o.atlas?v.flight.scale:0);
-  if(pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
+  if(!output&&pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
     resolution();
     scene.lowMotion=pacing.preview;
     scene.playbackPreview=o.playbackPreview;
   }
-  const d=earth.width/innerWidth;
-  renderer.prepareHive?.(scene.hive,o.hive&&o.outer,Math.min(cam.zoom,goal.zoom)<.96,activeDraw&&!o.spin||pointers.size>0);
+  const target=output||earth,d=target.width/innerWidth;
+  renderer.prepareHive?.(scene.hive,o.hive&&o.outer,Math.min(cam.zoom,goal.zoom)<.96,!output&&(activeDraw&&!o.spin||pointers.size>0));
   // Do not build and upload a 3 MB tile mosaic to replace a 50 px island.
   // The resident plate covers four radii in 1536–2048 texels.
   // Skip redundant uploads while the current render size cannot resolve
   // extra texels. A paused or full-detail view still refines the atlas.
   const resident=gpu&&o.outer&&(o.moving||o.playbackPreview)&&wide.r*d<=384;
   const useTiles=!resident&&(!scene.hive||(gpu?wide.r*d>111:cam.zoom>.17));
-  const mosaic=atlas.update(v,tiled()&&useTiles,earth,renderer,o.lost,
-    o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,motionAtlas());
+  const mosaic=atlas.update(v,tiled()&&useTiles,target,renderer,o.lost,
+    o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,!output&&motionAtlas());
   // Promote useful predictions to visible requests before dropping the rest.
   if(gpu&&!destination)atlas.prefetch(null);
-  displayDetail();
-  displayHive();
+  if(output){
+    // The full-size atlas can request different tiles from the preview.
+    // Leave the displayed frame intact until those requests have settled.
+    const q=atlas.status();
+    if(gpu&&o.districts&&v.adjusted&&v.flight.scale>800&&v.flight.D*2e7<22000&&CityCatalog.pending||
+       dem?.loading()||tiled()&&useTiles&&q.loaded+q.errors<q.total||
+       scene.hive&&(pendingRim||placeholder))return false;
+    if(earth.width!==target.width||earth.height!==target.height){
+      earth.width=target.width;earth.height=target.height;restoreDisplay=true;
+    }
+  }else{
+    displayDetail();
+    displayHive();
+  }
   paintScene({...wide,x:wide.x*d,y:wide.y*d,r:wide.r*d,zoom:cam.zoom},scene,sky,mosaic);
+  if(output&&snapshotLoading())return false;
   if((placeholder||pendingRim)&&scene.hive){
     lastHiveFrame=performance.now();
     const phase=reduced?0:lastHiveFrame*.00033;
@@ -301,6 +319,7 @@ function render(){
     if(pendingRim)drawLoadingRim(ctx,wide,hiveFade,phase);
   }
   if(clearOnly||scene.catalog&&Lookout.active()){
+    if(output)return;
     bodies={};
     cityHud(v);
     $('#dial').style.transform='rotate('+cam.yaw+'deg)';
@@ -335,9 +354,10 @@ function render(){
   const overlays=close?{...skyLayer,dome:under<1&&o.dome,opacity:o.opacity*(1-under),orbits:!below&&o.orbits}:skyLayer;
   bodies=detail===0?{}:foreground(ctx,v,overlays,sky,moon,elapsed,time,scene.orbit,gpu);
   if(scene.hive)ctx.restore();
+  if(Lookout.flat())Lookout.draw(sky,ctx);
+  if(output)return;
   cityHud(v);
   $('#dial').style.transform='rotate('+cam.yaw+'deg)';
-  if(Lookout.flat())Lookout.draw();
   if(active==='observer')observations(sky);
   if(active==='settings')syncCamera();
   dirty=false;
@@ -371,6 +391,7 @@ function setTime(ms,auto=false){
 function tick(t){
   tickFrame=0;
   if(!ready)return;
+  if(snapshotPending){nextTick();return}
   if(!playing||document.hidden||!last)pacing.resetClock();
   if(!innerWidth||!innerHeight){last=t;nextTick();return}
   if(!last)last=t;
@@ -392,15 +413,15 @@ function tick(t){
   if(!document.hidden&&!reduced&&t-lastHiveFrame>=32&&renderer.animateHive?.())dirty=true;
   const aiming=Lookout.adjusting?.();
   const touring=CameraTours.active();
-  // A gesture can start while a clock frame is still in flight. Use
-  // the camera queue from the first input, including a tour or spin.
   const moving=touring||cameraMoving()||aiming||heldKeys.size>0;
   const interactive=moving||pointers.size>0&&moved||!!o.spin;
   // An idle clock may paint only five times per second. A new motion
   // starts at the last idle RAF, without inheriting that entire interval.
   if(!interactive)lastIdle=t;
   if(document.hidden||(!playing&&!dirty&&!interactive&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
-  if(renderer.busy?.(playbackDraw&&!interactive)){fenceBlocked=true;return nextTick()}
+  // Input updates the target independently. Leave last untouched on a
+  // busy refresh so the first free frame uses all elapsed time once.
+  if(renderer.busy?.()){fenceBlocked=true;return nextTick()}
   // Latch the first free RAF. Intentional waits between 5 or 30 Hz clock
   // updates are not GPU work and must not suppress detail recovery.
   if(!firstReady)firstReady=t;
@@ -741,42 +762,163 @@ document.onfullscreenchange=()=>{
   $('#fullscreen').innerHTML=icon(document.fullscreenElement?'shrink':'expand');
   $('#fullscreen').setAttribute('aria-label',document.fullscreenElement?tr("Exit full screen"):tr("Full screen"));
 };
-$('#photo').onclick=()=>{
-  if(!ready)return;
-  const queue=atlas.status();
-  if(dem?.loading()){notice(tr("Wait for the terrain to load"));return}
-  if(tiled()&&queue.loaded+queue.errors<queue.total){notice(tr("Wait for the tiles to load"));return}
-  refining=false;fadeDetail.cancel();
-  if(activeDraw||settling||playbackDraw){
-    activeDraw=playbackDraw=settling=false;clearTimeout(settle);
-    document.body.classList.remove('travelling');resolution(true);
+// Store UTF-8 data credits in the PNG without reading back or recompressing
+// the pixels. A canvas PNG always ends in the 12-byte IEND chunk.
+function snapshotPng(blob,credit){
+  const text='HIVEMAP\n'+credit+'\nhttps://github.com/nyronkeel/hivemap#sources-and-licenses';
+  const body=new TextEncoder().encode('iTXtDescription\0\0\0\0\0'+text);
+  const chunk=new Uint8Array(body.length+8),view=new DataView(chunk.buffer);
+  view.setUint32(0,body.length-4);
+  chunk.set(body,4);
+  let crc=-1;
+  for(const byte of body){
+    crc^=byte;
+    for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
   }
-  const shot=layer(front.width,front.height);
-  render();shot.fillStyle='#030814';shot.fillRect(0,0,front.width,front.height);
-  for(const canvas of [stars,earth,front]){
-    shot.globalAlpha=canvas===stars?o.stars/100:1;
-    shot.drawImage(canvas,0,0,front.width,front.height);
-  }
+  view.setUint32(chunk.length-4,~crc);
+  return new Blob([blob.slice(0,-12),chunk,blob.slice(-12)],{type:'image/png'});
+}
+async function saveSnapshot(shot,file,caption){
   const credit=[];
-  if(renderer.districts?.current())credit.push('OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · VersaTiles · Mapzen · © Mapterhorn','NYC Open Data · IGN BD TOPO · Microsoft · GeoNames');
-  else if(renderer.regionalWater)credit.push("© OpenStreetMap contributors · VersaTiles");
+  if(renderer?.districts?.current())credit.push('OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · VersaTiles · Mapzen · © Mapterhorn','NYC Open Data · IGN BD TOPO · Microsoft · GeoNames');
+  else if(renderer?.regionalWater)credit.push("© OpenStreetMap contributors · VersaTiles");
+  if(caption)credit.push(caption);
+  const logo=$('img.logo'),{width,height}=shot.canvas;
+  if(!logo.complete)await logo.decode().catch(()=>{});
+  const size=Math.min(width/10,height/4,Math.max(14,Math.round(Math.min(width,height)/48)));
+  shot.shadowColor='#031022';shot.shadowBlur=size*.25;
+  shot.strokeStyle='#031022c9';shot.lineWidth=size*.15;shot.lineJoin='round';
+  shot.letterSpacing=size*.08+'px';
+  let x=size;
+  if(logo.naturalWidth){
+    shot.drawImage(logo,x,height-size*3,size*2,size*2);
+    x+=size*2.35;
+  }
+  shot.font='750 '+size+'px Inter,Arial,sans-serif';
+  for(const [part,color] of [['HIVE','#f2f7ff'],['MAP','#9cecff']]){
+    shot.fillStyle=color;
+    shot.strokeText(part,x,height-size*1.63);
+    shot.fillText(part,x,height-size*1.63);
+    x+=shot.measureText(part).width;
+  }
+  const blob=await new Promise(resolve=>shot.canvas.toBlob(resolve,'image/png'));
+  if(!blob)throw Error('PNG encoding failed');
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(snapshotPng(blob,credit.join('\n')));
+  link.download='HiveMap-'+file+'.png';
+  link.click();setTimeout(()=>URL.revokeObjectURL(link.href),5000);
+  notice(tr("Map snapshot created"));
+}
+// One still uses its own pixel budget. Keep the CSS projection (including
+// portrait and off-axis lenses) independent of DPI and playback quality.
+function snapshotSize(w,h,compact){
+  const scale=Math.min((compact?2560:3840)/Math.max(w,h),
+    Math.sqrt((compact?4000000:3840*2160)/(w*h)));
+  return {width:Math.max(1,Math.round(w*scale)),height:Math.max(1,Math.round(h*scale))};
+}
+function snapshotLoading(){
+  if(Lookout.active()&&Lookout.detached())return false;
+  const ground=renderer.groundStats?.();
+  return renderer.terrainLinks||ground?.loading||ground?.refining||renderer.districts?.loading?.()||Telescope.loading();
+}
+function composeSnapshot(shot,sky,decorate){
+  const {width,height}=shot.canvas;
+  // The overlay was drawn at export resolution. Composite behind it
+  // before returning to the event loop: WebGL's back buffer is transient.
+  shot.resetTransform();
+  shot.globalCompositeOperation='destination-over';
+  if(Lookout.active()&&Lookout.detached())shot.drawImage(sky,0,0);
+  else{
+    if(gpu){
+      const gl=sceneCanvas.getContext('webgl2');
+      if(gl.isContextLost()||gl.drawingBufferWidth!==width||gl.drawingBufferHeight!==height)
+        throw Error('Snapshot framebuffer unavailable');
+    }
+    shot.drawImage(earth,0,0);
+    shot.globalAlpha=o.stars/100;
+    shot.drawImage(stars,0,0,width,height);
+  }
+  shot.globalAlpha=1;
+  shot.fillStyle='#030814';shot.fillRect(0,0,width,height);
+  shot.globalCompositeOperation='source-over';
+  if(decorate){shot.save();shot.scale(width/innerWidth,height/innerHeight);decorate(shot);shot.restore()}
+}
+let encodingSnapshot=false;
+// The sky catalogue and telescope optics belong to the open observer.
+// Keep that view mounted during an asynchronous tile/GL wait. Release
+// the controls as soon as the pixels are copied, before encoding starts.
+function holdObserver(signal){
+  if(!Lookout.active()&&!Telescope.active())return;
+  const hold=e=>{
+    if(e.type==='keydown'&&(e.key==='Tab'||e.ctrlKey||e.altKey||e.metaKey))return;
+    e.stopPropagation();
+    e.preventDefault();
+  };
+  for(const name of ['keydown','pointerdown','click','wheel','cancel'])
+    document.addEventListener(name,hold,{capture:true,passive:false,signal});
+}
+async function captureSnapshot(file,caption,decorate){
+  if(!ready||snapshotPending||encodingSnapshot||!innerWidth||!innerHeight)return;
+  const w=innerWidth,h=innerHeight,engine=renderer;
+  const size=snapshotSize(w,h,!gpu||renderer.compact||navigator.deviceMemory<=4);
+  const frame={cam:{...cam},options:{...o,quality:1.4,playbackPreview:false},
+    lens:streetLens&&{...streetLens},time,elapsed,mistClock,cloudShift,selectedCode};
+  const deadline=performance.now()+15000;
+  const observer=new AbortController();
+  let shot;
+  snapshotPending=true;
+  notice(tr("Rendering snapshot…"));
+  try{
+    holdObserver(observer.signal);
+    shot=layer(size.width,size.height);
+    // Streaming callbacks still run. Never step the camera or advance
+    // simulation time to obtain a better version of the requested pose.
+    for(;;){
+      if(!ready||renderer!==engine||innerWidth!==w||innerHeight!==h||performance.now()>deadline)
+        throw Error('Snapshot interrupted');
+      if(renderer.busy?.()){await new Promise(requestAnimationFrame);continue}
+      const live={cam,goal,o,streetLens,time,elapsed,mistClock,cloudShift,selectedCode,wide,v,bodies};
+      try{
+        ({cam,options:o,lens:streetLens,time,elapsed,mistClock,cloudShift,selectedCode}=frame);
+        goal=cam;
+        if(snapshotLoading()){
+          // Give streaming a chance to schedule the next road band or
+          // finish a fade without drawing a 4K frame for each tile.
+          render();
+        }else if(Lookout.withSnapshot(size.width,size.height,sky=>{
+          o.playbackPreview=false;
+          if(renderFrame(shot,size)===false)return false;
+          composeSnapshot(shot,sky,decorate);
+          return true;
+        }))break;
+      }finally{
+        ({cam,goal,o,streetLens,time,elapsed,mistClock,cloudShift,selectedCode,wide,v,bodies}=live);
+      }
+      await new Promise(resolve=>setTimeout(resolve,80));
+    }
+    observer.abort();
+    snapshotPending=false;dirty=true;
+    encodingSnapshot=true;
+    await saveSnapshot(shot,file,caption);
+  }catch{
+    notice(tr("Couldn’t create snapshot"));
+  }finally{
+    observer.abort();
+    snapshotPending=encodingSnapshot=false;dirty=true;
+    if(shot)shot.canvas.width=1;
+  }
+}
+$('#photo').onclick=()=>{
+  let weather='';
   if(o.clouds){
     const m=meteo.state();
-    credit.push(m.forecast?'NOAA GFS · '+new Date(m.forecast.time).toISOString().slice(0,16).replace('T',' ')+' UTC'+
-      (m.valid?'':(" "+tr("· previous forecast"))):tr("Simulated clouds"));
+    weather=m.forecast?'NOAA GFS · '+new Date(m.forecast.time).toISOString().slice(0,16).replace('T',' ')+' UTC'+
+      (m.valid?'':(" "+tr("· previous forecast"))):tr("Simulated clouds");
   }
-  shot.font='12px sans-serif';shot.fillStyle='#fff';shot.shadowColor='#000';shot.shadowBlur=5;
-  credit.forEach((s,i)=>shot.fillText(s,12,front.height-12-16*i,front.width-24));
-  shot.canvas.toBlob(blob=>{
-    if(!blob){notice(tr("Couldn’t create snapshot"));return}
-    const link=document.createElement('a');link.href=URL.createObjectURL(blob);
-    link.download='HiveMap-'+new Date(time).toISOString().slice(0,19).replaceAll(':','-')+'.png';
-    link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);
-    notice(tr("Map snapshot created"));
-  });
+  captureSnapshot(new Date(time).toISOString().slice(0,19).replaceAll(':','-'),weather);
 };
 
-const captions={tours:tr("Camera tours"),orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Island guide"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About Hive Map"),date:tr("Date and time"),speed:tr("Playback speed")};
+const captions={tours:tr("Camera tours"),orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Island guide"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About HIVEMAP"),date:tr("Date and time"),speed:tr("Playback speed")};
 function checkbox(key,text){
   return '<label>'+text+'<input type="checkbox" role="switch" data-key="'+key+'" '+(o[key]?'checked':'')+'></label>';
 }
@@ -785,7 +927,7 @@ function sourceSettings(){
   return '<label class="locale" for="surfaceSource">'+tr("Surface textures")+
     '<select id="surfaceSource" aria-describedby="surfaceHint">'+
     '<option value="original"'+(generated?'':' selected')+'>'+tr("From open sources")+'</option>'+
-    '<option value="generated"'+(generated?' selected':'')+'>'+tr("Hive Map · procedural")+'</option></select></label>'+
+    '<option value="generated"'+(generated?' selected':'')+'>'+tr("HIVEMAP · procedural")+'</option></select></label>'+
     '<p class="source" id="surfaceHint">'+tr("Changing textures reloads the map at this view")+'</p>'+
     (webSources?(gpu?checkbox('onlineCities',tr("Online city data")):'')+checkbox('onlineWeather',tr("Online forecasts"))+
       '<p class="source">'+tr("Map providers receive tile requests for the area in view. Search stays on this device")+'</p>':'');
