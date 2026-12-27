@@ -1,8 +1,11 @@
 'use strict';
 function oceanState(v,o){
-  return {level:4.64*o.waterLevel*.01,
-    film:o.ocean?1-ease01((v.zoom-.128)/.097):0,
-    volume:o.ocean?1-ease01((v.zoom-.222)/.192):0};
+  const level=4.64*o.waterLevel*.01;
+  const volume=o.ocean?1-ease01((v.zoom-.222)/.192):0;
+  // Neighbouring charts sit on raised beds at 1.98–2.60. Translate the
+  // main tide into depth above each bed, below even the lowest rock lip.
+  const lakeDepth=volume*(.62+.65*(level-2.32));
+  return {level,volume,lakeDepth,film:o.ocean?1-ease01((v.zoom-.128)/.097):0};
 }
 function createOcean(gl,main,batch){
   const sea=batch.begin('water above shells');

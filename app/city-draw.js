@@ -932,6 +932,10 @@ function cityProgram(gl,batch){
   air.shader(gl.FRAGMENT_SHADER,`#version 300 es
   precision highp float;
   uniform vec4 weather,light,catalog;
+  uniform vec4 cloudFlow;
+  uniform vec2 cloudLight;
+  uniform highp sampler3D vaporNoise;
+  ${cloudDeckGLSL}
   uniform sampler2D starMap;
   uniform highp sampler2DArray horizon;
   uniform vec2 terrain;
@@ -957,11 +961,22 @@ function cityProgram(gl,batch){
       sky=mix(sky*(1.-catalog.w),stars.rgb/max(vec3(.08),light.rgb),stars.a*catalog.z);
     }
     if(weather.x>.001){
-      vec2 p=ray.xy*(2.4/(h+.19))+weather.z;
-      float n=.54*cloudNoise(p)+.27*cloudNoise(p*2.15)+.13*cloudNoise(p*4.38)+.06*cloudNoise(p*9.);
-      float amount=smoothstep(.86,1.14,n*.79+.15+weather.x);
-      vec3 grey=mix(vec3(.98,.984,.99),vec3(.55,.614,.67),weather.x*(1.46-n));
-      sky=mix(sky,grey,amount);
+      // The sky ray is in local east/south coordinates. Use the same
+      // two wind phases as the flight so midnight and phase wraps are smooth.
+      float t=fract(weather.z),blend=smoothstep(.03,.97,t);
+      vec2 p=cloudFlow.xy+ray.xy*(.031/(h+.16))-cloudFlow.zw*t;
+      vec3 bank=deckPattern(p,cloudFlow.zw,blend,1.);
+      vec3 q=cloudPlane(p)*54.+.43*bank.yzx;
+      vec3 drift=cloudPlane(cloudFlow.zw)*54.;
+      vec4 n=advectedNoise(q,q+drift,blend)-.5;
+      float crest=dot(n,vec4(.51,.28,.14,.07));
+      float body=bank.x+.33*crest;
+      float amount=deckCover(weather.x,body);
+      float relief=clamp(.67*body-.34*crest+.19*weather.x,.0,.58);
+      float scattering=pow(max(0.,dot(ray,vec3(cloudLight,weather.y))),8.);
+      vec3 grey=mix(vec3(.98,.99,1.),vec3(.36,.43,.54),relief);
+      grey+=vec3(.24,.18,.11)*scattering*(1.-.65*amount);
+      sky=mix(sky,grey,smoothstep(.04,.94,amount));
     }
     float sunset=1.-smoothstep(.0,.18,abs(weather.y));
     sky+=vec3(.33,.096,.022)*sunset*exp(-h*7.);
@@ -1371,7 +1386,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       skyProgram=pair.sky;
       caster=pair.cast;
       if(caster)castU={tile:gl.getUniformLocation(caster,'tile'),drift:gl.getUniformLocation(caster,'drift')};
-      if(skyProgram)skyU=Object.fromEntries(['lens','basis','weather','light','terrain','horizon','catalog','starMap'].map(k=>[k,gl.getUniformLocation(skyProgram,k)]));
+      if(skyProgram)skyU=Object.fromEntries(['lens','basis','weather','light','terrain','horizon','catalog','starMap','cloudFlow','cloudLight','vaporNoise'].map(k=>[k,gl.getUniformLocation(skyProgram,k)]));
       const common=['heights','lens','frame','focus','basis','eye','chunk','neighbors','diagonals',
         'light','weather','solar','aerial','swell','tileSpan'];
       const uniforms=(pass,keys)=>Object.fromEntries(keys.map(k=>[k,gl.getUniformLocation(pass,k)]));
@@ -1906,7 +1921,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     function expose(loc){
       gl.uniform4f(loc.lens,2*focal/innerWidth,2*focal/innerHeight,2*f.x0/innerWidth-1,1-2*y0/innerHeight);
       gl.uniform4f(loc.basis,cos,-sin,vs,vc);
-      gl.uniform4f(loc.weather,cover,o.shading?alt:1,(o.airtime||0)*.002,fadeSky);
+      gl.uniform4f(loc.weather,cover,o.shading?alt:1,(o.airtime||0)/2400,fadeSky);
       gl.uniform4f(loc.light,b*(.183+.817*day+.064*bounce),b*(.245+.755*day+.10*bounce),
         b*(.365+.635*day+.15*bounce),span);
     }
@@ -1933,6 +1948,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     setDistrict(u);
     if(fadeSky>0){
       gl.useProgram(skyProgram);expose(skyU);
+      const direction=(visible.weather.direction||0)*RAD;
+      // Meteorological bearings point upwind. Express 40 minutes of
+      // travel in the same units as the projected sky at a 2 km base.
+      const travel=(visible.weather.wind||0)*2400*.031/2000;
+      gl.uniform4f(skyU.cloudFlow,f.tx,f.ty,-Math.sin(direction)*travel,Math.cos(direction)*travel);
+      gl.uniform2f(skyU.cloudLight,o.shading?east:0,o.shading?south:0);
+      gl.uniform1i(skyU.vaporNoise,12);
       if(lensPose)skyline??=createSkyline(()=>{dirty=true});
       const line=level>.99?skyline?.sample(...observer,altitude+visible.deckLift):null;
       gl.uniform4f(skyU.catalog,1/gl.drawingBufferWidth,1/gl.drawingBufferHeight,o.catalog?.amount||0,o.catalog?.exposure||0);

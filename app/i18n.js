@@ -3,17 +3,13 @@
 const HiveI18n=(()=>{
   const names={en:'English',ru:'Русский',uk:'Українська',fr:'Français',de:'Deutsch',pl:'Polski',es:'Español',pt:'Português'};
   const codes=Object.keys(names);
-  const preference='hivemap.language';
   const requested=new URL(location.href).searchParams.get('lang')?.toLowerCase().split('-')[0];
-  let saved;
-  try{saved=localStorage.getItem(preference)}catch{}
-  const language=[requested,saved,'en'].find(code=>codes.includes(code));
+  const language=codes.includes(requested)?requested:'en';
   const column=codes.indexOf(language)-1;
   const translate=key=>column<0?key:(hiveStrings[key]?.[column]??key);
   const decimal=new Intl.NumberFormat(language).format(1.1)[1];
   function change(code){
     if(!codes.includes(code)||code===language)return;
-    try{localStorage.setItem(preference,code)}catch{}
     const url=new URL(location.href);
     url.searchParams.set('lang',code);
     location.replace(url.href);

@@ -80,8 +80,9 @@ assert(!frame());
 assert(frame());
 for(const invalidate of [
   ()=>v.a+=.01,()=>v.x+=.1,()=>v.zoom=.096,()=>canvas.width++,
-  ()=>o.fog++,()=>o.shellOpacity++,()=>o.waveTime+=.22,()=>o.cloudShift+=.01,
-  ()=>sun.lon++,()=>o.stars=0,()=>o.sun=false,()=>o.moon=false,
+  ()=>o.fog++,()=>o.shellOpacity++,()=>o.iceCover=75,()=>o.waterLevel=70,
+  ()=>o.waveTime+=.22,()=>o.cloudShift+=.01,
+  ()=>sun.lon++,()=>o.simTime=86400000,()=>o.stars=0,()=>o.sun=false,()=>o.moon=false,
   ()=>o.bloom=48,()=>o.phase=25,()=>history.clear()
 ]){
   invalidate();assert(!frame());assert(frame());

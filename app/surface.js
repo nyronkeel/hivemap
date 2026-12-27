@@ -697,16 +697,6 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
 
     #endif
     #if !defined(AIR_RESOLVE) && !defined(GROUND_PASS)
-    // Preserve the high-frequency structure during a close flyover.
-    vec3 pack(vec2 p,float f){
-      vec2 st=p*vec2(1.7,2.25)+vec2(.34,.26);
-      float b=texture(iceMap,foldUV(st.yx*2.85)).r;
-      float v=texture(iceMap,foldUV(st+.007*f)).r;
-      float g=texture(iceMap,foldUV(st*6.2)).r;
-      float n=.5*b+.5*g;
-      float ridge=clamp(.65+n*.45+.49*(v-.58)+.49*(f-.5),0.,1.);
-      return mix(vec3(.16,.34,.45),vec3(.73,.88,.95),ridge)*(.72+.35*n);
-    }
     ${caveMistGLSL}
     vec3 iceWorlds(vec2 p,float r){
       vec2 xy=p/world.x;
@@ -728,13 +718,47 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       bool refine=outer&&air.w>.5&&patchInfo.w>0.&&apron<1.;
       vec4 bay=outer&&(!refine||apron>0.)?textureLod(overview,.5+.25*p,0.):vec4(0.);
       if(outer&&apron==1.&&bay.a==0.&&frustum.w==1.)return iceWorlds(p,r);
-      float light=.82+.17*p.x-.09*p.y;
+      if(outer&&r>.96&&r<1.82&&bay.a>0.&&frustum.w<1.&&(bay.r<.20||bay.a<1.)){
+        // On approach the detailed basin mesh fades to the chart. Break
+        // up its exposed snowy lip, keeping the underlying land registered.
+        float px=max(1.,footprint);
+        float longWave=textureLod(ridgeMap,mat2(.042,.026,-.036,.066)*p,max(0.,log2(39./px))).r;
+        float plate=textureLod(ridgeMap,p.yx*.24+.043*longWave,max(0.,log2(123./px))).r;
+        float chips=icePlate(p*.79,px/.79);
+        float drift=.103*(longWave-.5)+.058*(plate-.5)+.021*(chips-.5);
+        float blend=(1.-frustum.w)*smoothstep(.96,1.04,r);
+        if(bay.r<.20){
+          vec4 apronIce=textureLod(overview,.5+.25*p*(1.+drift/r),0.);
+          float snow=smoothstep(.36,.65,apronIce.r)*smoothstep(.015,.085,apronIce.b-apronIce.r);
+          float water=(1.-smoothstep(.085,.20,bay.r))*smoothstep(.02,.08,bay.b-bay.r);
+          vec3 floe=mix(vec3(.24,.50,.66),vec3(.86,.95,.98),.59*plate+.41*chips);
+          bay.rgb=mix(bay.rgb,floe,blend*water*snow*apronIce.a);
+        }
+        // Feather the open edge into the mist, never cut the solid seam.
+        float edge=smoothstep(.0,.75,bay.a)*(1.-smoothstep(.75,1.,bay.a));
+        bay.a=clamp(bay.a+edge*blend*drift*9.,0.,1.);
+      }
+      float light=mix(.82+.17*p.x-.09*p.y,1.,homeStrength);
       vec3 col=bay.rgb;
       if(outer&&r<1.82&&(apron<1.||bay.a>0.)){
         // Relief carries elevation and a land mask only. Low detail
         // and frames awaiting a mosaic all keep the same coast and islands.
         vec4 mask=texture(realms,.5+.5*p);
-        float glint=pow(max(0.,dot(reflect(direction,vec3(0.,0.,1.)),normalize(vec3(-.65,-.45,.61)))),22.)*air.z;
+        vec3 primary=normalize(vec3(-.65,-.45,.61)),secondary=primary;
+        vec2 weights=vec2(1.,0.);
+        if(homeStrength>0.){
+          // The change of cap is inside opaque ice. The coastline and
+          // waves use the same local ray directions as the direct light.
+          int k=r<233./448.?4:0;
+          vec2 pos=physical*world.x;
+          primary=emitterDirection(homeSources[k],pos);
+          secondary=emitterDirection(homeSources[k+1],pos);
+          vec3 cap=vec3(0.,0.,1.55/(k==0?1.12:233./448.));
+          weights=sunWeights(pos,homeSources[k],homeSources[k+1],cap);
+        }
+        vec3 reflected=reflect(direction,vec3(0.,0.,1.));
+        vec2 highlights=max(vec2(0.),vec2(dot(reflected,primary),dot(reflected,secondary)));
+        float glint=dot(weights,pow(highlights,vec2(22.)))*air.z;
         if(refine){
           vec2 xy=p/world.x;
           vec4 plate=plateAt(xy);
@@ -755,7 +779,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
             float scree=textureLod(ridgeMap,xy*271.+grain*.014,0.).r-.5;
             float strata=textureLod(iceMap,foldUV(xy*vec2(14.,19.)+.023*grain),0.).r;
             float grit=noise(xy*185000.)-.5;
-            float light=dot(N,vec3(-.65,-.45,.61))-.61;
+            vec3 rays=primary*weights.x+secondary*weights.y;
+            float light=dot(N,rays)-rays.z;
             float steep=smoothstep(.1,.55,1.-N.z+.13*scree);
             float mountain=smoothstep(.38,.86,mask.r);
             float snow=smoothstep(.52,.77,mask.r-.33*steep+.39*scree+.24*grain+.3*(strata-.6));
@@ -767,7 +792,9 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
             if(mask.a<.99&&swell.y>0.){
               float px=footprint*world.x;
               vec4 wv=waveField(xy*740.,px/740.,.72);
-              sea+=waterLight(wv,direction,normalize(vec3(-.65,-.45,.61)),smoothstep(.045,.40,coast.g-coast.r))*.67;
+              float shallow=smoothstep(.045,.40,coast.g-coast.r);
+              sea+=waterLight(wv,direction,primary,shallow)*(.67*weights.x);
+              if(weights.y>0.)sea+=waterLight(wv,direction,secondary,shallow)*(.67*weights.y);
             }
             coast=mix(coast,mix(sea,land*shade,mask.a),frustum.y);
           }
@@ -799,7 +826,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         col=mix(col,vec3(.83,.91,.99),cover*(1.-frustum.z));
       }
       if(outer){
-        col*=mix(light,clamp(.86+.13*p.x-.08*p.y,.62,1.12),apron)*material.z;
+        col*=mix(light,clamp(.86+.13*p.x-.08*p.y,.62,1.12),apron*(1.-homeStrength))*material.z;
         if(apron<1.||frustum.w==1.&&bay.a==1.)return col;
         vec3 exterior=frustum.w>0.?iceWorlds(p,r):vec3(0.);
         if(frustum.w<1.){
@@ -814,10 +841,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         return mix(exterior,col,bay.a);
       }
       float f=fbm(p*8.);
-      float px=view.z*max(.12,-direction.z);
-      float detail=icePlate(p,px);
-      col=mix(vec3(.16,.39,.55),vec3(.80,.91,.98),smoothstep(.24,.74,detail));
-      if(px>340.)col=mix(col,pack(p,f),smoothstep(340.,2300.,px));
+      // When outer charts are hidden the same ice still ends at water.
+      // A second opaque ice sheet here would seal every open lead.
+      float detail=icePlate(p,footprint);
+      col=vec3(.015,.081,.167)+vec3(.024,.081,.113)*f;
       col*=light*material.z;
       float horizon=1.-smoothstep(-s*1.55-.08,-s*.55,q.y);
       float fog=smoothstep(1.13,1.205,r+.028*world.y+.035*(f-.5)+.055*(.5-detail));
@@ -885,7 +912,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         if(r>.827){
           float iceRim=shelfBase(xy);
           float replace=smoothstep(.827,.85,r);
-          h=mix(h,iceRim,replace);
+          photo.rgb=shelfSea(photo.rgb,r);
+          h=mix(h,max(0.,iceRim-shelfEdge)*1.25,replace);
           land=mix(land,shelfCoverage(iceRim,max(1.,footprint*world.x)),replace);
           relief*=1.-replace;
         }
@@ -1117,11 +1145,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       q=plane*vec2(1.,s);
       float r=length(p);
       // Share the same hit distance. Both sectors cover a small band of
-      // solid ice (.913 to 1.07) to tolerate roundoff on either side.
+      // the same shelf material to tolerate roundoff on either side.
       #ifdef CENTER_PASS
-        if(!sky&&r>.94*world.x)discard;
+        if(!sky&&r>1.005*world.x)discard;
       #elif defined(RIM_PASS)
-        if(sky||r<.92*world.x)discard;
+        if(sky||r<.995*world.x)discard;
       #endif
       float fadeY=eye.w==1.?1.:world.x<.9?smoothstep(-2.01*s-.13,-1.60*s,q.y)
                             :smoothstep(-1.48*s-.13,-1.03*s+.05,q.y);
@@ -1158,25 +1186,40 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         #elif defined(INNER_FLIGHT)
           result=innerColor(plane,physical,p,r,s,direction,footprint,origin.z+rayT*direction.z,rayT)*material.z;
         #else
-          float ice=beltWeight(shelf.z);
-          if(ice<1.){
-            if(central)result=innerColor(plane,physical,p,r,s,direction,footprint,origin.z+rayT*direction.z,rayT)*material.z;
-            else result=beyond(p,physical,q,r,direction,footprint);
+          float ice=0.,shelfMass=-1.;
+          vec3 shelfNormal=vec3(0.,0.,1.);
+          if(shelf.z>.845&&shelf.z<shelfEnd){
+            result=shelfColor(shelf.xy,shelf.z,shelfPx,second,shelfNormal,shelfMass,ice)*material.z;
           }
-          if(ice>0.)result=mix(result,shelfColor(shelf.xy,shelf.z,shelfPx,second)*material.z,ice);
+          if(ice<1.){
+            vec3 under;
+            if(central)under=innerColor(plane,physical,p,r,s,direction,footprint,origin.z+rayT*direction.z,rayT)*material.z;
+            else under=beyond(p,physical,q,r,direction,footprint);
+            result=mix(under,result,ice);
+          }
           // Use the chart radius to pick the belt, but actual physical
           // distances for irradiance. Preserve Earth's UTC terminator.
           if(homeStrength>0.&&d>.966&&r<1.6){
             vec2 site=physical*world.x;
-            vec3 normal=vec3(0.,0.,1.);
             float amount=homeStrength*smoothstep(.966,1.069,d)*(1.-smoothstep(1.13,1.6,r));
-            // Both sides of the second crest receive diffuse light from
-            // their respective skies. Crossfade only within the ice.
-            float t=smoothstep(233./448.-.011,233./448.+.011,r);
-            vec3 outer=result,inner=result;
-            if(t>0.)outer=lightLand(result,site,normal,homeSources[0],homeSources[1],homeSources[2],homeSources[3],amount);
-            if(t<1.)inner=lightLand(result,site,normal,homeSources[4],homeSources[5],homeSources[6],homeSources[7],amount);
-            result=mix(inner,outer,t);
+            // Integrate incident energy across the full width of the ridge.
+            // Each sun casts its own shadow, including paired systems.
+            float t=smoothstep(-.052,.052,r-233./448.);
+            vec2 flux=vec2(0.);
+            for(int k=0;k<2;k++){
+              float weight=k==0?t:1.-t;
+              if(weight<=0.)continue;
+              int base=k*4;
+              vec4 s0=homeSources[base],s1=homeSources[base+1];
+              vec2 visibility=vec2(1.);
+              if(ice>0.){
+                if(s0.w>0.)visibility.x=shelfVisibility(shelf,second,shelfMass,vec3(s0.xy-site,s0.z));
+                if(s1.w>0.)visibility.y=shelfVisibility(shelf,second,shelfMass,vec3(s1.xy-site,s1.z));
+              }
+              vec3 cap=vec3(0.,0.,1.55/(k==0?1.12:233./448.));
+              flux+=weight*localFlux(site,shelfNormal,cap,s0,s1,homeSources[base+2],homeSources[base+3],visibility);
+            }
+            result=mix(result,lightLand(result,flux),amount);
           }
         #endif
       }
@@ -1291,10 +1334,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     if(key==='realms')realmsTexture=texture;
     gl.activeTexture(gl.TEXTURE0+i);
     if(i===1){
-      // Elevation and photographic detail share a single R8 array sampler.
+      // Elevation, photographic detail and ice share one R8 array sampler.
       // This also works on devices limited to 16 fragment texture units.
       const target=gl.TEXTURE_2D_ARRAY,w=images.elevation.width,h=images.elevation.height;
-      const layers=images.materials?[images.elevation,images.materials]:[images.elevation];
+      const layers=[images.elevation,images.pack];
+      if(images.materials)layers.push(images.materials);
       gl.bindTexture(target,texture);
       gl.texParameteri(target,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
       gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
@@ -1325,6 +1369,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       // Only elevation and the ring relief are read back on the CPU.
       // Release decoded bitmap copies before the much larger cave upload.
       const discard=i===1?'materials':keys[i];
+      if(i===1){
+        images.pack.close?.();
+        delete images.pack;
+      }
       if(discard!=='realms'&&images[discard]){
         images[discard].close?.();
         delete images[discard];
@@ -1904,12 +1952,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       }
       if(probe?.skip!=='basins'){probe?.begin('basins');basins(v,o,dayTexture,patch,neighbours);probe?.end()}
       // The fixed rock writes depth before the glass and the ocean pass.
-      if(probe?.skip!=='cavern'){probe?.begin('cavern');cavern(v,o);probe?.end()}
+      if(probe?.skip!=='cavern'){probe?.begin('cavern');cavern(v,o,neighbours);probe?.end()}
     }
     if(probe?.skip!=='domes'){
       probe?.begin('domes');
       if(inHive||o.homeSky)skyPoints(v,neighbours,inHive);
-      luminaries(v,o,sky,inHive,dayTexture);
+      luminaries(v,o,sky,inHive,dayTexture,(inHive||o.homeSky)?neighbours:null);
       if(o.outer&&o.nested&&o.shells&&v.zoom<2.35)chartCaps(v,o,reflect);
       // Draw in the air pocket before the outer glass can write depth.
       // The ocean is composited afterwards and never supplies light positions.
@@ -1999,21 +2047,24 @@ function airTarget(gl,march=false){
 // refresh slow terrain lighting on a short cadence, keeping ripples,
 // caustics, particles and fog live. No extra render target or blit.
 function hiveHistory(){
-  let last=null,stamp=0,lon=0,lat=0,drift=0,hits=0,draws=0;
+  let last=null,stamp=0,lon=0,lat=0,drift=0,epoch=0,hits=0,draws=0;
   function clear(){last=null}
   function reuse(eligible,v,o,sun,canvas){
     if(!eligible||o.moving||v.zoom>.16||o.waterTap?.layer==='hive'&&o.waveTime-o.waterTap.at<2.8){clear();return false}
     const key=[canvas.width,canvas.height,v.x,v.y,v.r,v.a,v.s,v.c,v.zoom,
-      o.quality,o.atlas,o.expanded,o.shading,o.terrain,o.brightness,o.lights,o.ocean,o.waterLevel,
+      o.quality,o.atlas,o.expanded,o.shading,o.terrain,o.brightness,o.lights,o.ocean,o.waterLevel,o.iceCover,
       o.fog,o.atmosphere,o.volume,o.cloudHeight,o.clouds,o.grid,o.glint,o.foam,o.waves,
       o.nested,o.shells,o.shellHeight,o.shellOpacity,o.dome,o.domeKm,o.radius,o.stars,
       o.sun,o.moon,o.sunSize,o.moonSize,o.bloom,o.autoPhase,o.phase].join('|');
     const delta=o.waveTime-stamp;
-    if(last===key&&delta>0&&delta<.20&&Math.abs(drift-o.cloudShift)<.00025&&
+    // A whole-day scrub can leave Earth's Sun at the same longitude
+    // while other systems have advanced through a different arc.
+    if(last===key&&delta>0&&delta<.20&&Math.abs((o.simTime??0)-epoch)<80000&&
+       Math.abs(drift-o.cloudShift)<.00025&&
        Math.abs(lon-sun.lon)<.35&&Math.abs(lat-sun.lat)<.12){
       hits++;return true;
     }
-    last=key;stamp=o.waveTime;lon=sun.lon;lat=sun.lat;drift=o.cloudShift;
+    last=key;epoch=o.simTime??0;stamp=o.waveTime;lon=sun.lon;lat=sun.lat;drift=o.cloudShift;
     draws++;return false;
   }
   return {reuse,clear,stats:()=>({hits,draws})};

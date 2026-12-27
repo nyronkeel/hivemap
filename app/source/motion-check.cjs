@@ -40,16 +40,20 @@ reducedFade.hold(frame);reducedFade.reveal();
 // A delayed fence may still be pending on the next animation frame.
 // Keep input responsive without letting submissions grow unbounded.
 {
+  let polls=0,flushes=0;
   const draw={},freed=[],gl={
     drawingBufferWidth:1152,drawingBufferHeight:576,TIMEOUT_EXPIRED:1,
-    fenceSync:()=>({ready:false}),clientWaitSync:f=>f.ready?0:1,deleteSync:f=>freed.push(f)
+    fenceSync:()=>({ready:false}),clientWaitSync:f=>{polls++;return f.ready?0:1},
+    deleteSync:f=>freed.push(f),flush:()=>flushes++
   };
   const make=Function('activeDraw',read('shader')+';return mapFrameQueue')(true);
   const queue=make(gl,draw);
   queue.finish();
-  assert(!draw.busy()&&draw.busy(true));
+  assert(!draw.busy()&&polls===0&&flushes===0);
+  assert(draw.busy(true));
   const ready=draw.lastFrameReady();
   queue.finish();assert(draw.busy()&&!ready());
+  assert.equal(flushes,0);
   queue.release();assert(!draw.busy()&&ready()&&freed.length===2);
   gl.drawingBufferWidth=480;gl.drawingBufferHeight=270;
   queue.finish();assert(!draw.busy());
@@ -145,7 +149,7 @@ const canvasLoop=Function('framePacer','detailFade',[
   `
   const gpu=false,ready=true,reduced=false,playing=false,innerWidth=390,innerHeight=844,dpr=2,speed=1;
   const o={outer:true,hive:true,quality:1},cam={zoom:.067},earth={},renderer={},pointers=new Set();
-  const idle=()=>false,document={body:{classList:{toggle:idle}}},Telescope={active:idle},Lookout=Telescope;
+  const idle=()=>false,document={body:{classList:{toggle:idle}}},Telescope={active:idle},Lookout=Telescope,CameraTours={active:idle};
   const requestAnimationFrame=idle,clock=idle,frames=[];
   let last=0,dirty=false,moved=false,motion=false;
   const cameraMoving=()=>motion,advanceCamera=()=>{motion=false};
@@ -238,14 +242,14 @@ for(let i=0;i<10;i++)stalled.update(600,true);
 assert(stalled.pixels<950000);
 // Run the actual clock and resolution code with deterministic GPU fences.
 // The first free RAF matters, including on a slow 5 Hz clock.
-const run=Function('framePacer','detailFade',[
+const createLoop=Function('framePacer','detailFade',[
   app.slice(app.indexOf('let tickFrame='),app.indexOf('let layout;')),
   app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
   `
   const gpu=true,ready=true,reduced=true,innerWidth=3840,innerHeight=2160;
   const dpr=Math.sqrt(2950000/(innerWidth*innerHeight)),cam={zoom:1},earth={},pointers=new Set();
   const o={quality:1,wind:100},idle=()=>false,document={body:{classList:{toggle:idle}}};
-  const Telescope={active:idle},Lookout=Telescope,clock=idle,requestAnimationFrame=idle;
+  const Telescope={active:idle},Lookout=Telescope,CameraTours={active:idle},clock=idle,requestAnimationFrame=idle;
   const seeking=false,realtime=false,moved=false,advanceCamera=idle;
   let playing=true,speed=7200,time=0,elapsed=0,mistClock=0,last=0,dirty=true;
   let blocked=false,move=true,timer;
@@ -255,13 +259,24 @@ const run=Function('framePacer','detailFade',[
   const setTimeout=cb=>timer=cb,clearTimeout=()=>{timer=null};
   return {
     step(t,busy=false){blocked=busy;tick(t)},
+    hive(){o.outer=o.hive=true},
     drag(){move=dirty=true},release(){move=false;dirty=true},slow(){speed=1},pause(){playing=false;dirty=true},
     get pixels(){return earth.width*earth.height},get preview(){return o.playbackPreview},
     get motionTiles(){return motionTiles},
     get pending(){return timer}
   };
   `
-].join('\n'))(framePacer,detailFade);
+].join('\n'));
+{
+  const scene=createLoop(framePacer,detailFade);
+  scene.hive();scene.step(10);
+  const resolution=scene.pixels;
+  for(let i=1;i<=30;i++)scene.step(10+100*i);
+  assert.equal(scene.pixels,resolution,'a late compositor alone should not blur the hive');
+  for(let i=1;i<=60;i++)scene.step(3010+17*i,i%3!==0);
+  assert(scene.pixels<resolution,'actual rejected frames must still trigger GPU pacing');
+}
+const run=createLoop(framePacer,detailFade);
 let t=100;
 run.step(t);
 for(let i=0;i<15;i++)run.step(t+=60);

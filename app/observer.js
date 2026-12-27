@@ -265,7 +265,7 @@ const Lookout=(()=>{
   }
   function interpolate(a,b,t){return a.map((v,i)=>Math.round(v+(b[i]-v)*t))}
   const rgb=a=>'rgb('+a+')';
-  let noise,cloudSheet;
+  let noise,cloudSheet,cloudImage;
   function cloudNoise(){
     if(noise)return noise;
     const random=randomSeries(18832),base=Float32Array.from({length:65536},()=>random());
@@ -288,10 +288,22 @@ const Lookout=(()=>{
   function weatherLayer(day,dusk,field){
     if(!clouds||!field||field.cloud<=0)return;
     const n=cloudNoise(),w=Math.min(560,Math.ceil(width*.57)),h=Math.ceil(w*height/width);
-    if(!cloudSheet||cloudSheet.canvas.width!==w||cloudSheet.canvas.height!==h)cloudSheet=layer(w,h);
-    const image=cloudSheet.createImageData(w,h),pixels=image.data;
-    const frac=field.cloud*.01,gate=197-frac*166,wind=(time%DAY)/1000*.008*field.wind;
-    const dx=Math.cos(field.direction*RAD)*wind+o.lat*53,dz=Math.sin(field.direction*RAD)*wind+o.lon*26;
+    if(!cloudSheet||cloudSheet.canvas.width!==w||cloudSheet.canvas.height!==h){
+      cloudSheet=layer(w,h);
+      cloudImage=cloudSheet.createImageData(w,h);
+    }
+    const pixels=cloudImage.data;
+    pixels.fill(0);
+    // Share the map's wind clock, including pause and reverse playback.
+    const frac=field.cloud*.01,gate=197-frac*166,wind=2400*.008*field.wind;
+    const t=o.airtime/2400-Math.floor(o.airtime/2400),blend=ease01((t-.03)/.94);
+    const north=Math.cos(field.direction*RAD)*wind,east=Math.sin(field.direction*RAD)*wind;
+    const dx=north*t+o.lat*53,dz=east*t+o.lon*26;
+    function drift(x,y){
+      if(blend>=1)return canvasCloudMass(n,x-east,y-north);
+      const v=canvasCloudMass(n,x,y);
+      return blend>0?v+(canvasCloudMass(n,x-east,y-north)-v)*blend:v;
+    }
     const sin=Math.sin(yaw),cos=Math.cos(yaw),co=Math.cos(pitch),si=Math.sin(pitch);
     const light=interpolate(interpolate([46,57,79],[255,172,140],dusk),[248,250,255],day);
     for(let j=0,k=0;j<h;j++){
@@ -300,15 +312,15 @@ const Lookout=(()=>{
       const depth=102/(.17+u);
       for(let i=0;i<w;i++,k+=4){
         const x=(i*width/w-cx)/focal;
-        const l=Math.floor(depth*(sin*a+x*cos)+dz)&511,m=Math.floor(depth*(cos*a-x*sin)+dx)&511;
-        const p=l+(m<<9),v=n[p],mass=cut((v-gate)/42);
+        const l=depth*(sin*a+x*cos)+dz,m=depth*(cos*a-x*sin)+dx;
+        const v=drift(l,m),mass=cut((v-gate)/42);
         if(mass<=0)continue;
-        const shade=.91-.24*mass+clamp((v-n[(p+1027)&262143])*.008,-.15,.22);
+        const shade=.91-.24*mass+clamp((v-drift(l+3,m+2))*.008,-.15,.22);
         pixels[k]=light[0]*shade;pixels[k+1]=light[1]*shade;pixels[k+2]=light[2]*shade;
         pixels[k+3]=252*mass*cut(u*10)*cut(frac*7);
       }
     }
-    cloudSheet.putImageData(image,0,0);c.drawImage(cloudSheet.canvas,0,0,width,height);
+    cloudSheet.putImageData(cloudImage,0,0);c.drawImage(cloudSheet.canvas,0,0,width,height);
   }
   function background(day,dusk,sun){
     c.fillStyle='#030813';c.fillRect(0,0,width,height);

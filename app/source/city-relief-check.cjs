@@ -2,7 +2,7 @@
 // Exercise the real Terrarium upload and vertex-uniform path on a synthetic
 // non-planar height field. No WebGL context, worker or network required.
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=['street-props','city-mesh','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
+const source=['atmosphere','street-props','city-mesh','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
 {
   const {cityRiverCells,levelCityRivers}=Function(source+';return {cityRiverCells,levelCityRivers}')();
   const size=640,image=new Uint8Array(size*size*4);
@@ -209,7 +209,7 @@ let accept,discard,terrain,ranges,shadowRanges,viewLens;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
 const chunks=new Set(),neighbors=new Map(),diagonals=new Map(),banks=new Map();
-let activeProgram,kind;
+let activeProgram,kind,cloudFlow,cloudUnit;
 let chunk,waterTap,chunkAlpha,casterAlpha,focus,windowTop,shelter,foundation,aerial;
 function resource(){allocated++;return {}}
 function remove(){allocated--}
@@ -219,6 +219,7 @@ const gl=new Proxy({
   isContextLost:()=>false,getUniformLocation:(_,key)=>key,
   useProgram(p){activeProgram=p},
   uniform1i(key,v){
+    if(key==='vaporNoise')cloudUnit=v;
     if(key==='kind'){
       assert.equal(activeProgram,'districts');
       kind=v;
@@ -227,6 +228,7 @@ const gl=new Proxy({
   uniform1f:(key,v)=>{if(key==='shelter')shelter=v;if(key==='aerial')aerial=v;if(key==='insetScale')insetScale=v},
   uniform3f:(key,...v)=>{if(key==='focus')focus=v},
   uniform4f:(key,...v)=>{
+    if(key==='cloudFlow')cloudFlow=v;
     if(key==='chunk'){chunk=v[0]+'/'+v[1];chunks.add(chunk);chunkAlpha=v[3]}
     if(key==='tile')casterAlpha=v[3];
     if(key==='neighbors')neighbors.set(chunk,v);
@@ -260,7 +262,7 @@ function reference(u,v){
 }
 const options={districts:true,terrain:100,brightness:100,buildings:true,shading:true,
   lights:100,waves:80,glint:100,foam:60,waveTime:15,clouds:45};
-const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
+const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,tx:0,ty:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
   x:1.5,y:1.5,left:0,top:0,ox:1.5,oy:1.5,m:[1000,0,0,1000],span:1000}};
 const seeds=new Set(),catalogue={pending:false};
 const creation=vm.runInNewContext(source+'\ncreateDistricts',{
@@ -303,7 +305,7 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   location:{protocol:'https:'},CityCatalog:catalogue,cityReliefSource:()=>'current',
   Carto:{xy:(lat,lon)=>[lon,lat]},CityCoast:{ready:Promise.resolve()},
   createSkyline:()=>({sample:()=>null,dispose(){}}),
-  CityGeo:{frame:f=>f.D===0?pose.flight:f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20})},
+  CityGeo:{frame:f=>f.D===0?pose.flight:f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20,wind:10,direction:270})},
   dirty:false,requestAnimationFrame:()=>{},ease01:t=>{t=clamp(t,0,1);return t*t*(3-2*t)},RAD:Math.PI/180,clamp,
   cityStream:(_accept,_discard,heights,detail)=>({
     tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
@@ -582,6 +584,9 @@ async function test(){
   }
   now+=165;draw();assert(!covers());assert.equal(weather[3],.5);assert.equal(weather[0],.325);
   now+=165;draw();assert(covers());assert.equal(weather[3],1);assert.equal(weather[0],.2);
+  assert.equal(cloudUnit,12);
+  assert(cloudFlow.every(Number.isFinite));
+  assert(cloudFlow[2]>0&&Math.abs(cloudFlow[3])<1e-6,'west wind should carry clouds east');
   assert(draws.get('district-sky').has(triangle));
   // A missing tile behind a horizontal camera cannot contribute even
   // through the .32 tile feather. Turning around must reveal the world.

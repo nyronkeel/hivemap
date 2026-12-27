@@ -57,6 +57,7 @@ const sharedChartTiles=new Set([
 ]);
 const surfaceFiles=Object.freeze({
   "ice":"terrain/base/ice-gpu.png",
+  "pack":"terrain/base/pack.png",
   "moon":"terrain/base/moon-gpu.png",
   "lights":"terrain/base/lights.jpg",
   "land":"terrain/base/land.png",
@@ -280,7 +281,7 @@ async function loadSurfaceImages(small,webgl=true){
   }
   const cache=location.protocol==='file:'?null:surfaceBlobs;
   const width=small?2048:4096;
-  const images={},queue=['day','elevation','ice','lights','land','overview'];
+  const images={},queue=['day','elevation','ice','pack','lights','land','overview'];
   // Canvas never reads the height mask or the fine detail sampler.
   if(webgl)queue.push('realms','materials');
   // Lunar albedo needs a synchronous pixel read. Decode the large maps

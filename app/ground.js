@@ -240,14 +240,16 @@ const groundGLSL=`
     float land=max(1.-smoothstep(.34,.66,blue),max(cold,raised));
     // The annulus only weights the chart seam. Water within it remains
     // navigable, even when the underlying day mosaic shows bright ice.
-    float ice=beltWeight(shelfChart.z);
+    float ice=0.;
     vec3 waterBase=base;
-    if(ice>0.){
-      ShelfMask mask=shelfMask(shelfChart.xy,shelfChart.z,shelfPx);
-      land=mix(land,mask.dry,ice);
+    if(shelfChart.z>.845&&shelfChart.z<shelfEnd){
+      ShelfMask mask=shelfMask(shelfChart.xy,shelfPx);
+      ice=mask.dry;
+      land=ice+land*(1.-mask.shoal)*(1.-ice);
       cold=mix(cold,1.,ice);
-      waterBase=mix(base,mask.water,ice);
-      base=mix(base,vec3(.78,.89,.94),ice);
+      vec3 sea=length(xy)<=1.?shelfSea(base,shelfChart.z):base;
+      waterBase=mix(sea,mask.water,mask.shoal);
+      if(ice>0.)base=mix(base,shelfAlbedo(mask,shelfChart.xy,shelfPx,hill,0.),ice);
     }
     vec2 shore=vec2(0.);
     float r=length(xy);
@@ -388,6 +390,7 @@ const groundGLSL=`
         float sparkle=smoothstep(.22,.44,grain+.13*rock)*(1.-smoothstep(.002,.021,pixel));
         soil+=sand*vec3(1.,.945,.84)*facing*(film*(.24+.61*wet)+.15*sparkle*pow(spec,11.));
       }
+      if(ice>0.)soil=mix(soil,base*(.63+.52*max(0.,dot(light,hill)))+.28*(soil-vec3(.75,.82,.87)),ice);
       result=mix(result,soil,land);
     }
     result=mix(result,vec3(.87,.96,.98),surf.w);

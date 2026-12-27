@@ -2,6 +2,8 @@
 HiveI18n.localizeCountries(NATIONS);
 const $=q=>document.querySelector(q), all=q=>[...document.querySelectorAll(q)];
 const icons={
+  tour:'M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z M10 8l6 4-6 4z',
+  hide:'M3 3l18 18 M6 6.5A16 16 0 0 0 2 12s4 7 10 7a10 10 0 0 0 5-1.5 M9.5 5.4A9 9 0 0 1 12 5c6 0 10 7 10 7a18 18 0 0 1-2.5 3.2 M10 10a3 3 0 0 0 4 4',
   scope:'M3 11 17 3l4 8-15 5z M14 5l4 7 M3 14l-2 1 1 2 3-1 M12 15l-4 7 M12 15l4 7',
   hive:'M12 2 21 7v10l-9 5-9-5V7z M12 7l4.5 2.5v5L12 17l-4.5-2.5v-5z M12 2v5 M3 17l4.5-2.5 M21 17l-4.5-2.5',
   search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0M16 16l5 5',
@@ -268,7 +270,7 @@ function render(){
   streetFrame(v);
   // Near Earth, stop submitting the cavern and all neighbouring worlds.
   const hiveFade=o.outer&&o.hive?hiveVisibility(v):0;
-  const scene={...o,orbit:orbitalBodies(v,o,sky),solidBodies:gpu,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
+  const scene={...o,simTime:time,orbit:orbitalBodies(v,o,sky),solidBodies:gpu,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
   if(gpu)Lookout.prepare(scene,sky);
   scene.streetOnly=!!renderer.districts?.covers(v,scene,o.atlas?v.flight.scale:0);
   if(pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
@@ -388,14 +390,17 @@ function tick(t){
   // Loading follows wall time, even when the simulation clock is paused.
   if(!document.hidden&&!reduced&&t-lastHiveFrame>=32&&renderer.animateHive?.())dirty=true;
   const aiming=Lookout.adjusting?.();
-  if(document.hidden||(!playing&&!dirty&&!o.spin&&!cameraMoving()&&!aiming&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
-  // Do not queue expensive uploads behind an unfinished GPU frame.
-  if(renderer.busy?.(playbackDraw)){fenceBlocked=true;return nextTick()}
+  const touring=CameraTours.active();
+  if(document.hidden||(!playing&&!dirty&&!o.spin&&!touring&&!cameraMoving()&&!aiming&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
+  // A gesture can start while a clock frame is still in flight. Use
+  // the camera queue from the first input, including a tour or spin.
+  const moving=touring||cameraMoving()||aiming;
+  const interactive=moving||pointers.size>0&&moved||!!o.spin;
+  if(renderer.busy?.(playbackDraw&&!interactive)){fenceBlocked=true;return nextTick()}
   // Latch the first free RAF. Intentional waits between 5 or 30 Hz clock
   // updates are not GPU work and must not suppress detail recovery.
   if(!firstReady)firstReady=t;
   const dt=Math.min(1,(t-last)/1000);
-  const moving=cameraMoving()||aiming;
   const currents=o.waves>0&&o.waterTap&&elapsed-o.waterTap.at<2.8||gpu&&(o.waves>0&&cam.zoom>30||renderer.traffic?.()||
     o.outer&&o.hive&&o.waves>0&&cam.zoom<.84||
     o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
@@ -404,7 +409,6 @@ function tick(t){
   const rapid=Math.abs(speed)>=900&&cam.zoom<=5&&(o.sun||o.moon||o.shading);
   const rate=Math.min(rapid?(gpu?60:30):(gpu?30:16),Math.max(currents?30:5,Math.abs(speed)/15));
   const fps=(moving||pointers.size||dirty||o.spin)?60:rate;
-  const interactive=moving||pointers.size>0&&moved||!!o.spin;
   if(dt>=1/fps-.001||dirty||moving||!gpu&&activeDraw&&!interactive){
     const playback=gpu&&playing&&!interactive;
     if(activeDraw!==interactive||playbackDraw!==playback){
@@ -420,7 +424,13 @@ function tick(t){
       // resolution on release, even when the clock is paused.
       if(interactive||playback||!gpu){resolution();dirty=true}
     }
-    else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043)){
+    // At a stalled display cadence a free GPU queue supplies no evidence
+    // that shrinking the hive will help. Ignore those long RAF gaps for
+    // resolution feedback only. A single denied submission re-enables it.
+    else if(gpu&&o.outer&&o.hive&&cam.zoom<2.8&&!fenceBlocked&&firstReady-last>=50){
+      pacing.begin();
+    }else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043,
+      gpu&&o.outer&&o.hive&&cam.zoom<2.8?23:1000/30)){
       resolution();dirty=true;
     }else if(playback&&!seeking){
       const ms=firstReady-last,budget=Math.min(75,1000/Math.min(30,rate));
@@ -435,7 +445,8 @@ function tick(t){
     }
     if(o.spin&&!pointers.size)turn(goal.yaw+dt*o.spin,goal.tilt);
     if(aiming||Lookout.active())Lookout.step(dt);
-    if(moving||o.spin)advanceCamera(dt);
+    if(touring)CameraTours.step(dt);
+    else if(moving||o.spin)advanceCamera(dt);
     if(dirty||moving){
       if(refining&&!interactive){
         if(refining==='capture'){
@@ -622,6 +633,7 @@ function releasePointer(e){
 stage.onpointercancel=stage.onlostpointercapture=releasePointer;
 stage.onpointerup=e=>{
   if(!releasePointer(e)||!v||moved||e.button!==0)return;
+  if(document.body.classList.contains('clean-view')){CameraTours.stop();return}
   const {x,y}=point(e);
   if(Lookout.flat()){
     if(active){closePanel(false);return}
@@ -652,8 +664,19 @@ stage.ondblclick=e=>{
   if(!tiled()||performance.now()-lastWorldTap<450)return;
   closePanel(false);o.marker=false;manualZoom(2,e.clientX,e.clientY);
 };
+// A tap returns to the saved shot. For gestures hand control to the user
+// before computing the pinch anchor or the first pan delta.
+stage.addEventListener('pointerdown',()=>{
+  if(pointers.size&&CameraTours.active())CameraTours.stop(true);
+},true);
+stage.addEventListener('pointermove',e=>{
+  if(!CameraTours.active())return;
+  const old=pointers.get(e.pointerId);
+  if(old&&Math.hypot(e.clientX-old.x,e.clientY-old.y)>=3)CameraTours.stop(true);
+},true);
 stage.addEventListener('wheel',e=>{
   if(e.ctrlKey&&Math.abs(e.deltaY)>60)return;
+  if(CameraTours.active())CameraTours.stop(true);
   e.preventDefault();manualZoom(Math.exp(-clamp(e.deltaY,-240,240)*.0016),e.clientX,e.clientY);
 },{passive:false});
 let seeking=false,seekDay;
@@ -743,7 +766,7 @@ $('#photo').onclick=()=>{
   });
 };
 
-const captions={orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Island guide"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About Hive Map"),date:tr("Date and time"),speed:tr("Playback speed")};
+const captions={tours:tr("Camera tours"),orloj:tr("How the Orloj works"),countries:tr("Countries, cities and streets"),weather:tr("Clouds and wind"),belt:tr("Lands beyond the ice"),rare:tr("Island guide"),settings:tr("Settings"),layers:tr("Map layers"),celestial:tr("Sun and Moon"),dome:tr("Sky dome"),observer:tr("Observer"),help:tr("About Hive Map"),date:tr("Date and time"),speed:tr("Playback speed")};
 function checkbox(key,text){
   return '<label>'+text+'<input type="checkbox" role="switch" data-key="'+key+'" '+(o[key]?'checked':'')+'></label>';
 }
@@ -751,7 +774,7 @@ function sourceSettings(){
   const generated=window.surfaceSource==='generated';
   return '<label class="locale" for="surfaceSource">'+tr("Surface textures")+
     '<select id="surfaceSource" aria-describedby="surfaceHint">'+
-    '<option value="original"'+(generated?'':' selected')+'>'+tr("NASA and partners")+'</option>'+
+    '<option value="original"'+(generated?'':' selected')+'>'+tr("From open sources")+'</option>'+
     '<option value="generated"'+(generated?' selected':'')+'>'+tr("Hive Map · procedural")+'</option></select></label>'+
     '<p class="source" id="surfaceHint">'+tr("Changing textures reloads the map at this view")+'</p>'+
     (webSources?(gpu?checkbox('onlineCities',tr("Online city data")):'')+checkbox('onlineWeather',tr("Online forecasts"))+
@@ -840,8 +863,18 @@ function areaPanel(){
     return '<div class="areaRow"><span>'+label+'</span><b>'+a.toLocaleString(HiveI18n.language)+(" "+tr("km²")+"</b>"+"<i style=\"width:")+100*a/AREAS.AFR.geodetic+'%"></i></div>';
   }).join('');
 }
+function tourButton(id,symbol,title){
+  const seconds=CameraTours.duration(id);
+  return control('tour-'+id,icon(symbol)+'<span>'+title+'</span><small>'+
+    Math.floor(seconds/60)+':'+fmt(seconds%60)+'</small>'+icon('play'),'tour');
+}
 function panelContent(page){
   switch(page){
+    case 'tours':return control('hide-ui',icon('hide')+'<span>'+tr("Hide controls")+'</span><kbd>H</kbd>','tour')+
+      '<p>'+tr("Tap the map or press Esc to return")+'</p><h3>'+tr("Looping flights")+'</h3>'+
+      tourButton('hive','hive',tr("Worlds beyond the ice"))+
+      tourButton('sky','orbit',tr("Under the dome"))+
+      tourButton('earth','mountain',tr("Alps to Himalayas"));
     case 'countries':return cityInputs()+
       '<div id="results"></div>'+control('central',icon('map')+(" "+tr("Entire central map")),'chosen')+checkbox('borders',tr("Borders"))+checkbox('names',tr("Country names"))+
       (gpu?control('descent',icon('mountain')+(" "+tr("Descend to terrain"))):("<p>"+tr("Flight requires WebGL 2. You can still use the 2D view.")+"</p>"))+
@@ -914,7 +947,7 @@ function panelContent(page){
       ("<h3>"+tr("Hive")+"</h3>"+"<p>"+tr("Zoom out or choose Hive to see neighboring worlds. Select a cell to zoom in. Choose 3D view to return to the center. Adjust the glass height and transparency under Sky dome.")+"</p>")+
       ("<h3>"+tr("Controls")+"</h3>"+"<p>"+tr("Drag with one finger to pan. Pinch to zoom, twist two fingers to rotate, or slide both up or down to tilt")+"</p>"+"<p>"+tr("Drag with the left mouse button to pan. Drag with the right button or hold Shift while dragging to rotate and tilt. Zoom with the wheel or + and −. Use the arrow keys to turn and W, A, S and D to move. The magnifying glass opens the country list. The cloud opens weather controls")+"</p>")+
       ("<p>"+tr("Press G for Ground view or T for the telescope. Select a point on the central map to place the observer, or tap the outer ocean to toggle land names. Space starts or pauses time. R resets the view and Esc closes the panel.")+"</p>")+
-      ("<h3>"+tr("Sources")+"</h3>"+"<p>"+"<a href=\"https://artemjew.ru/antidelusion/flat-earth-dome-model/\" target=\"_blank\" rel=\"noopener\">"+tr("Dome model")+"</a>"+" · "+"<a href=\"https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App\" target=\"_blank\" rel=\"noopener\">"+"Walter Bislin"+"</a>"+"</p>")+
+      ("<h3>"+tr("Sources")+"</h3>"+"<p>"+"<a href=\"https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App\" target=\"_blank\" rel=\"noopener\">"+"Walter Bislin"+"</a>"+"</p>")+
       '<p><a href="https://www.geonames.org/" target="_blank" rel="noopener">GeoNames</a> (CC BY 4.0) · Natural Earth</p>'+
       ("<p>"+tr("Satellite data from NASA, GEBCO and VIIRS. Moon ·")+" "+"<a href=\"https://www.solarsystemscope.com/textures/\" target=\"_blank\" rel=\"noopener\">"+"Solar System Scope"+"</a>"+" (CC BY 4.0)."+"</p>");
   }
@@ -1023,6 +1056,9 @@ fields.onclick=e=>{
   const b=e.target.closest('button');if(!b)return;
   const cmd=b.dataset.do;
   if(!cmd||cityGo(cmd))return;
+  if(cmd==='hide-ui'||cmd.startsWith('tour-')){
+    CameraTours.start(cmd==='hide-ui'?null:cmd.slice(5));return;
+  }
   if(['look','globeSky','orloj'].includes(cmd)){
     Lookout.open({look:'ground',globeSky:'dome',orloj:'clock'}[cmd]);return;
   }
@@ -1098,9 +1134,25 @@ fields.onclick=e=>{
 };
 document.addEventListener('keydown',e=>{
   if(e.ctrlKey||e.altKey||e.metaKey||$('dialog[open]'))return;
+  const toggle=e.code==='KeyH'||e.key.toLowerCase()==='h';
+  const clean=document.body.classList.contains('clean-view');
+  if(clean&&(toggle||e.key==='Escape'||e.key==='Tab')){
+    e.preventDefault();
+    if(!e.repeat){CameraTours.stop();$('#tours').focus({preventScroll:true})}
+    return;
+  }
   if(e.key==='Escape'){if(active)closePanel();else if(Lookout.active())Lookout.exit();return}
   if(e.target.matches('input,select,textarea')||e.target.matches('button')&&[' ','Enter'].includes(e.key))return;
   if(Lookout.active()&&Lookout.key(e))return;
+  if(toggle&&!Lookout.active()&&ready){
+    e.preventDefault();
+    if(!e.repeat)CameraTours.start();
+    return;
+  }
+  if(clean){
+    if(/^(?:[gtпе]| )$/i.test(e.key)||e.code==='KeyR')CameraTours.stop();
+    else if(CameraTours.active()&&/^(?:Arrow(Left|Right|Up|Down)|[wasdцфыв+=-])$/i.test(e.key))CameraTours.stop(true);
+  }
   if(/^(?:Arrow(Left|Right|Up|Down)|[wasdцфыв])$/i.test(e.key))takeControl();
   switch(e.key){
     case 'g':case 'G':case 'п':Lookout.open('ground',!o.marker);break;
@@ -1148,6 +1200,7 @@ document.addEventListener('visibilitychange',()=>{
 });
 let startupId=0,lastLoss=-Infinity;
 function resetScene(retry){
+  CameraTours.stop();
   // The Three.js renderer and our native programs must share one live
   // context. A fresh canvas also works when the driver never restores it.
   ready=false;last=null;

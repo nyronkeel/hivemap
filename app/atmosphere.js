@@ -1,7 +1,55 @@
 'use strict';
+// The volume is small and periodic. Cut it along oblique planes, bend the
+// fronts with a coarser field, then sample the billows in a different frame.
+// Neither the forecast grid nor the volume axes define a tile on the map.
+const cloudDeckGLSL=`
+  vec4 advectedNoise(vec3 a,vec3 b,float blend){
+    vec4 first=textureLod(vaporNoise,blend>=1.?b:a,0.);
+    if(blend<=0.||blend>=1.)return first;
+    return mix(first,textureLod(vaporNoise,b,0.),blend);
+  }
+  vec3 cloudPlane(vec2 p){
+    return vec3(.823,-.531,.319)*p.x+vec3(.319,.797,.513)*p.y;
+  }
+  vec3 deckPattern(vec2 xy,vec2 stride,float blend,float detail){
+    vec3 p=cloudPlane(xy),stepWind=cloudPlane(stride);
+    vec3 region=p*1.83+vec3(.27,.63,.38);
+    vec4 wind=advectedNoise(region,region+1.83*stepWind,blend)-.5;
+    float streak=smoothstep(-.30,.32,wind.x);
+    vec3 axis=vec3(2.1,10.8,3.3);
+    vec3 front=p.zxy*axis+.45*wind.yxz+.089*wind.zwy;
+    vec4 bands=advectedNoise(front,front+stepWind.zxy*axis,blend)-.5;
+    float body=.33*wind.y+.11*wind.x+dot(bands.xyz,vec3(.53,.26,.12))*(.57+.56*streak);
+    vec2 eddies=wind.xy+.32*bands.xy;
+    if(detail>0.){
+      const float frequency=21.7;
+      vec3 roll=p.yzx*frequency+.27*bands.xyz+.103*bands.yzw+wind.zxy;
+      vec4 tufts=advectedNoise(roll,roll+frequency*stepWind.yzx,blend)-.5;
+      body+=detail*(1.34-.82*streak)*dot(tufts.xyz,vec3(.31,.17,.086));
+      eddies+=detail*.095*tufts.yx;
+    }
+    return vec3(body,eddies);
+  }
+  // Keep the ends of the coverage scale exact. Open wider breaks in
+  // scattered cloud while retaining solid, softly varying overcast.
+  float deckCover(float amount,float body){
+    float broken=4.*amount*(1.-amount);
+    return clamp(amount+broken*body*2.35,0.,1.);
+  }
+  float deckOpacity(float body){
+    return clamp(.65+body*1.72,.13,1.);
+  }
+  float distantDeck(vec2 p,float drift,float pixels){
+    float angle=6.2831853*drift;
+    vec2 offset=.18*vec2(sin(angle),cos(angle)-1.);
+    float body=deckPattern(p+offset,vec2(0.),0.,smoothstep(68.,380.,pixels)).x;
+    return smoothstep(-.038,.258,body);
+  }`;
+
 // Local implementation of weather-mask driven volume shading.
 // Cell-centred fields are shared with the observer and ground renderer.
 const weatherGLSL=`
+  ${cloudDeckGLSL}
   uniform sampler2D profileMap, windMap;
 
   uniform vec4 met;
@@ -22,21 +70,13 @@ const weatherGLSL=`
     if(blend<=0.||blend>=1.)return first;
     return mix(first,cover(b),blend);
   }
-  vec4 advectedNoise(vec3 a,vec3 b,float blend){
-    vec4 first=textureLod(vaporNoise,blend>=1.?b:a,0.);
-    if(blend<=0.||blend>=1.)return first;
-    return mix(first,textureLod(vaporNoise,b,0.),blend);
+  vec2 chartWind(vec2 radial,vec2 wind,float latitudeUV){
+    float c=cos(.5*PI*latitudeUV);
+    return (vec2(radial.y,-radial.x)*wind.x/max(c,.18)-radial*wind.y*c)*(.5*PI/20015115.);
   }
-  // In expanded ocean corridors distribute fine structure
-  // in isotropic world space to avoid long stripes along the parallel.
-  float oceanCloud(vec2 xy){
-    if(world.w<.5||dot(xy,xy)<.126)return 1.;
-    float stretch=smoothstep(.36,.63,length(xy));
-    if(stretch<.005)return 1.;
-    vec2 weather=xy+vec2(.012*air.x,.003*air.x);
-    float detail=fbm(weather*46.+fbm(weather*17.));
-    float field=smoothstep(.29,.71,detail*.65+.35*fbm(weather*147.));
-    return mix(1.,.095+.83*field,stretch);
+  vec3 localDeck(vec2 xy,vec2 flow,float age,float blend){
+    float detail=smoothstep(68.,380.,view.z*world.x);
+    return deckPattern(xy-flow*age,flow*2400.,blend,detail);
   }
   float scatter(float angle,float g){
     return (1.-g*g)/pow(max(.04,1.+g*g-2.*g*angle),1.5);
@@ -68,10 +108,16 @@ const weatherGLSL=`
     // Keep detail isotropic on the map, even in the outer latitudes.
     // Only the coverage mask is parameterised by geographic longitude.
     vec2 radial=vec2(sin((uv.x-.5)*TAU),cos((uv.x-.5)*TAU));
-    vec2 localWind=velocity.y*radial+velocity.x*2.*sin(uv.y*PI)*vec2(radial.y,-radial.x);
+    vec2 localWind=chartWind(radial,wind,uv.y);
     float age=t*2400.;
+    vec2 xy=inverseOrbit*(point+.52*slope);
+    vec3 deck=localDeck(xy,localWind,age,blend);
+    float body=deck.x;
+    vec2 towardSun=shift.x*vec2(radial.y,-radial.x)+shift.y*radial;
+    float lightSide=localDeck(inverseOrbit*point+towardSun*(.48*met.y/max(.24,alt)),localWind,age,blend).x;
+    shade=deckCover(shade,lightSide);
     if(steps<=1){
-      depth=1.56*observed*thickness;
+      depth=1.56*deckCover(observed,body)*thickness;
       skyLight=depth*(.83+.24*peak);
     }else{
       for(int i=0;i<steps;i++){
@@ -81,32 +127,31 @@ const weatherGLSL=`
         if(eye.x<.97)mask=mix(observed,advectedCover(st-d*t,st+d*(1.-t),blend),.86);
         vec3 h=(vec3(z)-vec3(.18,.49,.82))/vec3(.195,.29,.145);
         float weight=dot(profile,exp(-h*h)*vec3(2.85,2.1,3.55));
-        // Advect periodic noise without a discontinuity at the longitude seam.
+        // Correlated columns with sheared tops and fine turbulent edges.
         vec2 location=inverseOrbit*(point+z*slope);
-        vec2 flow=localWind;
-        float scale=12.;
-        vec3 q=vec3((location-flow*age)*scale,z*.051);
-        vec4 n=advectedNoise(q,q+vec3(flow*scale*2400.,0.),blend);
-        float loft=dot(n,vec4(.50,.29,.15,.06));
-        float erosion=(n.z-.5)*(.62-.34*z)+.17*(n.w-.5);
-        float density=mask*weight*clamp(1.+2.04*(loft-.50)-erosion,.02,1.6);
+        vec3 q=cloudPlane(location-localWind*age)*52.9+vec3(.052,-.066,.093)*z;
+        q+=vec3(deck.yz,deck.x)*.83;
+        vec4 n=advectedNoise(q,q+cloudPlane(localWind)*(52.9*2400.),blend)-.5;
+        float loft=dot(n,vec4(.51,.28,.14,.07));
+        float density=deckCover(mask,body+.42*loft)*weight*clamp(1.+1.3*loft,.29,1.56);
         float mass=1.71*density*thickness/float(steps);
-        float light=clamp(.78+.36*z+.45*(loft-.45)-.21*depth,.40,1.21);
+        float light=clamp(.78+.36*z+.54*loft-.21*depth,.40,1.21);
         skyLight+=mass*light;
         depth+=mass;
         if(depth>4.5)break;
       }
     }
-    amount*=oceanCloud(inverseOrbit*point);
-    float alpha=(1.-exp(-depth))*amount;
+    // Coverage measures covered area. Even a closed deck has thinner
+    // veils between its dense cores, particularly over the ocean corridors.
+    float alpha=(1.-exp(-depth))*amount*deckOpacity(body);
     float edge=pow(1.-eye.x,2.)*.15;
     vec3 sky=mix(vec3(.79,.88,1.),vec3(1.09,1.08,1.04),smoothstep(-.28,.6,alt));
     sky+=vec3(.28,.11,.015)*exp(-abs(alt)*7.)*sun.w+edge;
     float angle=clamp(alt*eye.x+eye.y*sqrt(max(0.,1.-alt*alt))*cos((uv.x-.5)*TAU-sun.x-eye.z),-1.,1.);
     float phase=.72*scatter(angle,.57)+.28*scatter(angle,-.23);
     float rim=.21*phase*exp(-depth*1.6);
-    vec3 light=sky*(skyLight/max(.001,depth)+rim);
-    return mix(ground*(1.-.33*shade*amount),light,alpha);
+    vec3 light=sky*(skyLight/max(.001,depth)+rim+clamp(.57*(body-lightSide),-.17,.18));
+    return mix(ground*(1.-.33*shade*amount*deckOpacity(lightSide)),light,alpha);
   }`;
 
 // Precompute four octaves in one short, repeating 3D texture.

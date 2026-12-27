@@ -28,6 +28,8 @@ The map uses the same controls at every zoom level.
 - **Touch** — Drag with one finger to pan. Pinch to zoom, twist two fingers to rotate, or slide both up or down to tilt.
 - **Mouse** — Drag with the left button to pan and scroll to zoom. Drag with the right button or hold **Shift** while dragging to rotate and tilt.
 - **Keyboard** — Use **W, A, S, D** to move, the arrow keys to rotate and tilt, and **+** and **−** to zoom. Press **Space** to play or pause time, **G** for ground view, **T** for the telescope and **R** to reset the camera.
+- **Camera tours** — Select the play icon beside the camera to loop through the hive, fly under the dome or visit the Alps and the Himalayas. Drag or zoom to take over the camera at its current position. Tap the map or press **Esc** to return to the previous view.
+- **Hide controls** — Press **H** or select **Hide controls** in Camera tours. Tap the map or press **H** again to show the controls.
 
 Tap or click the water while time is running to send ripples across the surface. The **Wave intensity** and **Wave crest foam** controls work in both editions. Close to the sea, Hive Map computes two scales of waves locally using a single inverse FFT. Rivers, distant water and the lightweight 2D view use simpler wave models.
 
@@ -35,7 +37,7 @@ Watch the surf spread across a beach, run up a cliff or break against the ice in
 
 To see a launch pass a passenger ship, append `#view=20,-38,-38.153,-12,12,79,2026-09-26T16:10Z` to the map URL, open it in a fresh tab and press **Play**.
 
-The interface starts in English. Choose a language in **Settings** or open a link below. The language selector saves your preference in the browser.
+Links without a supported `lang` parameter always open in English. Choosing a language in **Settings** adds or updates `lang` in the address bar. Bookmark or share that URL to keep the selected language.
 
 [English](https://hivemap.coderseed.win/?lang=en) · [Українська](https://hivemap.coderseed.win/?lang=uk) · [Русский](https://hivemap.coderseed.win/?lang=ru) · [Français](https://hivemap.coderseed.win/?lang=fr) · [Deutsch](https://hivemap.coderseed.win/?lang=de) · [Polski](https://hivemap.coderseed.win/?lang=pl) · [Español](https://hivemap.coderseed.win/?lang=es) · [Português](https://hivemap.coderseed.win/?lang=pt)
 
@@ -55,7 +57,7 @@ The standard view and `?sync=1` use the same synchronized renderer. If a browser
 
 ### Data sources and settings
 
-**Settings → Surface textures** switches between **NASA and partners** (default) and **Hive Map · procedural**. The map reloads at your camera position. Both sets use the same coastline mask and elevation. The web edition downloads only the selected surface as you move. The standalone file includes both sets and never contacts data providers.
+**Settings → Surface textures** switches between **From open sources** (default) and **Hive Map · procedural**. The map reloads at your camera position. Both sets use the same coastline mask and elevation. The web edition downloads only the selected surface as you move. The standalone file includes both sets and never contacts data providers.
 
 The web edition enables **Online city data** and **Online forecasts** by default. Turn either off in Settings. Preferences are stored in the browser when storage is available. The switches also appear in Map layers and Clouds and wind respectively.
 
@@ -242,6 +244,6 @@ The outer coastlines and place names draw on [The World Beyond the Ice Wall 3.0 
 
 Historical references include [Princeton University on Mercator](https://static-prod.lib.princeton.edu/visual_materials/maps/websites/northwest-passage/mercator), the Library of Congress on [Frisland](https://blogs.loc.gov/maps/2019/10/the-mysterious-island/) and [Hy-Brasil](https://blogs.loc.gov/maps/2020/06/hy-brasil-the-supernatural-island/), and the [Crocker Land expedition maps](https://collections.lib.uwm.edu/digital/collection/agsny/id/3988/).
 
-The dome concept draws on [Oleg Artemyev's demonstration](https://artemjew.ru/antidelusion/flat-earth-dome-model/) and [Walter Bislin's FE-Dome App](https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App).
+The dome concept draws on Oleg Artemyev's demonstration and [Walter Bislin's FE-Dome App](https://walter.bislins.ch/bloge/index.asp?page=Source+Code%3A+FE%2DDome+App).
 
 </details>

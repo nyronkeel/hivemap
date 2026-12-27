@@ -128,12 +128,11 @@ function createBasins(gl,main,shaders,prepared){
     layout(location=0) in vec2 position;
     layout(location=1) in vec2 origin;
     out vec2 world;
-    out float level;
     void main(){
       world=origin+position*(span/8.);
       vec2 st=coord(world);
       int id=int(textureLod(levels,vec3(st,.5),0.).r);
-      level=homes[id].z;
+      float level=homes[id].z;
       vec3 data=textureLod(bed,st,0.).rgb;
       float bowl=${Hive.slope}*clamp(dot(world,world)-2.,0.,80.);
       float z=basinZ(elevation(data.rg),data.b,level,bowl);
@@ -146,20 +145,60 @@ function createBasins(gl,main,shaders,prepared){
     ${waterGLSL}
     ${hiveSurfGLSL}
     ${terrainMaterials}
+    ${glacierMaterialGLSL}
     ${cellDayGLSL}
-    uniform sampler2D atlas,rock,mosaic,weather,centralCoast;
+    ${basinRelief}
+    uniform sampler2D atlas,rock,mosaic,centralCoast;
+    uniform highp sampler3D vaporNoise;
+    ${cloudDeckGLSL}
     uniform vec4 optics,detail;
     uniform float drift;
+    uniform bool travel;
     in vec2 world;
-    in float level;
     out vec4 color;
     float h(vec2 st){return elevation(textureLod(bed,st,0.).rg);}
+    int ownerAt(vec2 st){return int(textureLod(levels,vec3(st,.5),0.).r);}
+    float basinLift(vec2 p){return ${Hive.slope}*clamp(dot(p,p)-2.,0.,80.);}
+    // The light and receiver are in the same frame as the mesh. March
+    // towards the emitter, never beyond it, testing the actual lifted ridge.
+    float transmissionTo(vec3 d,vec2 p,float z,float level){
+      float run=length(d.xy);
+      if(run<.001||d.z>=run*2.)return 1.;
+      float shade=0.;
+      float stepSize=min(travel?.034:.018,run*.16);
+      vec3 stepRay=d*(stepSize/run);
+      for(int j=0;j<4;j++){
+        if(stepSize>=run||stepRay.z>.19||shade>=1.||(travel&&j>=2))break;
+        vec2 q=p+stepRay.xy;
+        vec3 wall=textureLod(bed,coord(q),0.).rgb;
+        float obstruction=basinZ(elevation(wall.rg),wall.b,level,basinLift(q))-z-stepRay.z;
+        shade=max(shade,smoothstep(.001,.006+.11*stepSize,obstruction));
+        stepRay*=2.1;
+        stepSize*=2.1;
+      }
+      return 1.-.88*shade;
+    }
+    vec2 zonalFlux(int zone,vec2 p,vec3 N,float z){
+      vec4 cap=homes[zone];
+      int i=zone*4;
+      vec4 a=lamps[i],b=lamps[i+1],m=lamps[i+2],n=lamps[i+3];
+      float lift=cap.z-z;
+      a.z+=lift;b.z+=lift;m.z+=lift;n.z+=lift;
+      // Only a source above this receiver's horizon needs ridge tracing.
+      float lens=skyLens(p,cap.xyw);
+      vec2 e=sunElevations(p,cap.xyw,lens,a,b);
+      vec2 visibility=vec2(1.);
+      if(e.x>-skyTwilight)visibility.x=transmissionTo(vec3(a.xy-p,a.z),p,z,cap.z);
+      if(e.y>-skyTwilight)visibility.y=transmissionTo(vec3(b.xy-p,b.z),p,z,cap.z);
+      return localFlux(p,N,cap.xyw,a,b,m,n,visibility,lens,e);
+    }
     void main(){
       vec2 p=world;
       float r=length(p);
       if(r<1.006||r>9.18)discard;
       vec2 uv=coord(p);
-      float lod=max(0.,log2(float(textureSize(atlas,0).x)/(18.6*frame.z))-.27);
+      float density=max(1.,frame.z*gl_FragCoord.w*eye.z);
+      float lod=max(0.,log2(float(textureSize(atlas,0).x)/(18.6*density))-.27);
       vec3 rgb=textureLod(atlas,uv,lod).rgb;
       if(frame.z>80.&&detail.w>0.){
         vec2 t=(detail.xy+p*detail.z)*detail.w;
@@ -169,22 +208,25 @@ function createBasins(gl,main,shaders,prepared){
       }
       vec3 data=textureLod(bed,uv,0.).rgb;
       float floorZ=elevation(data.rg);
-      int zone=int(textureLod(levels,vec3(uv,.5),0.).r),i=zone*4;
+      float ice=smoothstep(.04,.84,data.b);
+      int zone=ownerAt(uv),i=zone*4;
+      float level=homes[zone].z;
       vec3 N=vec3(0.,0.,1.);
-      vec4 s0=lamps[i],s1=lamps[i+1];
-      vec4 star=irradiance(s0,p,N)>=irradiance(s1,p,N)?s0:s1;
-      vec3 sun=star.w>0.&&localStrength>0.?normalize(vec3(star.xy-p,star.z)):normalize(vec3(-.65,-.48,1.));
-      float stepSize=max(.010,.73/frame.z);
+      float stepSize=max(.010,.73/density);
       vec2 dt=vec2(stepSize/(2.*span),0.);
-      float slopeShade=clamp((h(uv+sun.xy*.0047)-max(level,floorZ)-.048)*2.8,0.,.37);
       // Classify at the original 2048² resolution, not on the coarse
       // triangle grid. The same depth field still drives absorption.
-      bool frozen=level>0.&&homes[zone].w>.5&&data.b<.75;
+      bool frozen=level>0.&&homes[zone].w>0.&&data.b<.75;
       if(level>0. && floorZ<level){
         float depth=level-floorZ;
         float transmission=exp(-depth*15.);
         float glitter=textureLod(rock,vec2(p.x,p.y*2.6)+vec2(.0,drift),lod).r;
-        float glint=pow(max(.0,dot(eye.yx,p/r)*.5+.5),4.)*eye.w;
+        vec4 a=lamps[i],b=lamps[i+1];
+        vec2 weights=sunWeights(p,a,b,homes[zone].xyw);
+        vec3 sun=emitterDirection(a,p),other=emitterDirection(b,p);
+        vec3 reflection=vec3(eye.yx*eye.w,eye.z);
+        vec2 lobes=max(vec2(0.),vec2(dot(reflection,sun),dot(reflection,other)));
+        float glint=dot(weights,pow(lobes,vec2(8.)))*eye.w;
         vec3 shallows=mix(vec3(.009,.050,.117),vec3(.045,.48,.57),transmission);
         vec3 sea=mix(rgb,shallows,.31)+vec3(.23,.32,.37)*glint*optics.z*(.38+.9*glitter);
         sea+=vec3(.22,.26,.27)*smoothstep(.73,.98,glitter)*glint*optics.z;
@@ -192,24 +234,40 @@ function createBasins(gl,main,shaders,prepared){
         // Anchor fractured ice to the bathymetry. Resolve open leads on
         // the shelf and retain dark water between the offshore floes.
         float packIce=0.;
-        if(frozen){
-          float driftIce=textureLod(rock,p*.129,1.25).r;
-          float grain=textureLod(rock,p.yx*.53+.031*driftIce,1.).r;
+        if(frozen||depth<.095){
+          float driftIce=textureLod(rock,p*.129,max(1.25,log2(66./density))).r;
+          float grain=textureLod(rock,p.yx*.53+.031*driftIce,max(1.,log2(271./density))).r;
           float edge=driftIce+.46*grain+.18*transmission;
-          float width=clamp(2.4/frame.z,.034,.15);
-          packIce=smoothstep(.76-width,.76+width,edge)*smoothstep(.002,.011,depth);
-          vec3 floe=mix(vec3(.18,.38,.49),vec3(.69,.85,.92),smoothstep(.68,1.08,edge));
+          float width=clamp(2.4/density,.034,.15);
+          float reach=1.;
+          if(!frozen){
+            // Calved tongues and detached plates only beside an actual
+            // bank. Warp the sampling footprint in world space so the
+            // fronts remain stationary through a zoom or camera turn.
+            vec2 arm=vec2(1.,.84*(grain-.5))*(.029+.090*driftIce)/(2.*span);
+            vec2 side=vec2(-arm.y,arm.x);
+            vec2 banks=max(vec2(textureLod(bed,uv+arm,0.).b,textureLod(bed,uv-arm,0.).b),
+                           vec2(textureLod(bed,uv+side,0.).b,textureLod(bed,uv-side,0.).b));
+            reach=max(banks.x,banks.y)*(1.-smoothstep(.059,.095,depth));
+            edge+=.18*data.b-.045;
+          }
+          float slab=packSample(p*.246,density/.246);
+          float freeze=edge+.71*(slab-.61)-.62*(1.-reach);
+          packIce=smoothstep(.76-width,.76+width,freeze)*smoothstep(.002,.011,depth);
+          packIce*=smoothstep(.0,.32,reach)*smoothstep(.07,.31,slab);
+          vec3 floe=glacierMaterial(1.,0.,.0,grain,0.,slab);
           sea=mix(sea,floe,packIce);
         }
-        float density=frame.z*gl_FragCoord.w*eye.z;
-        if(density>18.&&swell.y>0.&&packIce<1.){
+        if((!travel||density>125.||waterTap.w>0.)&&density>18.&&swell.y>0.&&packIce<1.){
           float fetchFactor=.4+.6*smoothstep(.001,.043,depth);
           vec4 waves=waveField(p*4.3,density/4.3,fetchFactor);
           waves+=waterImpact(p,1./density);
           vec3 ray=-vec3(eye.yx*eye.w,eye.z);
-          sea+=waterLight(waves,ray,sun,transmission)*(.41*smoothstep(18.,52.,density)*(1.-packIce));
+          vec3 shine=weights.x*waterLight(waves,ray,sun,transmission);
+          if(weights.y>0.)shine+=weights.y*waterLight(waves,ray,other,transmission);
+          sea+=shine*(.41*smoothstep(18.,52.,density)*(1.-packIce));
         }
-        if(packIce<1.)sea=mix(seaDetail(sea,p*.29,frame.z*3.45,glint*optics.z,swell.x,swell.y),sea,packIce);
+        if(!travel&&packIce<1.)sea=mix(seaDetail(sea,p*.29,frame.z*3.45,glint*optics.z,swell.x,swell.y),sea,packIce);
         // Use the uncompressed seabed, including inlets between the ice
         // rings. Vary the width of the shoal with the local wave energy.
         if(depth<.026&&swell.w*swell.y>0.&&packIce<1.&&density>18.){
@@ -219,52 +277,71 @@ function createBasins(gl,main,shaders,prepared){
           float wash=hiveSurf(depth/surfDepth,p*5.7,grit,density*.05);
           sea=mix(sea,vec3(.78,.93,.97),wash*smoothstep(18.,58.,density)*(1.-packIce));
         }
-        sea*=1.-slopeShade*.68;
         rgb=sea;
       }else{
         float l=h(uv-dt),u=h(uv-dt.yx),b=h(uv+dt.yx),a=h(uv+dt);
-        float gain=mix(.26,.13,data.b)+data.b*.27*smoothstep(.094,.17,floorZ-level);
+        // Measure the crest from a continuous datum. A change of reservoir
+        // on the divide must not also switch the gradient of its ice.
+        float rise=floorZ-${Hive.slope}*clamp(dot(p,p)-2.,0.,80.);
+        float gain=mix(.26,.13+.27*smoothstep(.094,.17,rise),ice);
         N=normalize(vec3(vec2(l-a,u-b)*optics.w*gain,stepSize*2.));
-        float face=dot(N,sun);
         float cavity=clamp((.25*(a+b+l+u)-floorZ)*gain/stepSize,-.20,.48);
         if(frozen){
           float cracks=swatch(p*.81,7.,frame.z*1.235);
           float snow=clamp(.19+.56*N.z+.26*min(1.,(floorZ-level)*14.)-.64*cavity+cracks,.0,1.);
           vec3 rockFace=vec3(.16,.27,.39)+.26*rgb.g;
           rgb=mix(rockFace,vec3(.85,.935,.98),snow);
-        }else if(data.b<.99)rgb=landDetail(rgb,p*.167,frame.z*6.,.32*(1.-N.z),1.-N.z,optics.w);
-        if(data.b>.001){
-          float grain=textureLod(rock,p*.91,lod+1.6).r;
-          // Use the prefiltered glacier swatch instead of point-sampling
-          // the full-resolution polar texture tens of texels apart.
-          float fissures=swatch(p*.464,7.,frame.z*2.155);
-          float frost=clamp(.36+.51*fissures+.38*(grain-.4)+.32*N.z-.37*cavity,0.,1.);
-          vec3 glacier=mix(vec3(.11,.31,.43),vec3(.92,.965,.985),frost);
-          rgb=mix(rgb,glacier,.38*data.b);
-          rgb+=data.b*(vec3(.33,.31,.26)*fissures+vec3(.03,.045,.052)*N.z);
+        }else if(!travel&&ice<1.)rgb=landDetail(rgb,p*.167,frame.z*6.,.32*(1.-N.z),1.-N.z,optics.w);
+        if(ice>0.){
+          float grain=textureLod(rock,p*.91,max(0.,log2(466./density))).r;
+          float streak=swatch(p*.464,7.,density*2.155);
+          float flow=textureLod(rock,mat2(.088,.057,-.033,.15)*p,max(0.,log2(78./density))).r;
+          float field=.55*grain+.45*flow;
+          float slab=packSample(p*.246,density/.246);
+          vec3 glacier=glacierMaterial(N.z,cavity,smoothstep(.0,.22,rise),field,streak,slab);
+          rgb=mix(rgb,glacier,glacierFringe(ice,field,streak+.48*(slab-.6)));
         }
-        vec3 ambient=mix(vec3(.34,.46,.61),vec3(.57,.67,.77),N.z);
-        vec3 lit=ambient+vec3(.56,.48,.40)*mix(max(face,0.),.58*N.z,data.b);
-        rgb*=max(.35,1.-.44*cavity-slopeShade*.74)*lit;
+        rgb*=(.73+.27*N.z)*max(.48,1.-.44*cavity);
         rgb+=vec3(.07,.14,.18)*data.b*(1.-N.z);
       }
       if(r<1.82){
         vec4 shore=textureLod(centralCoast,.5+.25*p,0.);
         // The rock projects from under the neighbouring ice. Retain the
         // relief, snow lighting and fracture detail of the physical divide.
-        rgb=mix(rgb,shore.rgb,shore.a*(1.-smoothstep(.14,.96,data.b)));
+        rgb=mix(rgb,shore.rgb,shore.a*(1.-ice));
       }
-      vec2 t=vec2(.090*p.x-.038*p.y+.38+drift*.32,.49+.31*sin(.39*p.y+.174*p.x+.17*sin(1.8*p.x+.9*p.y)));
-      float cloud=textureLod(weather,t,clamp(log2(172./frame.z),.7,4.)).r;
-      rgb=mix(rgb,vec3(.88,.95,1.),cloud*optics.y*.38);
-      // Diffusion inside the narrow ice ridge hides the discontinuity of
-      // the integer territory index. Keep separate lighting on both shores.
-      float ridge=smoothstep(.22,.96,data.b);
-      float thin=1.-smoothstep(.094,.17,floorZ-level);
-      vec3 core=rgb*vec3(.48,.62,.75);
-      rgb=mix(rgb,core,localStrength*ridge*thin);
-      float shelter=1.-mix(.52,.96,thin)*ridge;
-      rgb=lightLand(rgb,p,N,s0,s1,lamps[i+2],lamps[i+3],localStrength*shelter);
+      if(optics.y>0.){
+        float cloud=distantDeck(p,drift,frame.z);
+        rgb=mix(rgb,vec3(.88,.95,1.),cloud*optics.y*.38);
+      }
+      if(localStrength>0.){
+        float z=basinZ(floorZ,data.b,level,basinLift(p));
+        vec2 flux=zonalFlux(zone,p,N,z);
+        if(ice>0.){
+          // Sample across the crest, including junctions of three caps.
+          // A common irradiance on the divide avoids a hard ownership seam.
+          // Interpolate on a fixed grid. Moving a four-tap cross with the
+          // fragment made light jump by 25% as each tap crossed a border.
+          const float cells=256.;
+          vec2 tile=uv*cells-.5,f=fract(tile);
+          vec2 corner=(floor(tile)+.5)/cells,offset=vec2(1./cells,0.);
+          int nearZone[4]=int[4](ownerAt(corner),ownerAt(corner+offset),
+                                 ownerAt(corner+offset.yx),ownerAt(corner+offset.xx));
+          vec4 blend=vec4(1.-f.x,f.x,1.-f.x,f.x)*vec4(1.-f.y,1.-f.y,f.y,f.y);
+          vec2 sharedFlux=vec2(0.),across=vec2(0.);
+          int last=-1;
+          for(int k=0;k<4;k++){
+            int next=nearZone[k];
+            if(next==zone)sharedFlux+=blend[k]*flux;
+            else{
+              if(next!=last){across=zonalFlux(next,p,N,z);last=next;}
+              sharedFlux+=blend[k]*across;
+            }
+          }
+          flux=mix(flux,sharedFlux,ice);
+        }
+        rgb=lightLand(rgb,flux);
+      }
       float alpha=smoothstep(1.006,1.048,r)*(1.-smoothstep(8.9,9.18,r));
       color=vec4(rgb*optics.x,alpha*frame.w);
     }`);
@@ -272,11 +349,11 @@ function createBasins(gl,main,shaders,prepared){
   const at=n=>gl.getUniformLocation(program,n),loc={};
   let light;
   shaders.afterLink(()=>{
-    light=cellDayBinding(gl,program);
+    light=cellDayBinding(gl,program,prepared);
     gl.useProgram(program);
-    for(const [name,unit] of Object.entries({bed:0,heightMap:1,levels:2,weather:3,centralCoast:7,mosaic:8,rock:14,atlas:15}))
+    for(const [name,unit] of Object.entries({bed:0,heightMap:1,levels:2,vaporNoise:12,centralCoast:7,mosaic:8,rock:14,atlas:15}))
       gl.uniform1i(at(name),unit);
-    for(const n of ['frame','eye','size','optics','detail','drift','swell','waterTap','lens'])loc[n]=at(n);
+    for(const n of ['frame','eye','size','optics','detail','drift','travel','swell','waterTap','lens'])loc[n]=at(n);
     gl.useProgram(main);
   });
   const grids=new Map(),offsets=new Float32Array(512);
@@ -305,6 +382,7 @@ function createBasins(gl,main,shaders,prepared){
     gl.bindTexture(gl.TEXTURE_2D,texture);
     gl.useProgram(program);
     light(neighbours);
+    gl.uniform1i(loc.travel,o.moving||o.playbackPreview?1:0);
     setWater(gl,loc.swell,o);
     setWaterTap(gl,loc.waterTap,o,'hive');
     gl.uniform4fv(loc.lens,L);
