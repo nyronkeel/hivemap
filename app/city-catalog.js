@@ -6,12 +6,19 @@ const CityCatalog=(()=>{
   const cells=new Uint32Array(64801),decoder=new TextDecoder();
   // The full index is only needed for a place search or a close approach.
   // An overview, a hive flight and a zoomed-out map use just city-packs.js.
-  let loading, pending=true;
+  let loading,pending=true,version,aliases,extra;
+  function unpack(data){
+    const compressed=Uint8Array.fromBase64?Uint8Array.fromBase64(data):Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+    return new Response(new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip')));
+  }
   async function decode(){
     if(!globalThis.cityData)await atlasScript('city-data.js');
-    const compressed=Uint8Array.fromBase64?Uint8Array.fromBase64(cityData):Uint8Array.from(atob(cityData),c=>c.charCodeAt(0));
+    // The gzip trailer contains both the checksum and uncompressed size.
+    // Never use row offsets belonging to a different edition of the pack.
+    version=globalThis.cityData.slice(-16);
+    const response=unpack(globalThis.cityData);
     globalThis.cityData=null;
-    const raw=await new Response(new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    const raw=await response.arrayBuffer();
     view=new DataView(raw);bytes=new Uint8Array(raw);
     const count=view.getUint32(0,true);
     rows=new Int32Array(raw,8,count*5);
@@ -22,6 +29,15 @@ const CityCatalog=(()=>{
       while(b<=key)cells[b++]=i;
     }
     cells.fill(count,b);
+  }
+  async function loadAliases(){
+    if(!globalThis.cityAliases)await atlasScript('city-aliases.js');
+    const data=globalThis.cityAliases;
+    globalThis.cityAliases=null;
+    if(data.version!==version)throw Error('Place index version mismatch');
+    const lines=(await unpack(data.data).text()).split('\n');
+    if(lines.length!==rows.length/5)throw Error('Unexpected alias count');
+    extra=lines;
   }
   function load(){
     return loading??=decode().catch(error=>{console.warn('Place index unavailable',error)}).finally(()=>{
@@ -66,21 +82,26 @@ const CityCatalog=(()=>{
     }
     return result.sort((a,b)=>a[0]-b[0]).slice(0,limit).map(a=>place(a[1]));
   }
-  // Both lookup paths fold and rank the same aliases. Retain the eight
-  // best matches as we scan, even for very common two-letter queries.
+  // Both lookup paths fold and rank the same aliases. Keep up to eight
+  // suggestions, plus any further exact matches.
   function fold(s){
-    return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f\s.\-]/g,'');
+    return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f\s.'’ʼ-]/g,'');
   }
-  function matches(q){
+  function expand(label,line){
+    return line?label+'|'+line:label;
+  }
+  function matches(q,cc){
     const hits=[],prefix='|'+q,exact=prefix+'|';
     function add(id,label,pop){
-      if(!label.includes(q))return;
+      if(cc&&!label.startsWith(cc)||!label.includes(q))return;
       const rank=label.endsWith(prefix)||label.includes(exact)?2:label.includes(prefix)?1:0;
+      if(q.length<2&&rank!==2)return;
       let i=0;
       while(i<hits.length&&(hits[i].rank>rank||hits[i].rank===rank&&hits[i].pop>=pop))i++;
-      if(i<8){
+      // Do not hide smaller namesakes beyond the suggestions limit.
+      if(i<8||rank===2){
         hits.splice(i,0,{id,pop,rank});
-        if(hits.length>8)hits.pop();
+        if(hits.length>8&&hits.at(-1).rank!==2)hits.pop();
       }
     }
     return {add,ids:()=>hits.map(h=>h.id)};
@@ -90,67 +111,84 @@ const CityCatalog=(()=>{
     let names,pop;
     onmessage=({data})=>{
       if(data.names){
-        names=new TextDecoder().decode(data.names).trimEnd().split('\n').map(s=>'|'+fold(s.slice(2)));
+        names=new TextDecoder().decode(data.names).trimEnd().split('\n').map((s,i)=>
+          s.slice(0,2)+'|'+fold(expand(s.slice(2),data.extra?.[i])));
         pop=data.pop;return;
       }
-      const hits=matches(data.q);
+      const hits=matches(data.q,data.cc);
       for(let i=0;i<names.length;i++)hits.add(i,names[i],pop[i]);
       postMessage({id:data.id,ids:hits.ids()});
     };
   }
-  let currentQuery;
+  function rowLabel(i){
+    const at=i*5+3;
+    const end=at+5<rows.length?textStart+rows[at+5]:ringsStart;
+    return decoder.decode(bytes.subarray(textStart+rows[at],end-1));
+  }
+  let currentQuery,currentCountry;
   function deliver({id,ids}){
     if(id!==request||!reply)return;
     const callback=reply;
     reply=null;
-    callback(ids.map(place));
+    callback(ids.map(i=>{
+      const p=place(i);
+      const label=expand(rowLabel(i).slice(2),extra[i]);
+      const exact=label.split('|').find(s=>fold(s)===currentQuery);
+      p.exact=!!exact;
+      if(exact&&/[а-яіїєґ]/.test(currentQuery))p.name=exact;
+      return p;
+    }));
   }
   // Restricted browsers can block worker creation. Scan in short chunks
   // only on that path, and abandon a stale query at the next yield.
-  async function localSearch(q,id){
-    const hits=matches(q),max=rows.length/5;
+  async function localSearch(q,id,cc){
+    const hits=matches(q,cc),max=rows.length/5;
     for(let i=0;i<max&&request===id;i++){
-      const end=i+1===max?ringsStart:textStart+rows[i*5+8];
-      const label=decoder.decode(bytes.subarray(textStart+rows[i*5+3]+2,end-1));
-      hits.add(i,'|'+fold(label),rows[i*5+2]);
+      const label=rowLabel(i);
+      hits.add(i,label.slice(0,2)+'|'+fold(expand(label.slice(2),extra?.[i])),rows[i*5+2]);
       if(i%4096===4095)await new Promise(r=>setTimeout(r,0));
     }
     deliver({id,ids:hits.ids()});
   }
-  function search(q,callback){
+  function search(q,callback,cc){
     request++;reply=null;
     const key=fold(q);
-    if(key.length<2)return;
+    if(!key||key.includes('|'))return;
     if(pending){
       const id=request;
-      return load().then(()=>{if(request===id)return search(q,callback)});
+      return load().then(()=>{if(request===id)return search(q,callback,cc)});
     }
     if(!rows){callback([]);return}
-    currentQuery=key;reply=callback;
-    if(worker===false)return localSearch(key,request);
+    if(!extra){
+      const id=request;
+      aliases??=loadAliases().catch(error=>{extra=[];console.warn('Additional place names unavailable',error)});
+      return aliases.then(()=>{if(request===id)return search(q,callback,cc)});
+    }
+    currentQuery=key;currentCountry=cc;reply=callback;
+    if(worker===false)return localSearch(key,request,cc);
     if(!worker){
       let url;
       try{
-        const src=[fold,matches,'('+searchTask+')()'].join('\n');
+        const src=[fold,expand,matches,'('+searchTask+')()'].join('\n');
         url=URL.createObjectURL(new Blob([src],{type:'text/javascript'}));
         worker=new Worker(url);
       }catch{worker=false}
       finally{if(url)URL.revokeObjectURL(url)}
-      if(!worker)return localSearch(key,request);
+      if(!worker)return localSearch(key,request,cc);
       const names=bytes.slice(textStart,ringsStart),pop=new Uint32Array(rows.length/5);
       for(let i=0;i<pop.length;i++)pop[i]=rows[i*5+2];
       worker.onerror=()=>{
         if(!worker)return;
         worker.terminate();worker=false;
-        if(reply)localSearch(currentQuery,request);
+        if(reply)localSearch(currentQuery,request,currentCountry);
       };
       worker.onmessage=({data})=>{if(worker)deliver(data)};
-      worker.postMessage({names,pop},[names.buffer,pop.buffer]);
+      worker.postMessage({names,pop,extra},[names.buffer,pop.buffer]);
     }
-    worker.postMessage({id:request,q:key});
+    worker.postMessage({id:request,q:key,cc});
   }
   function dry(lat,lon){
     return (CityCoast.shore(lat,lon)??1)>=.56;
   }
-  return {get ready(){return load()},get pending(){return pending},near,search,dry};
+  return {get ready(){return load()},get pending(){return pending},near,search,dry,fold};
 })();

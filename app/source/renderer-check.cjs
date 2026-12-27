@@ -122,8 +122,7 @@ async function check(browser,mode){
       if(url.origin!==origin||!file.startsWith(root+path.sep))return route.abort();
       return route.fulfill({path:file}).then(()=>{if(url.pathname==='/terrain/ledge.jpg')rock=true},()=>route.abort());
     });
-    // Compare the shared atmosphere with the single-pass path on GPUs
-    // without renderable float textures, using identical sampled poses.
+    // Compare float and packed atmosphere targets at identical poses.
     if(mode==='sync')await page.addInitScript(()=>{
       const prototype=WebGL2RenderingContext.prototype,get=prototype.getExtension;
       prototype.getExtension=function(name){
@@ -231,10 +230,13 @@ async function check(browser,mode){
           pass.onBeforeRender=function(...args){traces++;return saved.apply(this,args)};
           try{render()}finally{pass.onBeforeRender=saved}
         }
-        return {available,shared,traces,bytes:renderer.groundStats().airBytes};
+        const bytes=renderer.groundStats().airBytes;
+        const minimum=Math.ceil(gl.drawingBufferWidth/64)*Math.ceil(gl.drawingBufferHeight/64)*4096;
+        return {available,shared,traces,bytes,minimum};
       });
       assert.equal(air.traces,Number(air.shared),mode+' unexpected terrain trace count');
-      assert.equal(air.bytes>0,air.available,mode+' unexpected atmosphere path');
+      const bpp=air.shared?16:air.available?12:8;
+      assert(air.bytes>=air.minimum*bpp&&air.bytes%(4096*bpp)===0,mode+' unexpected atmosphere path');
       assert(difference(mountains,home)>5,mode+' missing mountain detail');
       await page.evaluate(()=>{
         const [tx,ty]=Carto.xy(46.42,30.758);

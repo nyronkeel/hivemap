@@ -143,6 +143,29 @@ for(const n of [1,6,7,8,24,64,128]){
 // A paused Canvas hive must redraw at full DPR on the very next frame
 // after either a touch gesture or a keyboard camera step ends.
 const app=read('app');
+// A tap stays one step. A held key advances for the entire press, even if
+// the release is the first opportunity to update after a slow GPU frame.
+{
+  const keyboard=Function(`
+    const listeners={},heldKeys=new Map(),goal={yaw:0},idle=()=>false;
+    const document={body:{classList:{contains:idle}},addEventListener:(k,fn)=>listeners[k]=fn};
+    const window=document,$=idle,Lookout={active:idle},takeControl=idle,turn=yaw=>goal.yaw=yaw;
+    ${app.slice(app.indexOf('function motionKey('),app.indexOf('for(const button of all('))}
+    return {goal,repeatMotion,...listeners};
+  `)();
+  const key=(timeStamp,repeat=false)=>({timeStamp,repeat,key:'ArrowRight',target:{matches:()=>false},preventDefault(){}});
+  keyboard.keydown(key(50));keyboard.keyup(key(120));
+  assert.equal(keyboard.goal.yaw,6);
+  for(const interval of [16,250,2000]){
+    keyboard.goal.yaw=0;keyboard.keydown(key(100));keyboard.keydown(key(480,true));
+    for(let i=100+interval;i<1340;i+=interval)keyboard.repeatMotion(i);
+    keyboard.keyup(key(1340));keyboard.repeatMotion(2340);
+    assert(Math.abs(keyboard.goal.yaw-114)<1e-8);
+  }
+  keyboard.keydown(key(3000));keyboard.blur();
+  const bearing=keyboard.goal.yaw;
+  keyboard.repeatMotion(5000);assert.equal(keyboard.goal.yaw,bearing);
+}
 const canvasLoop=Function('framePacer','detailFade',[
   app.slice(app.indexOf('let tickFrame='),app.indexOf('let layout;')),
   app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
@@ -152,7 +175,7 @@ const canvasLoop=Function('framePacer','detailFade',[
   const idle=()=>false,document={body:{classList:{toggle:idle}}},Telescope={active:idle},Lookout=Telescope,CameraTours={active:idle};
   const requestAnimationFrame=idle,clock=idle,frames=[];
   let last=0,dirty=false,moved=false,motion=false;
-  const cameraMoving=()=>motion,advanceCamera=()=>{motion=false};
+  const cameraMoving=()=>motion,followCamera=()=>{motion=false};
   function render(){frames.push([earth.width,earth.height]);dirty=false}
   resolution();
   return {frames,tick,pointers,cam,renderer,drag(){moved=dirty=true},step(){motion=true}};
@@ -249,16 +272,20 @@ const createLoop=Function('framePacer','detailFade',[
   const gpu=true,ready=true,reduced=true,innerWidth=3840,innerHeight=2160;
   const dpr=Math.sqrt(2950000/(innerWidth*innerHeight)),cam={zoom:1},earth={},pointers=new Set();
   const o={quality:1,wind:100},idle=()=>false,document={body:{classList:{toggle:idle}}};
-  const Telescope={active:idle},Lookout=Telescope,CameraTours={active:idle},clock=idle,requestAnimationFrame=idle;
-  const seeking=false,realtime=false,moved=false,advanceCamera=idle;
+  const Telescope={active:idle},Lookout=Telescope,clock=idle,requestAnimationFrame=idle;
+  let touring=false,seconds=0,frames=0;
+  const followCamera=dt=>{seconds+=dt},CameraTours={active:()=>touring,step:followCamera};
+  const seeking=false,realtime=false,moved=false;
   let playing=true,speed=7200,time=0,elapsed=0,mistClock=0,last=0,dirty=true;
   let blocked=false,move=true,timer;
   const cameraMoving=()=>move,renderer={busy:()=>blocked};
   let motionTiles;
-  const setTime=t=>{time=t;dirty=true},render=()=>{motionTiles=motionAtlas();dirty=false};
+  const setTime=t=>{time=t;dirty=true},render=()=>{frames++;motionTiles=motionAtlas();dirty=false};
   const setTimeout=cb=>timer=cb,clearTimeout=()=>{timer=null};
   return {
     step(t,busy=false){blocked=busy;tick(t)},
+    tour(){touring=true},
+    sample:()=>({seconds,frames,time}),
     hive(){o.outer=o.hive=true},
     drag(){move=dirty=true},release(){move=false;dirty=true},slow(){speed=1},pause(){playing=false;dirty=true},
     get pixels(){return earth.width*earth.height},get preview(){return o.playbackPreview},
@@ -267,6 +294,17 @@ const createLoop=Function('framePacer','detailFade',[
   };
   `
 ].join('\n'));
+for(const tour of [true,false]){
+  const map=createLoop(framePacer,detailFade);
+  if(tour)map.tour();
+  map.step(100);
+  for(let i=1;i<35;i++)map.step(100+i*50,true);
+  assert.deepEqual(map.sample(),{seconds:0,frames:1,time:0});
+  map.step(1850);
+  assert.deepEqual(map.sample(),{seconds:1.75,frames:2,time:1.75*7200000});
+  map.step(1900);
+  assert.deepEqual(map.sample(),{seconds:1.8,frames:3,time:1.8*7200000});
+}
 {
   const scene=createLoop(framePacer,detailFade);
   scene.hive();scene.step(10);

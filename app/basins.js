@@ -311,8 +311,10 @@ function createBasins(gl,main,shaders,prepared){
         rgb=mix(rgb,shore.rgb,shore.a*(1.-ice));
       }
       if(optics.y>0.){
-        float cloud=distantDeck(p,drift,frame.z);
-        rgb=mix(rgb,vec3(.88,.95,1.),cloud*optics.y*.38);
+        vec2 weights=sunWeights(p,lamps[i],lamps[i+1],homes[zone].xyw);
+        vec3 lamp=weights.x*emitterDirection(lamps[i],p)+weights.y*emitterDirection(lamps[i+1],p);
+        vec2 slope=eye.yx*eye.w/max(.18,eye.z);
+        rgb=remoteBanks(rgb,p,slope,lamp,drift,frame.z,min(1.,optics.y*1.16));
       }
       if(localStrength>0.){
         float z=basinZ(floorZ,data.b,level,basinLift(p));

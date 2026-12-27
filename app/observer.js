@@ -121,7 +121,7 @@ const Lookout=(()=>{
         if(to&&Math.hypot(goal.tx-cam.tx,goal.ty-cam.ty)*2e7>150){
           adjusting=true;return;
         }
-        const t=ease01((returning.elapsed+=Math.min(.1,dt))/.58);
+        const t=ease01((returning.elapsed+=dt)/.58);
         const field=to?.field??2*Math.atan(innerWidth/(1.9*innerHeight))/RAD;
         streetLens.pitch=from.pitch+((to?.pitch??-4)-from.pitch)*t;
         streetLens.height=from.height+((to?.height??1.8)-from.height)*t;
@@ -158,7 +158,7 @@ const Lookout=(()=>{
     // Let small sky corrections settle as quickly as the street camera,
     // retaining a longer easing interval for a large telescope slew.
     const change=Math.max(Math.abs(streetLens.pitch-elevation)/45,Math.abs(Math.log(streetLens.field/field)));
-    const t=reduced?1:1-Math.exp(-Math.min(dt,.13)*(19-7*ease01(change)));
+    const t=reduced?1:1-Math.exp(-dt*(19-7*ease01(change)));
     const ease=(a,b)=>{
       if(reduced||Math.abs(a-b)<.0001)return b;
       adjusting=true;
@@ -174,7 +174,7 @@ const Lookout=(()=>{
     if(scope&&!scope.free)clearSight();
     const height=scope?scope.clearance:modeName==='clock'?hall.height:1.8;
     if(scope&&!reduced&&Math.abs(lens.height-height)>.01){
-      lens.height+=(height-lens.height)*(1-Math.exp(-Math.min(dt,.1)*6));
+      lens.height+=(height-lens.height)*(1-Math.exp(-dt*6));
       adjusting=true;
     }else lens.height=ease(lens.height,height);
     if(scope)scope.tracking=!scope.free&&acquired()&&cam.zoom===maxZoom();
@@ -226,7 +226,12 @@ const Lookout=(()=>{
     return true;
   }
   const seaVisible=()=>modeName==='ground'&&Horizon.seaVisible()&&o.waves>0;
-  const refresh=()=>{dirtyView=dirty=true};
+  // Let the first drag use the current camera interval. Waiting until
+  // step() noticed the new aim used to cost an extra displayed frame.
+  const refresh=()=>{
+    dirtyView=dirty=true;
+    if(shared())adjusting=true;
+  };
   const text=(id,value)=>{const a=$(id);if(a.textContent!==value)a.textContent=value};
   const pressed=(id,b)=>$(id).setAttribute('aria-pressed',String(b));
   const label=b=>b.p.name||'HIP '+b.p.hip;

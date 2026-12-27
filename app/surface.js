@@ -135,11 +135,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   // Query hardware limits before submitting any long-running shader jobs.
   const regionSize=basinRegionSize(gl);
   const linearGrid=!compact&&!!gl.getExtension('OES_texture_float_linear');
-  let splitAir=!compact&&!!gl.getExtension('EXT_color_buffer_float');
+  const floatAir=!compact&&!!gl.getExtension('EXT_color_buffer_float');
+  let splitAir=!compact;
   // Reserve a separate hit texture only when the hardware has a spare
   // sampler above the 16 used by terrain. Keep the integrated path on
   // low-memory devices, during context recovery and on smaller GPUs.
-  const sharedMarch=splitAir&&navigator.deviceMemory>4&&gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)>16;
+  const sharedMarch=floatAir&&navigator.deviceMemory>4&&gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)>16;
   // Query this before the first link. A late capability check can stall
   // even a driver with KHR_parallel_shader_compile.
   gl.getExtension('WEBGL_multi_draw');
@@ -260,11 +261,18 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     uniform float homeStrength;
     #endif
     layout(location=0) out vec4 color;
-    #ifdef AIR_SOURCE
+    #if defined(AIR_SOURCE) && defined(PACKED_AIR)
+      layout(location=1) out highp uint hitDistance;
+    #elif defined(AIR_SOURCE)
       layout(location=1) out float hitDistance;
     #endif
     #ifdef AIR_RESOLVE
-      uniform highp sampler2D rawColor,rawDistance;
+      uniform highp sampler2D rawColor;
+      #ifdef PACKED_AIR
+        uniform highp usampler2D rawDistance;
+      #else
+        uniform highp sampler2D rawDistance;
+      #endif
     #endif
     const float PI=3.14159265, TAU=6.28318531;
     float sat(float x){return clamp(x,0.,1.);}
@@ -272,10 +280,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     // slices avoid a visible 32-cell repeat on either world axis.
     uniform highp sampler3D vaporNoise;
     float noise(vec2 p) {
-      return textureLod(vaporNoise,vec3(p,dot(p,vec2(.31,-.27))+.37)/32.,0.).a;
+      return textureLod(vaporNoise,vec3(p,dot(p,vec2(.31,-.27))+.37)/32.,1.).a;
     }
     float fbm(vec2 p){
-      vec4 value=textureLod(vaporNoise,vec3(p,dot(p,vec2(-.21,.38))+.73)*.25,0.);
+      vec4 value=textureLod(vaporNoise,vec3(p,dot(p,vec2(-.21,.38))+.73)*.25,1.);
       return dot(value,vec4(.52,.27,.14,.07));
     }
     #if !defined(AIR_RESOLVE) && !defined(SURVEY_PASS)
@@ -820,10 +828,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       #endif
         if(waterTap.w>0.&&dry<1.)
           col+=impactLight(physical,footprint*world.x)*(1.-dry);
-        float cover=outerClouds(p)*material.x*mix(.82,.40,apron);
-        float cyclone=vortex(p);
-        cover=max(cover,cyclone*smoothstep(.0,.24,material.x));
-        col=mix(col,vec3(.83,.91,.99),cover*(1.-frustum.z));
+        if(frustum.z<1.&&material.x>0.){
+          vec2 slope=vec2(sin(eye.z),cos(eye.z))*eye.y/max(.18,eye.x);
+          col=remoteBanks(col,p,slope,vec3(-.65,-.45,.61),air.x,view.z,material.x*(1.-frustum.z));
+          float cyclone=vortex(p)*smoothstep(.0,.24,material.x);
+          col=mix(col,vec3(.83,.91,.99),cyclone*(1.-frustum.z));
+        }
       }
       if(outer){
         col*=mix(light,clamp(.86+.13*p.x-.08*p.y,.62,1.12),apron*(1.-homeStrength))*material.z;
@@ -848,7 +858,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       col*=light*material.z;
       float horizon=1.-smoothstep(-s*1.55-.08,-s*.55,q.y);
       float fog=smoothstep(1.13,1.205,r+.028*world.y+.035*(f-.5)+.055*(.5-detail));
-      float vapor=textureLod(vaporNoise,vec3(.24+p.x*.48+air.x*.05,.44+p.y*.63,.17),0.).r;
+      float vapor=textureLod(vaporNoise,vec3(.24+p.x*.48+air.x*.05,.44+p.y*.63,.17),1.).r;
       float fogLight=sat(.27+.66*f+.3*vapor);
       vec3 vaporColor=mix(vec3(.015,.048,.095),vec3(.125,.24,.346),fogLight);
       vaporColor+=vec3(.14,.22,.266)*horizon;
@@ -1108,10 +1118,17 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       color=vec4(traceHeight(origin,direction,max(.065,camera.w*9.)));
       #elif defined(AIR_RESOLVE)
       ivec2 pixel=ivec2(gl_FragCoord.xy);
-      float rayT=texelFetch(rawDistance,pixel,0).r;
       vec4 source=texelFetch(rawColor,pixel,0);
+      #ifdef PACKED_AIR
+      highp uint encoded=texelFetch(rawDistance,pixel,0).r;
+      if(encoded==0xffffffffu)discard;
+      bool sky=(encoded&0x80000000u)!=0u;
+      float rayT=uintBitsToFloat(encoded&0x7fffffffu);
+      #else
+      float rayT=texelFetch(rawDistance,pixel,0).r;
       if(source.a< -1.)discard;
       bool sky=source.a<0.;
+      #endif
       if(sky)source.a=eye.w;
       if(eye.w>0.)source.rgb=aerial(source.rgb,origin,direction,rayT,material.x,sky);
       color=source;
@@ -1158,7 +1175,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       #ifdef AIR_SOURCE
       // Mark skipped rays explicitly. Both passes cover the same scissor,
       // so no previous colour or depth can leak through after a resize.
+      #ifdef PACKED_AIR
+      if(fade<.001){color=vec4(0.);hitDistance=0xffffffffu;return;}
+      #else
       if(fade<.001){color=vec4(0.,0.,0.,-2.);hitDistance=0.;return;}
+      #endif
       #else
       if(fade<.001)discard;
       #endif
@@ -1223,7 +1244,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
           }
         #endif
       }
-      #ifdef AIR_SOURCE
+      #if defined(AIR_SOURCE) && defined(PACKED_AIR)
+      // Ray distances are nonnegative. Preserve every mantissa bit and
+      // use the spare sign bit for sky, leaving RGBA8 for the surface.
+      hitDistance=floatBitsToUint(abs(rayT))|(sky?0x80000000u:0u);
+      #elif defined(AIR_SOURCE)
       hitDistance=rayT;
       #else
       if(eye.w>0.)result=aerial(result,origin,direction,rayT,material.x,sky);
@@ -1252,6 +1277,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         name==='ground'?'GROUND_PASS':name==='flight'||name==='inland'?'TRANSIT_PASS':'',
         name==='inland'?'INNER_FLIGHT':'',
         name==='resolve'?'AIR_RESOLVE':split?'AIR_SOURCE':'',
+        !floatAir&&(split||name==='resolve')?'PACKED_AIR':'',
         name==='march'?'WRITE_MARCH':march?'READ_MARCH':''].filter(Boolean);
     job.shader(gl.FRAGMENT_SHADER,variant(flags.join('\n#define ')));
     return job.program;
@@ -1300,7 +1326,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     }
     finally{gl.useProgram(program)}
   }
-  const buffer=airTarget(gl,sharedMarch);
+  const buffer=airTarget(gl,sharedMarch,floatAir);
   draw.compact=compact;
   let cavern,basins,mist,ocean,neighbours,linked;
   const skyPoints=createSkyPoints(gl,program,shaders);
@@ -1597,8 +1623,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   channel(11,'windMap',720,361,gl.RGBA,gl.RGBA8,null);
   gl.activeTexture(gl.TEXTURE12);
   gl.bindTexture(gl.TEXTURE_3D,gl.createTexture());
-  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-  gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,32,32,32,0,gl.RGBA,gl.UNSIGNED_BYTE,noiseField);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAX_LEVEL,1);
+  const split=4*64**3;
+  gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,64,64,64,0,gl.RGBA,gl.UNSIGNED_BYTE,noiseField.subarray(0,split));
+  gl.texImage3D(gl.TEXTURE_3D,1,gl.RGBA8,32,32,32,0,gl.RGBA,gl.UNSIGNED_BYTE,noiseField.subarray(split));
   gl.uniform1i(uniform('vaporNoise'),12);
   channel(14,'ridgeMap',512,512,gl.RGBA,gl.RGBA8,packRims(polarRelief.texture(makeRidges(),offsets,shelfField())));
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
@@ -1769,7 +1798,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     const fast=transitPass&&o.lowMotion;
     // At country scale, avoid enabling full cloud self-shadow and a
     // high-DPI terrain pass in the same frame on small devices.
-    const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):1;
+    const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):0;
     const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
     const lens=v.flight.scale;
     // Start one octave ahead of the first regional link. Do not make
@@ -1847,7 +1876,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       gl.uniform4f(cameraLoc,f.tx,f.ty,f.z,f.D);
       gl.uniform4f(frustumLoc,f.gain,near,volume,plateReady?o.hiveFade:0);
       gl.uniform2f(centerLoc,f.x0*canvas.width/innerWidth,f.y0*canvas.height/innerHeight);
-      const height=(.011-.0075*volume)*o.cloudHeight/100;
+      const height=(.011*(1-volume)+.00048*volume)*o.cloudHeight/100;
       gl.uniform4f(met,o.airtime,height,samples,mode);
     }
     function setTerrain(u){
@@ -1984,7 +2013,9 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
 // in R32F. Half precision distance alone moves the fog and clips cloud
 // edges. Keep one shared allocation while dragging and release it at rest
 // on the chart or in a fully covered street.
-function airTarget(gl,march=false){
+// WebGL 2 also supports RGBA8 + R32UI without float colour attachments.
+// This keeps the cloud loop out of the largest terrain shader on that path.
+function airTarget(gl,march=false,floatAir=true){
   let fb,color,path,hit,ray,w=0,h=0,timer;
   const bind=(unit,texture)=>{gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,texture)};
   function attach(at,format){
@@ -2013,8 +2044,8 @@ function airTarget(gl,march=false){
     fb=gl.createFramebuffer();
     if(!fb)return false;
     gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
-    color=attach(gl.COLOR_ATTACHMENT0,gl.RGBA16F);
-    path=attach(gl.COLOR_ATTACHMENT1,gl.R32F);
+    color=attach(gl.COLOR_ATTACHMENT0,floatAir?gl.RGBA16F:gl.RGBA8);
+    path=attach(gl.COLOR_ATTACHMENT1,floatAir?gl.R32F:gl.R32UI);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);
     let ok=color&&path&&gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;
     if(ok&&march){
@@ -2040,7 +2071,7 @@ function airTarget(gl,march=false){
     begin(){gl.bindFramebuffer(gl.FRAMEBUFFER,fb)},
     end(urban,atlas){bind(3,urban);bind(8,atlas)},
     idle(){if(fb&&!timer)timer=setTimeout(release,1800)},
-    get bytes(){return fb?w*h*(march?16:12):0}};
+    get bytes(){return fb?w*h*(march?16:floatAir?12:8):0}};
 }
 
 // The ocean already retains both colour and depth. Far from the chart,

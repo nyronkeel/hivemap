@@ -93,7 +93,7 @@ function displayDetail(){
       (height/1000).toFixed(1).replace('.',HiveI18n.decimal)+(" "+tr("km"));
   const msg=errors?tr("Overview map available"):dem?.loading()?tr("Loading terrain…"):loaded<total?(tr("Tiles")+" ")+loaded+' / '+total:
     gpu&&v.flight.scale>160?(tr("Altitude ≈")+" ")+heightText:
-    gpu&&v.flight.blend>.98?(v.flight.alt<.00055?tr("Near the surface"):v.flight.alt<.0035*o.cloudHeight/100?tr("Cloud altitude"):tr("Above the map"))+'  ·  '+Math.round(cam.zoom)+'×':
+    gpu&&v.flight.blend>.98?(v.flight.alt<Math.min(.00008,.000096*o.cloudHeight/100)?tr("Near the surface"):v.flight.alt<.00048*o.cloudHeight/100?tr("Cloud altitude"):tr("Above the map"))+'  ·  '+Math.round(cam.zoom)+'×':
     cam.zoom.toFixed(1).replace('.',HiveI18n.decimal)+(tr("×  ·  Level")+" ")+(level+1);
   $('#groundShortcut').hidden=!focus||!!errors||Math.hypot(cam.tx,cam.ty)>1;
   $('#lower').hidden=gpu&&errors>0;
@@ -133,7 +133,8 @@ function resize(){
   starfield(stars);
   resolution();dirty=true;
 }
-let tickFrame=0;
+let tickFrame=0,lastIdle=0;
+const heldKeys=new Map();
 function nextTick(){
   if(!tickFrame)tickFrame=requestAnimationFrame(tick);
 }
@@ -363,7 +364,7 @@ function setTime(ms,auto=false){
   if(bounded!==ms)play(false);
   time=bounded;
   const delta=time-lastCloudTime;
-  if(Math.abs(delta)<3600000)o.airtime=(o.airtime+delta*.001*o.wind/100)%2400;
+  if(auto||Math.abs(delta)<3600000)o.airtime=(o.airtime+delta*.001*o.wind/100)%2400;
   cloudShift=(cloudShift+delta/DAY*o.wind/500)%1;
   lastCloudTime=time;dirty=true;
 }
@@ -391,16 +392,20 @@ function tick(t){
   if(!document.hidden&&!reduced&&t-lastHiveFrame>=32&&renderer.animateHive?.())dirty=true;
   const aiming=Lookout.adjusting?.();
   const touring=CameraTours.active();
-  if(document.hidden||(!playing&&!dirty&&!o.spin&&!touring&&!cameraMoving()&&!aiming&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
   // A gesture can start while a clock frame is still in flight. Use
   // the camera queue from the first input, including a tour or spin.
-  const moving=touring||cameraMoving()||aiming;
+  const moving=touring||cameraMoving()||aiming||heldKeys.size>0;
   const interactive=moving||pointers.size>0&&moved||!!o.spin;
+  // An idle clock may paint only five times per second. A new motion
+  // starts at the last idle RAF, without inheriting that entire interval.
+  if(!interactive)lastIdle=t;
+  if(document.hidden||(!playing&&!dirty&&!interactive&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
   if(renderer.busy?.(playbackDraw&&!interactive)){fenceBlocked=true;return nextTick()}
   // Latch the first free RAF. Intentional waits between 5 or 30 Hz clock
   // updates are not GPU work and must not suppress detail recovery.
   if(!firstReady)firstReady=t;
-  const dt=Math.min(1,(t-last)/1000);
+  const dt=Math.max(0,(t-last)/1000);
+  const motionDt=Math.max(0,(t-Math.max(last,lastIdle))/1000);
   const currents=o.waves>0&&o.waterTap&&elapsed-o.waterTap.at<2.8||gpu&&(o.waves>0&&cam.zoom>30||renderer.traffic?.()||
     o.outer&&o.hive&&o.waves>0&&cam.zoom<.84||
     o.outer&&o.stars>0&&cam.zoom>1.3&&cam.zoom<40);
@@ -441,12 +446,17 @@ function tick(t){
     last=t;
     if(playing&&!seeking){
       elapsed+=dt;mistClock+=dt*o.wind*.01;
-      setTime(realtime?Date.now():time+pacing.clockStep(dt,speed)*speed*1000,true);
+      // The UTC clock and clouds must follow the shot across missed
+      // refreshes, without repaying a previous idle clock delay later.
+      if(interactive)pacing.resetClock();
+      const step=interactive?dt:pacing.clockStep(dt,speed);
+      setTime(realtime?Date.now():time+step*speed*1000,true);
     }
-    if(o.spin&&!pointers.size)turn(goal.yaw+dt*o.spin,goal.tilt);
-    if(aiming||Lookout.active())Lookout.step(dt);
-    if(touring)CameraTours.step(dt);
-    else if(moving||o.spin)advanceCamera(dt);
+    if(heldKeys.size)repeatMotion(t);
+    if(o.spin&&!pointers.size)turn(goal.yaw+motionDt*o.spin,goal.tilt);
+    if(aiming||Lookout.active())Lookout.step(motionDt);
+    if(touring)CameraTours.step(motionDt);
+    else if(moving||o.spin)followCamera(motionDt);
     if(dirty||moving){
       if(refining&&!interactive){
         if(refining==='capture'){
@@ -953,12 +963,11 @@ function panelContent(page){
   }
 }
 function renderSearch(query=''){
-  const q=query.toLocaleLowerCase(HiveI18n.language).replaceAll('ё','е').trim();
-  const names=NATIONS.filter(n=>(n.name+' '+n.searchNames+' '+n.code).toLowerCase().replaceAll('ё','е').includes(q));
-  names.sort((a,b)=>a.name.localeCompare(b.name,HiveI18n.language));
-  cityFind(q);
-  const box=$('#results');
-  box.innerHTML=names.map(n=>control('country-'+n.code,'<span>'+n.name+'</span><small>'+n.code+'</small>','country'+(selectedCode===n.code?' chosen':''))).join('')||($('#nearby button')||q.length>=2?'':("<p>"+tr("No matches. Enter a country name or coordinates.")+"</p>"));
+  const {names,city,cc,countryFirst}=countrySearch(query.trim());
+  cityFind(city,cc,countryFirst);
+  const box=$('#results'),nearby=$('#nearby');
+  if(countryFirst)nearby.before(box);else nearby.after(box);
+  box.innerHTML=names.map(n=>control('country-'+n.code,'<span>'+n.name+'</span><small>'+n.code+'</small>','country'+(selectedCode===n.code?' chosen':''))).join('');
   box.scrollTop=0;
 }
 function weatherStatus(){
@@ -998,11 +1007,15 @@ all('[data-panel]').forEach(n=>{
   n.setAttribute('aria-controls','panel');n.setAttribute('aria-expanded','false');
   n.onclick=()=>active===n.dataset.panel?closePanel():showPanel(n.dataset.panel);
 });
+function selectSearchResult(){
+  const nearby=$('#nearby');
+  if(nearby.hasAttribute('aria-busy'))nearby.dataset.submit='true';
+  else $('#results button, #nearby button')?.click();
+}
 fields.onkeydown=e=>{
   if(e.target.id!=='countryQuery'||e.key!=='Enter'||e.isComposing)return;
   e.preventDefault();
-  const hit=$('#nearby button')||$('#results button');
-  if(hit)hit.click();
+  selectSearchResult();
 };
 fields.addEventListener('change',event=>{
   if(event.target.id==='language')HiveI18n.change(event.target.value);
@@ -1132,7 +1145,41 @@ fields.onclick=e=>{
   }
   dirty=true;closePanel(false);
 };
+// One tap keeps the existing step. Holding a key advances by elapsed time,
+// regardless of the host keyboard's repeat rate or queued repeat events.
+function motionKey(key,amount){
+  switch(key){
+    case '+':case '=':manualZoom(1.25**amount);break;
+    case '-':manualZoom(.8**amount);break;
+    case 'w':case 'ц':moveByKey(0,amount);break;
+    case 's':case 'ы':moveByKey(0,-amount);break;
+    case 'a':case 'ф':moveByKey(amount,0);break;
+    case 'd':case 'в':moveByKey(-amount,0);break;
+    case 'arrowleft':turn(goal.yaw-6*amount,goal.tilt);break;
+    case 'arrowright':turn(goal.yaw+6*amount,goal.tilt);break;
+    case 'arrowup':turn(goal.yaw,goal.tilt+4*amount);break;
+    case 'arrowdown':turn(goal.yaw,goal.tilt-4*amount);break;
+  }
+}
+function repeatMotion(t){
+  for(const press of heldKeys.values()){
+    if(t<=press.last)continue;
+    motionKey(press.key,(t-press.last)*18/1000);
+    press.last=t;
+  }
+}
+document.addEventListener('keyup',e=>{
+  const code=e.code||e.key;
+  if(!heldKeys.has(code))return;
+  // A press and release can both arrive before the GPU is ready.
+  repeatMotion(e.timeStamp);
+  heldKeys.delete(code);
+});
+window.addEventListener('blur',()=>heldKeys.clear());
+document.addEventListener('pointerdown',()=>heldKeys.clear(),true);
 document.addEventListener('keydown',e=>{
+  const movement=/^(?:Arrow(Left|Right|Up|Down)|[wasdцфыв+=-])$/i.test(e.key);
+  if(!movement)heldKeys.clear();
   if(e.ctrlKey||e.altKey||e.metaKey||$('dialog[open]'))return;
   const toggle=e.code==='KeyH'||e.key.toLowerCase()==='h';
   const clean=document.body.classList.contains('clean-view');
@@ -1151,23 +1198,21 @@ document.addEventListener('keydown',e=>{
   }
   if(clean){
     if(/^(?:[gtпе]| )$/i.test(e.key)||e.code==='KeyR')CameraTours.stop();
-    else if(CameraTours.active()&&/^(?:Arrow(Left|Right|Up|Down)|[wasdцфыв+=-])$/i.test(e.key))CameraTours.stop(true);
+    else if(CameraTours.active()&&movement)CameraTours.stop(true);
   }
-  if(/^(?:Arrow(Left|Right|Up|Down)|[wasdцфыв])$/i.test(e.key))takeControl();
+  if(movement){
+    e.preventDefault();
+    if(e.repeat)return;
+    const key=e.key.toLowerCase();
+    if(!/^[+=-]$/.test(key))takeControl();
+    motionKey(key,1);
+    heldKeys.set(e.code||e.key,{key,last:e.timeStamp+240});
+    return;
+  }
   switch(e.key){
     case 'g':case 'G':case 'п':Lookout.open('ground',!o.marker);break;
     case ' ':play(!playing);break;
     case 't':case 'T':case 'е':Telescope.open();break;
-    case '+':case '=':manualZoom(1.25);break;
-    case '-':manualZoom(.8);break;
-    case 'w':case 'W':case 'ц':moveByKey(0,1);break;
-    case 's':case 'S':case 'ы':moveByKey(0,-1);break;
-    case 'a':case 'A':case 'ф':moveByKey(1,0);break;
-    case 'd':case 'D':case 'в':moveByKey(-1,0);break;
-    case 'ArrowLeft':turn(goal.yaw-6,goal.tilt);break;
-    case 'ArrowRight':turn(goal.yaw+6,goal.tilt);break;
-    case 'ArrowUp':turn(goal.yaw,goal.tilt+4);break;
-    case 'ArrowDown':turn(goal.yaw,goal.tilt-4);break;
     default:if(e.code==='KeyR')homeView();else return;
   }
   matchMode();dirty=true;e.preventDefault();
@@ -1194,6 +1239,7 @@ window.addEventListener('resize',()=>{
 front.addEventListener('contextrestored',()=>{dirty=true});
 stars.addEventListener('contextrestored',()=>{starfield(stars);dirty=true});
 document.addEventListener('visibilitychange',()=>{
+  heldKeys.clear();
   if(document.hidden)renderer?.prepareHive?.(false,false);
   else dirty=true;
   last=null;firstReady=0;fenceBlocked=false;
@@ -1201,6 +1247,7 @@ document.addEventListener('visibilitychange',()=>{
 let startupId=0,lastLoss=-Infinity;
 function resetScene(retry){
   CameraTours.stop();
+  heldKeys.clear();
   // The Three.js renderer and our native programs must share one live
   // context. A fresh canvas also works when the driver never restores it.
   ready=false;last=null;

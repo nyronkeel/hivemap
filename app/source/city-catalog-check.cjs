@@ -18,12 +18,103 @@ class LocalWorker{
 }
 const packed={};
 Function('globalThis',source('city-data'))(packed);
+Function('globalThis',source('city-aliases'))(packed);
+const catalogSource=source('city-catalog').replace('return {get ready()',
+  'return {audit:()=>({rows,extra,rowLabel,expand,matches,place}),get ready()');
 const {catalog,geo}=Function('globalThis','Worker','fetch',[
-  'let cityData=globalThis.cityData;',source('city-catalog'),source('cities'),
+  catalogSource,source('cities'),
   'return {catalog:CityCatalog,geo:CityGeo}'
 ].join('\n'))(packed,LocalWorker,()=>assert.fail('search must stay local'));
-const search=q=>new Promise(resolve=>catalog.search(q,resolve));
+const search=(q,cc)=>new Promise(resolve=>catalog.search(q,resolve,cc));
 const ids=places=>places.map(p=>p.id);
+function checkCountries(){
+  const i18n=Function('location','document',source('i18n')+';return HiveI18n')(
+    {href:'https://example.test/'},{documentElement:{}});
+  const list=Function(source('terrain/base/places')+';return NATIONS')();
+  i18n.localizeCountries(list);
+  const find=Function('NATIONS','HiveI18n','CityCatalog',source('city-ui')+';return countrySearch')(list,i18n,catalog);
+  const codes=new Set();
+  const names=new Set();
+  for(const [country,labels] of i18n.countryLabels(list)){
+    assert.match(country.iso,/^[A-Z]{2}$/);
+    codes.add(country.iso);
+    for(const text of labels){
+      names.add(catalog.fold(text));
+      const {names:matches,countryFirst}=find(text);
+      assert(countryFirst&&matches.includes(country),country.code+' '+text);
+      assert.equal(find('Test city, '+text).cc,country.iso,text);
+      assert.equal(find(text+', Test city').cc,country.iso,text);
+    }
+    assert.equal(find('Test city, '+country.code).cc,country.iso);
+  }
+  assert.equal(codes.size,list.length);
+  for(const query of ['Харьков, Украина','Україна, Харків','Kharkov, UA','Kharkiv, Ukraine'])
+    assert.equal(find(query).cc,'UA',query);
+  for(const query of ['London, UK','GB, London','London, United Kingdom'])
+    assert.equal(find(query).cc,'GB',query);
+  for(const query of ['XK, Pristina','Pristina, Kosovo','Косово, Приштина'])
+    assert.equal(find(query).cc,'XK',query);
+  assert.equal(find('US, Lebanon').cc,'US');
+  for(const q of ['Bo, Sierra Leone','Bo, SLE','Bo, SL'])assert.equal(find(q).cc,'SL',q);
+  assert.equal(find('GA').names[0].iso,'GA');
+  assert.equal(find('49.98177, 36.25475').cc,undefined);
+  console.log('Countries and territories',codes.size,'unique search keys',names.size);
+  return i18n;
+}
+function checkAll(){
+  const i18n=checkCountries();
+  const {rows,extra,rowLabel,expand,matches,place}=catalog.audit();
+  assert.equal(extra.length,rows.length/5);
+  const regions=new Set();
+  let variants=0,enriched=0,shared=0,maxGroup=0;
+  // Group by exact key to test every namesake together. This avoids
+  // rescanning the entire catalogue for each spelling.
+  const groups=new Map(),indexed=[];
+  for(let id=0;id<rows.length/5;id++){
+    const row=rowLabel(id),p=place(id);
+    assert.match(p.cc,/^[A-Z]{2}$/);
+    assert.equal(p.cc,row.slice(0,2));
+    assert.equal(p.name,row.slice(2).split('|')[0]);
+    assert(Math.abs(p.lat)<=84&&Math.abs(p.lon)<=180);
+    if(!regions.has(p.cc))assert(i18n.regionName(p.cc));
+    regions.add(p.cc);
+    const label=expand(row.slice(2),extra[id]);
+    indexed.push(p.cc+'|'+catalog.fold(label));
+    if(extra[id])enriched++;
+    for(const name of label.split('|')){
+      assert(name.length<=160);
+      const key=catalog.fold(name);
+      assert(key.length);
+      assert(!key.includes('|'));
+      const group=groups.get(key);
+      if(group===undefined)groups.set(key,id);
+      else if(typeof group==='number'){
+        if(group!==id)groups.set(key,[group,id]);
+      }else if(group.at(-1)!==id)group.push(id);
+      variants++;
+    }
+  }
+  const population=id=>rows[id*5+2];
+  for(const [key,group] of groups){
+    const ids=typeof group==='number'?[group]:group;
+    if(ids.length>1)shared++;
+    maxGroup=Math.max(maxGroup,ids.length);
+    const hits=matches(key);
+    // A very populous prefix must never displace an exact name.
+    hits.add(-1,'ZZ|'+key+'ville',1e9);
+    for(const id of ids)hits.add(id,indexed[id],population(id));
+    const ranked=ids.sort((a,b)=>population(b)-population(a));
+    assert.deepEqual(hits.ids().slice(0,ids.length),ranked,key);
+    for(const cc of new Set(ids.map(id=>indexed[id].slice(0,2)))){
+      const local=matches(key,cc);
+      local.add(-1,'ZZ|'+key,1e9);
+      for(const id of ids)local.add(id,indexed[id],population(id));
+      assert.deepEqual(local.ids(),ranked.filter(id=>indexed[id].startsWith(cc)),cc+' '+key);
+    }
+  }
+  console.log('Places',rows.length/5,'country codes',regions.size,'names',variants,'enriched',enriched,
+    'unique keys',groups.size,'shared keys',shared,'largest group',maxGroup);
+}
 async function test(){
   await catalog.ready;
   assert.equal(packed.cityData,null);
@@ -54,6 +145,28 @@ async function test(){
   assert(Math.abs(normal[0].lat+23.55)<.2&&Math.abs(normal[0].lon+46.63)<.2);
   assert(normal.length<=8);
   assert.deepEqual(ids(await search('sao paulo')),ids(normal));
+  assert.equal(packed.cityAliases,null);
+  const cases=[
+    ['FR',48.85,2.35,'Paris'],
+    ['JP',35.69,139.69,'Tokyo','東京'],
+    ['DE',48.14,11.58,'Munich','München'],
+    ['CZ',50.08,14.42,'Prague','Praha'],
+    ['UA',49.98,36.25,'Харьков','Харків','Kharkiv','Kharkov',"Khar'kov"],
+    ['UA',50.45,30.52,'Київ','Киев','Kyiv','Kiev'],
+    ['UA',49.84,24.02,'Львів','Львов','Lviv','Lvov'],
+    ['UA',46.49,30.74,'Одеса','Одесса','Odesa','Odessa'],
+    ['UA',48.47,35.04,'Дніпро','Днепр','Dnipro','Dnepr']
+  ];
+  for(const [cc,lat,lon,...queries] of cases)for(const q of queries){
+    const [city]=await search(q);
+    assert(city?.exact&&city.cc===cc&&Math.hypot(city.lat-lat,city.lon-lon)<.1,q);
+  }
+  const common=await search('San Antonio');
+  assert(common.length>8);
+  const namesakes=await search('San Antonio',common.at(-1).cc);
+  assert(namesakes.some(p=>p.id===common.at(-1).id));
+  assert(namesakes.every(p=>p.cc===common.at(-1).cc));
+  if(process.argv.includes('--all'))checkAll();
   assert.equal(loads,1);
   // A worker failing while a query is in flight must deliver the same
   // ranked aliases through the fallback, and never deliver them twice.
@@ -64,8 +177,11 @@ async function test(){
   catalog.search('london',stale);catalog.search('',null);
   const plain=await search('Sao-Paulo');
   assert.deepEqual(ids(plain),ids(normal));
+  assert.equal((await search('Харьков','UA'))[0]?.name,'Харьков');
+  assert.equal((await search('Kharkov'))[0]?.cc,'UA');
+  assert.equal((await search('Київ'))[0]?.name,'Київ');
   assert.equal(loads,1);
   console.log('OK — packed places, nearby lookup, mapped and estimated outlines, worker search, cancellation, fallback');
 }
-const timer=setTimeout(()=>assert.fail('search timed out'),9000);
+const timer=setTimeout(()=>assert.fail('search timed out'),process.argv.includes('--all')?60000:9000);
 test().catch(error=>{console.error(error);process.exitCode=1}).finally(()=>clearTimeout(timer));

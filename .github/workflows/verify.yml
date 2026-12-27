@@ -24,6 +24,7 @@ jobs:
       - name: Check flight, rendering, city data, weather and translations
         run: |
           for file in app/*.js app/source/flight-profile.cjs; do node --check "$file"; done
+          node app/source/city-catalog-check.cjs --all
           for check in motion hive-camera hive-motion antialias shader ground ocean \
             city-relief city-stream city-decode city-mesh city-plan street flight-stream tile \
             weather weather-worker visual local-weather language observer orloj; do

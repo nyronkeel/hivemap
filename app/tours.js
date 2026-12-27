@@ -66,8 +66,9 @@ const CameraTours=(()=>{
   }
   let tour=null;
   function step(dt){
-    // The camera is driven by the existing render loop, even if UTC is paused.
-    tour.seconds+=Math.min(.12,dt);
+    // Sample the spline once at the current visible time, even if a slow
+    // frame crossed a key or the loop seam. The UTC clock can be paused.
+    tour.seconds+=dt;
     Object.assign(cam,pose(tour.id,tour.seconds));
     cam.zoom=Math.min(cam.zoom,maxZoom());
     Object.assign(goal,cam);
