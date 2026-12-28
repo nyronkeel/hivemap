@@ -15,6 +15,12 @@ vec4 foliageSample(float index,vec2 uv){
 `;
 
 const foliageCache=new WeakMap();
+function foliageStats(gl,stats,active){
+  const entry=foliageCache.get(gl);
+  stats.woodlandBytes=entry?.bytes||0;
+  // Hold a still for the current decode, never for an idle atlas or its retry timer.
+  if(active&&entry&&!entry.ready&&!entry.retry)stats.loading=true;
+}
 function releaseFoliage(gl){
   const entry=foliageCache.get(gl);
   if(!entry)return;

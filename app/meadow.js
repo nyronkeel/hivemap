@@ -53,7 +53,17 @@ function meadowProgram(gl,batch){
     uniform vec2 pages[9];
     out vec3 tint;
     out vec3 crown;
+    out vec2 crownTop;
     out float clearance;
+    // Paired lower/upper XY vertices from Sculta's Z-up trunk.obj.
+    // Only the six side quads are visible between the soil and the crown.
+    const vec2 trunk[12]=vec2[12](
+      vec2(1.,0.),vec2(.32,0.),
+      vec2(.5,.866025),vec2(.16,.277128),
+      vec2(-.5,.866025),vec2(-.16,.277128),
+      vec2(-1.,0.),vec2(-.32,0.),
+      vec2(-.5,-.866025),vec2(-.16,-.277128),
+      vec2(.5,-.866025),vec2(.16,-.277128));
     ${groundHeightGLSL}
     ${coastGLSL}
     vec3 hash3(vec2 p){
@@ -64,6 +74,7 @@ function meadowProgram(gl,batch){
     void main(){
       gl_Position=vec4(2.,2.,2.,1.);tint=vec3(0.);
       crown=vec3(0.,0.,-1.);
+      crownTop=vec2(0.);
       clearance=1.;
       vec2 right=basis.xy,along=vec2(-right.y,right.x);
       float s=basis.z,c=basis.w;
@@ -154,26 +165,31 @@ function meadowProgram(gl,batch){
           // over. Keep the junction below the first branch of each species.
           float joint=pine?(species==4.?.24:.045):(species==2.?.15:.24);
           uv.y=mix(joint*smoothstep(.72,1.,detail)*(1.-tilt),1.,uv.y);
-          float x=(uv.x-.5)*width+uv.y*(sway+lean);
+          // In plan view the crown is anchored in map space. Mirror the
+          // footprint after undoing camera yaw, just like district trees.
+          vec2 offset=right*(uv.x-.5)+along*(.5-uv.y);
+          crownTop=vec2(cell.x>.5?-offset.x:offset.x,-offset.y)+.5;
+          float x=mix((uv.x-.5)*width+uv.y*(sway+lean),uv.x-.5,tilt);
           at+=tall*(right*x+along*(.5-uv.y)*tilt);
           at+=along*(1.-tilt)*(uv.y-joint)*.052*tall;
           z+=tall*mix(uv.y,.56,tilt)-.12;
           crown=vec3(cell.x>.5?1.-uv.x:uv.x,uv.y,species);
-          tint*=.58+.40*uv.y+.23*x*dot(sun.xy,right);
+          tint*=mix(.58+.40*uv.y+.23*x*dot(sun.xy,right),.78,tilt);
         }else{
           // Six tapered trunk faces and 24 branch sprays in staggered whorls.
           // Their length varies continuously with the projected size.
           if(detail<.01)return;
           float limb=float(gl_VertexID/6)-6.;
           if(limb<0.){
-            float a=(limb+uv.x)*1.04719755+cell.y;
-            vec2 dir=vec2(cos(a),sin(a));
+            int corner=(gl_VertexID/6+int(uv.x))%6;
+            vec2 axis=vec2(cos(cell.y),sin(cell.y));
+            vec2 stem=mat2(axis,vec2(-axis.y,axis.x))*trunk[2*corner+int(uv.y)];
             float y=uv.y*(pine?.40:.53);
             float radius=pine?.014:(species==1.?.012:.020);
-            at+=tall*(dir*radius*mix(1.,.32,uv.y)*width*detail+right*(sway+lean)*y);
+            at+=tall*(stem*radius*width*detail+right*(sway+lean)*y);
             z+=tall*y-.17;
             tint=(species==1.?vec3(.46,.43,.38):vec3(.24,.18,.13))*
-                 (.57+.36*max(0.,dot(dir,sun.xy))-.12*uv.y);
+                 (.57+.36*max(0.,dot(normalize(stem),sun.xy))-.12*uv.y);
             crown=vec3((limb+uv.x)/6.,uv.y,-3.);
           }else{
             vec3 seed=hash3(147.*cell.xy+limb*7.31);
@@ -241,6 +257,7 @@ function meadowProgram(gl,batch){
   job.shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
     in vec3 tint,crown;
+    in vec2 crownTop;
     in float clearance;
     uniform vec3 light;
     uniform highp sampler2D ridgeMap;
@@ -254,9 +271,8 @@ function meadowProgram(gl,batch){
       if(kind>=0.){
         vec4 leaf=foliageSample(kind,crown.xy);
         if(kind<6.&&basis.z>.42){
-          vec2 uv=mat2(basis.x,basis.y,-basis.y,basis.x)*(crown.xy-.5)+.5;
-          vec4 top=foliageSample(kind+6.,uv);
-          if(any(greaterThan(abs(uv-.5),vec2(.5))))top.a=0.;
+          vec4 top=foliageSample(kind+6.,crownTop);
+          if(any(greaterThan(abs(crownTop-.5),vec2(.5))))top.a=0.;
           float w=smoothstep(.42,.91,basis.z);
           vec2 weights=vec2((1.-w)*leaf.a,w*top.a);
           leaf.a=weights.x+weights.y;

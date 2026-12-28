@@ -1568,7 +1568,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   draw.groundStats=()=>{
     const stats=fieldCache.stats();
     stats.airBytes=buffer.bytes;
-    stats.woodlandBytes=foliageCache.get(gl)?.bytes||0;
+    foliageStats(gl,stats,!foliageIdle);
     stats.bytes+=stats.airBytes+stats.woodlandBytes;
     return stats;
   };
