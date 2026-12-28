@@ -66,6 +66,7 @@ const surfaceFiles=Object.freeze({
   "overview":"terrain/base/bays.webp",
   "realms":"terrain/relief.webp",
   "materials":"terrain/base/materials.jpg",
+  "woodland":"terrain/base/woodland.webp",
   "hive":"terrain/hive.webp",
   "basin":"terrain/basin.webp",
   "ledge":"terrain/ledge.jpg"

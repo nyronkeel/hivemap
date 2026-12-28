@@ -454,7 +454,7 @@ function cityWorker(){
     // Let the surrounding terrain show through gaps in mapped land use.
     // A tile-wide urban/rural switch creates sharp squares at town edges.
     if(data.land??(buildings.length||roads.length||rivers.length||areas.some(a=>a.kind!=='ocean'))){
-      ctx.fillStyle=data.surveyGround?'#879165':'#78836078';
+      ctx.fillStyle=data.surveyGround?'#879165':'#78836010';
       ctx.fillRect(0,0,size,size);
     }
     const patches=Object.create(null);
@@ -627,11 +627,22 @@ function cityWorker(){
   // The lower half of alpha stores ground coverage, the upper half
   // lamp intensity on opaque pavement. No second colour map or draw
   // call is needed, and the same mask works when UTC changes at runtime.
+  // Open land is a tint over the world material. Keep the palette RGB
+  // intact for tree placement and encode coverage before collecting cutouts.
+  function landAlpha(r,g,b,a){
+    // Include the antialiased edge over the translucent rural background.
+    if(g-b<20)return a;
+    if(Math.abs(r-161)<=3&&Math.abs(g-153)<=3&&Math.abs(b-101)<=3)return Math.min(a,40);
+    if(a<255||Math.abs(r-152)<=3&&Math.abs(g-169)<=3&&Math.abs(b-109)<=3||
+       Math.abs(r-66)<=3&&Math.abs(g-102)<=3&&Math.abs(b-71)<=3)return Math.min(a,64);
+    return a;
+  }
   function roadLights(pixels,roads,span,size,{dry,left=0,top=0,zoom=1}={},lamps){
     // Only 255 maps to full ground coverage (128). Lamps can only raise
     // alpha on those same pixels. Check the inset in this existing pass.
     let alpha=255;
     for(let i=3;i<pixels.length;i+=4){
+      pixels[i]=landAlpha(pixels[i-3],pixels[i-2],pixels[i-1],pixels[i]);
       alpha&=pixels[i];
       // Pad the cutout with marine RGB for linear filtering across the
       // shore and street inset. Keep zero alpha to reveal the world in flight.
@@ -1027,7 +1038,8 @@ function cityWorker(){
     }
     function clear(u,v){
       const p=4*((u*scale|0)+size*(v*scale|0));
-      return pixels[p+3]>=110&&pixels[p+2]-pixels[p]<20&&
+      const field=landAlpha(pixels[p],pixels[p+1],pixels[p+2],255)<255;
+      return (pixels[p+3]>=110||field)&&pixels[p+2]-pixels[p]<20&&
         !(pixels[p]===166&&pixels[p+1]===155&&pixels[p+2]===144);
     }
     function place(u,v,ux,uy,id,seed){

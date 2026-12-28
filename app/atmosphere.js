@@ -15,53 +15,129 @@ const cloudDeckGLSL=`
   // height is independent of its footprint. Tilt the lattice, shear the
   // crowns, then warp in XYZ so adjacent banks never have identical edges.
   vec2 cloudXY(vec2 a){return mat2(.8,.6,-.6,.8)*a*759.;}
-  vec4 cloudColumn(vec2 xy,vec2 warp){
-    return textureLod(vaporNoise,vec3(xy+.24*warp,.5/64.),0.);
+  // Cut an oblique slice through the low octaves of the wind field.
+  // Their wavelengths span several banks. The resulting horizontal
+  // displacement crosses a bank boundary in either direction, without
+  // stretching a single tower sideways as the ray changes height.
+  vec3 bankSheet(vec2 xy){return cloudPlane(xy)*.081;}
+  vec4 bankWarp(vec2 xy,vec3 drift,float blend){
+    vec3 sheet=bankSheet(xy);
+    return advectedNoise(sheet,sheet+drift,blend)-.5;
+  }
+  // A common condensation level across neighbouring billows, changing
+  // between banks with the wind. The fourth octave is already fetched.
+  // Work in fractions of the enclosing volume (7,040 m by default).
+  // Preserve headroom for the tallest towers when the base rises.
+  vec2 bankLevels(vec4 warp,float span){
+    float lift=min(.15,.00005/span)*smoothstep(-.36,.36,
+                    dot(warp,vec4(-.18,.74,.38,.43)));
+    float development=smoothstep(-.39,.39,dot(warp,vec4(.76,.14,-.59,.31)));
+    return vec2(lift,(1.-lift)*mix(.49,1.,development));
+  }
+  vec2 bankFootprint(vec2 xy,vec3 warp,vec2 shift,float blend){
+    // Vary the spacing of towers *within* a front. Use two independent
+    // oblique waves in addition to the noise offsets. The phase returns
+    // to the same point when the two wind samples exchange roles.
+    vec2 p=xy+blend*shift;
+    vec2 swell=sin(mat2(.43,-.16,.11,.61)*p+warp.yx);
+    return xy+warp.xy*vec2(1.58,.81)+swell*vec2(1.12,.73);
+  }
+  // Fronts span many 26 km banks. The long axis carries broad sheets,
+  // the shorter octaves break them into ridges with scattered outliers.
+  // Use one field per weather column, shared by the ray and its shadow.
+  vec3 frontPlane(vec2 xy){
+    return cloudPlane(mat2(.016,-.019,.009,.034)*xy)+vec3(.31,.17,.58);
+  }
+  vec2 cloudFront(vec2 xy,vec2 shift,float blend){
+    vec4 f=advectedNoise(frontPlane(xy),frontPlane(xy+shift),blend)-.5;
+    return vec2(dot(f,vec4(.76,.52,.31,.16)),f.y-.47*f.x+.33*f.w);
+  }
+  // Return humidity, tower growth and continuous sheet fraction. Use
+  // exactly the same transition for the projected column on the ground.
+  vec3 bankStructure(float cover,float overcast,vec2 front,vec3 warp){
+    float anomaly=front.x+.32*warp.x+.24*warp.y;
+    float wet=clamp(cover+anomaly*(.48*smoothstep(0.,.30,cover)+3.1*cover*(1.-cover)),0.,1.);
+    float growth=max(smoothstep(.22,.62,wet),.40*overcast);
+    float sheet=smoothstep(.58,.91,wet+.26*front.y+.34*warp.z);
+    return vec3(wet,growth,sheet);
+  }
+  // Take an oblique section through all four octaves instead of stamping
+  // the same horizontal slice of the cumulus volume across the map.
+  float mapCloudHeight(vec3 p,float broad){
+    vec4 weights=mix(vec4(.24,.31,.27,.18),vec4(.68,.21,.08,.03),broad);
+    return dot(textureLod(vaporNoise,p,1.),weights);
   }
   vec2 cloudSample(vec3 q,vec2 shift,float blend){
     vec2 a=textureLod(vaporNoise,blend>=1.?q+vec3(shift,0.):q,0.).rg;
     if(blend<=0.||blend>=1.)return a;
     return mix(a,textureLod(vaporNoise,q+vec3(shift,0.),0.).rg,blend);
   }
-  // On the map the individual towers occupy only a few pixels. Use the
-  // integrated column for their silhouette, then trace the visible crown
-  // and a second point toward the local emitter for relief and parallax.
+  // From above, even a distorted 26 km volume reveals the same group
+  // of towers next door. Cut across all three noise axes instead. The
+  // humidity and drift are shared with the close volume and its shadows.
+  vec2 regionalBank(vec3 pos,vec3 warp,vec2 shift,float blend){
+    vec3 sheet=cloudPlane(pos.xy)*.54+.23*warp.yzx;
+    vec4 n=advectedNoise(sheet,sheet+.54*cloudPlane(shift),blend)-.5;
+    float ridge=dot(n,mix(vec4(.28,.44,.34,.19),vec4(.71,.21,.12,.06),
+                          smoothstep(-.32,.32,warp.z-.43*warp.x)));
+    float peak=.14+.72*smoothstep(-.17,.32,ridge);
+    float mass=clamp(.53+1.96*ridge,0.,1.);
+    if(pos.z==0.)return vec2(mass*min(1.,peak*2.7),peak);
+    float z=pos.z;
+    float body=smoothstep(.04,.16,z)*(1.-smoothstep(peak-.17,peak+.10,z));
+    return vec2(mass*body,mass*clamp((peak-z)*1.76,0.,1.));
+  }
+  vec2 bankSample(vec3 pos,vec3 q,vec3 warp,vec2 shift,float blend,float regional){
+    if(regional<=0.)return cloudSample(q,shift,blend);
+    vec2 bank=regionalBank(pos,warp,shift,blend);
+    if(regional>=1.)return bank;
+    return mix(cloudSample(q,shift,blend),bank,regional);
+  }
+  // Resolve the silhouette first, then sample the crown and a point
+  // towards the emitter for relief and parallax as the map gets closer.
   vec3 bankOnMap(vec3 ground,vec2 p,vec2 slope,vec3 sunRay,float body,vec2 warp,float strength,float pixels){
     if(strength<.004||body<=0.)return ground;
-    vec2 uv=mat2(.8,.6,-.6,.8)*p;
-    vec2 ray=mat2(.8,.6,-.6,.8)*slope;
-    vec2 lamp=mat2(.8,.6,-.6,.8)*sunRay.xy;
-    vec2 centre=uv+.24*warp;
-    vec4 column=cloudColumn(uv+.11*ray,warp);
-    float h=.13+.63*column.y;
-    // At subpixel scale, use the preintegrated normal and mass in one
-    // fetch. Blend to separate light and camera rays as the cell grows.
-    float crown=column.x,shade=crown-dot(column.ba-.5,lamp),shadow=crown;
+    mat2 axes=mat2(.8,.6,-.6,.8);
+    vec3 centre=cloudPlane(axes*p+.145*warp);
+    vec3 ray=cloudPlane(axes*slope);
+    vec3 lamp=cloudPlane(axes*sunRay.xy);
+    float broad=smoothstep(-.22,.22,warp.y-.54*warp.x);
+    float h=mapCloudHeight(centre+.11*ray,broad);
+    float mass=smoothstep(.31,.69,h);
+    float crown=mass,shade=mass,shadow=mass;
     float detail=smoothstep(165.,340.,pixels);
     if(detail>0.){
-      vec3 top=vec3(centre+ray*(.24*h),h);
-      crown=mix(crown,textureLod(vaporNoise,top,0.).r,detail);
-      shade=mix(shade,textureLod(vaporNoise,top+vec3(lamp*.068,.10*sunRay.z),0.).r,detail);
-      shadow=mix(shadow,textureLod(vaporNoise,vec3(centre+lamp*.09,.5/64.),0.).r,detail);
+      vec3 top=centre+ray*(.24*h);
+      float ridge=mapCloudHeight(top,broad);
+      float facing=mapCloudHeight(top+lamp*.068,broad)-.10*sunRay.z;
+      crown=mix(crown,smoothstep(.32,.72,ridge),detail);
+      shade=mix(shade,smoothstep(.32,.72,facing),detail);
+      shadow=mix(shadow,smoothstep(.31,.69,mapCloudHeight(centre+lamp*.09,broad)),detail);
     }
     float light=clamp(.65+.4*h+.28*(crown-shade),.52,1.06);
-    float cloud=clamp((.28+.62*column.x+.22*crown)*body,0.,1.);
+    float cloud=clamp((.13+.73*mass+.26*crown)*body,0.,1.);
     return mix(ground*(1.-shadow*body*strength*.27),vec3(.93,.966,1.)*light,cloud*strength);
   }
-  // Sample the identical density field from space, in flight and from
-  // street level. RGB is premultiplied in-scattering, A is transmission.
+  // Share the density field in flight and at street level.
+  // RGB is premultiplied in-scattering, A is transmission.
   vec4 marchBank(vec3 start,vec3 ray,float distanceInCloud,vec2 heights,
                  vec2 travel,float phase,float cover,float profile,vec3 sunDir,
-                 int steps,float detail){
+                 int steps,float detail,float regional){
+    if(cover<=0.)return vec4(0.,0.,0.,1.);
     float span=heights.y-heights.x;
     vec3 a=vec3(cloudXY(start.xy-travel*phase),(start.z-heights.x)/span);
     vec3 stepRay=vec3(cloudXY(ray.xy),ray.z/span)*distanceInCloud;
     vec2 shift=cloudXY(travel);
+    vec3 drift=bankSheet(shift);
+    vec3 wind=vec3(shift,0.);
     float blend=smoothstep(.03,.97,phase);
+    vec2 front=cloudFront(a.xy+.5*stepRay.xy,shift,blend);
+    float overcast=smoothstep(.84,1.,cover);
     vec3 sunStep=vec3(cloudXY(sunDir.xy),sunDir.z/span)*(.19*span);
     float angle=clamp(dot(ray,sunDir),-1.,1.);
     float silver=pow(max(0.,angle),10.);
     float low=exp(-abs(sunDir.z)*7.);
+    float slant=1./max(.31,abs(sunDir.z));
     vec3 rays=mix(vec3(1.,.98,.93),vec3(1.,.47,.16),low);
     vec3 ambient=mix(vec3(.50,.57,.67),vec3(.54,.42,.49),low);
     float trans=1.;
@@ -75,17 +151,26 @@ const cloudDeckGLSL=`
       float t=(float(i)+.5+(.11-.078*detail)*(jitter-.5))/float(steps);
       float weight=1.+bias*(2.*t-1.);
       vec3 p=a+stepRay*(t*(1.-bias*(1.-t)));
-      vec3 pos=vec3(p.xy+.074*p.z*vec2(1.,-.58),p.z);
       // A low frequency displacement keeps the world continuous at tile
       // edges. Evaluate it at the moving point, never at the view midpoint.
-      vec3 wind=vec3(shift,0.);
-      vec3 broad=pos*vec3(.183,.183,.22);
-      vec3 warp=advectedNoise(broad,broad+.183*wind,blend).xyz-.5;
-      vec3 q=pos+warp*vec3(.42,.42,.29);
-      q.z=clamp(q.z,.027,.985);
-      vec2 bank=cloudSample(q,shift,blend);
-      float shape=bank.x+.63*(cover-.82)+.48*warp.z+.14*(profile-.5)*(p.z-.35);
-      if(shape<.12&&cover<.81)continue;
+      vec4 field=bankWarp(p.xy,drift,blend);
+      vec3 warp=field.xyz;
+      vec3 structure=bankStructure(cover,overcast,front,warp);
+      float wet=structure.x,growth=structure.y,sheet=structure.z;
+      if(growth<.002)continue;
+      vec2 levels=bankLevels(field,span);
+      float above=p.z-levels.x;
+      float z=above/levels.y;
+      if(z<=0.||z>=1.)continue;
+      vec3 pos=vec3(p.xy+.074*z*vec2(1.,-.58),z);
+      // The first texel plane contains integrated mass, not water vapour.
+      // Fade the vertical offset with the local volume, including the
+      // sun probe, so its clipping bounds don't jump at the handover.
+      vec3 q=vec3(pos.xy,clamp(z-.047*warp.z*(1.-regional),.027,.985));
+      if(regional<1.)q.xy=bankFootprint(pos.xy,warp,shift,blend);
+      vec2 bank=bankSample(pos,q,warp,shift,blend,regional);
+      float shape=bank.x+.89*(wet-.77)+.45*warp.z+.14*(profile-.5)*(z-.35);
+      if(shape<.12&&sheet<.01&&overcast<.01)continue;
       vec4 n=advectedNoise(pos.yzx*vec3(1.33,.64,1.33)+.45*warp,
                            (pos+wind).yzx*vec3(1.33,.64,1.33)+.45*warp,blend)-.5;
       float edge=dot(n,vec4(.41,.25,.16,.10));
@@ -93,22 +178,35 @@ const cloudDeckGLSL=`
         vec3 curl=pos*vec3(6.7,6.7,2.4)+.48*n.yxz;
         edge+=dot(advectedNoise(curl,curl+6.7*wind,blend)-.5,vec4(.19,.12,.07,.045));
       }
-      float core=smoothstep(.35,.70,shape+edge);
-      float veil=smoothstep(.81,1.,cover)*smoothstep(.02,.23,p.z)*(1.-smoothstep(.28,.65,p.z));
-      veil*=clamp(.55+1.6*edge+warp.y,.03,1.);
-      float density=max(core,.34*veil)*smoothstep(.0,.09,p.z)*(1.-smoothstep(.85,1.,p.z));
+      float core=growth*smoothstep(.35,.70,shape+edge)*smoothstep(0.,.15,bank.x);
+      // The continuous part of a low deck is much thinner than a tower.
+      // Widen both transitions by the same amount on long ray steps so
+      // the layer keeps its optical mass when moving at lower sample counts.
+      float floorZ=.062+.024*warp.x+.033*edge;
+      float ceiling=floorZ+clamp(.106+.051*warp.z+.11*edge,.071,.142);
+      float width=max(.037,.62*abs(ray.z)*ds*weight);
+      float thickness=max(.35*overcast,sheet*clamp(1.48+edge+.64*warp.x,.6,1.96));
+      float layer=thickness*(smoothstep(-width,width,above-floorZ)
+                            -smoothstep(-width,width,above-ceiling));
+      float density=max(core,layer)*smoothstep(0.,.072,z)*(1.-smoothstep(.88,1.,z));
       if(density<.004)continue;
       // The density towards the emitter controls direct light. The
       // overhead column also measures diffuse light reaching the interior.
-      vec3 s=q+sunStep;
-      vec2 facing=detail<0.||s.z>.984||s.z<.027?vec2(0.):cloudSample(s,shift,blend);
-      float depth=detail<0.?0.:.56*bank.y+.44*facing.y;
-      float shade=smoothstep(.24,.73,facing.x+.58*(cover-.78));
-      float beam=exp(-2.9*depth-1.72*shade);
+      vec3 towards=vec3(sunStep.xy,sunStep.z/levels.y);
+      vec3 s=q+towards;
+      vec2 facing=detail<0.||s.z>.984||s.z<.027?vec2(0.):bankSample(pos+towards,s,warp,shift,blend,regional);
+      float depth=detail<0.?0.:levels.y*(.56*bank.y+.44*facing.y);
+      // The bank texture stores the towers only. Integrate the sheet
+      // above the sample separately, including the oblique path to a low sun.
+      float sheetDepth=thickness*max(0.,ceiling-max(floorZ,above));
+      depth=max(depth*growth,sheetDepth);
+      float shade=growth*smoothstep(.24,.73,facing.x+.58*(wet-.78));
+      float beam=exp(-2.9*max(depth,sheetDepth*slant)-1.72*shade);
       float powder=1.-exp(-3.2*density);
-      vec3 light=ambient*(.93+.27*p.z-.54*depth+.16*powder+.27*edge)
+      vec3 light=ambient*(.93+.27*z-.54*depth+.16*powder+.27*edge)
                 +rays*(.066+beam*(.48+.38*silver)+.07*powder+.075*edge);
-      light=light/(1.+max(vec3(0.),light-.86)*.87);
+      vec3 highlights=max(vec3(0.),light-.70);
+      light=min(light,vec3(.70))+highlights/(1.+3.6*highlights);
       float opacity=1.-exp(-density*ds*weight*(6.+5.*cover));
       sum+=trans*opacity*light;
       trans*=1.-opacity;
@@ -124,13 +222,13 @@ const cloudDeckGLSL=`
     vec3 axis=vec3(2.1,10.8,3.3);
     vec3 front=p.zxy*axis+.45*wind.yxz+.089*wind.zwy;
     vec4 bands=advectedNoise(front,front+stepWind.zxy*axis,blend)-.5;
-    float body=.33*wind.y+.11*wind.x+dot(bands.xyz,vec3(.53,.26,.12))*(.57+.56*streak);
+    float body=.42*wind.y+.15*wind.x+dot(bands.xyz,vec3(.58,.26,.12))*(.54+.65*streak);
     vec2 eddies=wind.xy+.32*bands.xy;
     if(detail>0.){
       const float frequency=21.7;
       vec3 roll=p.yzx*frequency+.27*bands.xyz+.103*bands.yzw+wind.zxy;
       vec4 tufts=advectedNoise(roll,roll+frequency*stepWind.yzx,blend)-.5;
-      body+=detail*(1.34-.82*streak)*dot(tufts.xyz,vec3(.31,.17,.086));
+      body+=detail*(1.46-1.19*streak)*dot(tufts.xyz,vec3(.31,.17,.086));
       eddies+=detail*.095*tufts.yx;
     }
     return vec3(body,eddies);
@@ -150,7 +248,8 @@ const cloudDeckGLSL=`
     vec3 field=deckPattern(xy,vec2(0.),0.,smoothstep(68.,380.,pixels));
     float body=smoothstep(-.038,.258,field.x);
     vec2 tilt=slope/max(1.,length(slope)*.55);
-    return bankOnMap(ground,xy*2.35,tilt,lamp,body,field.yz,opacity,pixels);
+    // Displace by the same fraction of a world as on the central map.
+    return bankOnMap(ground,xy*2.35,tilt,lamp,body,field.yz*(2.35/9.6),opacity,pixels);
   }
   float distantDeck(vec2 p,float drift,float pixels){
     float angle=6.2831853*drift;
@@ -207,7 +306,8 @@ const weatherGLSL=`
     vec2 shift=vec2(sin(lamp),sin((.5-uv.y)*PI)*cos(lamp)-sun.y);
     mat2 inverseOrbit=mat2(cos(eye.z),-sin(eye.z),sin(eye.z),cos(eye.z));
     float shade=cover(uv+shift*.0009);
-    vec2 slope=vec2(0.,eye.y/max(.16,eye.x))*met.y;
+    float mapHeight=met.y*mix(.011/.00048,1.,frustum.z);
+    vec2 slope=vec2(0.,eye.y/max(.16,eye.x))*mapHeight;
     vec2 centre=geography(point+.52*slope);
     float observed=advectedCover(centre-d*t,centre+d*(1.-t),blend);
     if(max(shade,observed)<.01&&levels.w<.04)return ground;
@@ -227,7 +327,7 @@ const weatherGLSL=`
     vec3 deck=localDeck(xy,localWind,age,blend);
     float body=deck.x;
     vec2 towardSun=shift.x*vec2(radial.y,-radial.x)+shift.y*radial;
-    float lightSide=localDeck(inverseOrbit*point+towardSun*(.48*met.y/max(.24,alt)),localWind,age,blend).x;
+    float lightSide=localDeck(inverseOrbit*point+towardSun*(.48*mapHeight/max(.24,alt)),localWind,age,blend).x;
     shade=deckCover(shade,lightSide);
     if(steps<=1){
       depth=1.56*deckCover(observed,body)*thickness;
@@ -319,8 +419,10 @@ function noiseVolume(withClouds=false){
       }
     }
   }
-  for(const [x,y,r,height] of [[11,15,14,48],[38,6,9,21],[52,26,13,35],
-      [24,42,16,30],[54,53,11,45],[8,60,6,16],[34,23,6,20]]){
+  // One broad bank, several separated towers and small satellite groups.
+  // Keep the summed footprint close to the original coverage.
+  for(const [x,y,r,height] of [[10,14,16,36],[32,5,6,17],[49,23,11,45],
+      [24,42,20,47],[52,54,9,21],[8,60,4,12],[34,21,5,20]]){
     const base=9+rand()*5;
     lobe(x,y,base,r*1.25,r*.87,5.4);
     for(let j=0;j<13;j++){

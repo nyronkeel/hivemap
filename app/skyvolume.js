@@ -115,6 +115,9 @@ const skyVolumeGLSL = `
     float amount = clamp(visibility,0.,1.);
     if(amount < .001 || farDistance <= 0. || met.y <= .00001) return base;
     float top = met.y, bottom = min(.00008,.2*top), span = top-bottom;
+    // Crossfade 9–43 km above the deck. A single weight for the camera
+    // keeps the horizon and projected shadows stable while turning.
+    float regional=smoothstep(.00045,.00215,origin.z-top);
     float age = mod(met.x,2400.), blend = smoothstep(.03,.97,age/2400.);
 
     // Clip the view ray against the finite cylindrical layer. Start inside
@@ -142,17 +145,29 @@ const skyVolumeGLSL = `
        && dot(endPoint.xy,endPoint.xy) < radius2) {
       vec3 light = flightSun(endPoint.xy);
       float sunlit = mix(1.,smoothstep(-.04,.22,light.z),sun.w);
-      float offset = max(0.,bottom+.48*span-endPoint.z)/max(.22,light.z);
-      vec2 caster = endPoint.xy+light.xy*offset;
+      vec2 slope = light.xy/max(.22,light.z);
+      float offset = max(0.,bottom+.27*span-endPoint.z);
+      vec2 caster = endPoint.xy+slope*offset;
       if(sunlit > .001 && dot(caster,caster) < radius2) {
         FlightCloud shadow = flightCloudAt(caster,age,blend);
-        float above = 1.-smoothstep(bottom,top,endPoint.z);
         if(shadow.mask>.002){
           vec2 pos=cloudXY(caster-shadow.flow*age),shift=cloudXY(shadow.flow*2400.);
-          vec3 coord=vec3(pos*.183,.11);
-          vec2 warp=advectedNoise(coord,coord+vec3(.183*shift,0.),blend).xy-.5;
-          float mass=cloudSample(vec3(pos+.42*warp,.5/64.),shift,blend).r;
-          base *= 1.-.47*shadow.mask*(.33+.67*mass)*above*sunlit*amount;
+          vec4 field=bankWarp(pos,bankSheet(shift),blend);
+          vec3 warp=field.xyz;
+          float closed=smoothstep(.84,1.,shadow.mask);
+          vec3 structure=bankStructure(shadow.mask,closed,cloudFront(pos,shift,blend),warp);
+          // Correct the first estimate of the caster along the sun ray
+          // using the same moving base and depth as the flight volume.
+          vec2 levels=bankLevels(field,span);
+          float floorZ=bottom+levels.x*span;
+          float centre=floorZ+mix(.30*levels.y,.115,.72*structure.z)*span;
+          pos+=cloudXY(slope*(max(0.,centre-endPoint.z)-offset));
+          vec3 q=vec3(bankFootprint(pos,warp,shift,blend),.5/64.);
+          float mass=bankSample(vec3(pos,0.),q,warp,shift,blend,regional).r;
+          float height=(endPoint.z-floorZ)/span;
+          float towers=mass*structure.y*(1.-smoothstep(.06,levels.y,height));
+          float sheet=max(.22*closed,.74*structure.z)*(1.-smoothstep(.06,.18,height));
+          base *= 1.-.47*shadow.mask*max(towers,sheet)*sunlit*amount;
         }
       }
     }
@@ -183,7 +198,7 @@ const skyVolumeGLSL = `
     #endif
     vec4 cloud=marchBank(first,direction,distanceInCloud,vec2(bottom,top),
                          skyField.flow*2400.,age/2400.,skyField.mask,skyField.profile.z,
-                         light,met.z<.5?6:steps,met.z<.5?-1.:steps>=18?1.:0.);
+                         light,met.z<.5?6:steps,met.z<.5?-1.:steps>=18?1.:0.,regional);
     vec3 lit=cloud.rgb*mix(vec3(.064,.094,.16),vec3(1.),day);
     float alpha=smoothstep(.0,.16,skyField.mask)*(1.-pow(1.-amount,4.))*haze;
     return clamp(mix(base,base*cloud.a+lit,alpha),0.,1.);

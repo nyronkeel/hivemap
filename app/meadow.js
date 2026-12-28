@@ -1,10 +1,10 @@
 'use strict';
-// Local instances only. A 32 m sliding grid stays fixed in world coordinates.
+// Local instances only. Sliding grids stay fixed in world coordinates.
 // The vertex stage reconstructs its roots on the same relief used by rayGap.
-// Compact up to 8² near + 6² far grass tiles and one woodland tile.
+// Compact up to 8² near + 6² far grass tiles or up to 9² woodland tiles.
 // A tile ID stands for 14² deterministic roots. No per-blade buffers,
 // texture uploads or extra draw calls when the camera moves.
-function meadowTiles(out,n,rightX,rightY,s,c,h,woods){
+function meadowTiles(out,n,rightX,rightY,s,c,h,spread){
   let count=0;
   if(h<21)for(const unit of [.25,.5]){
     const side=unit===.25?n:n*.75;
@@ -16,12 +16,25 @@ function meadowTiles(out,n,rightX,rightY,s,c,h,woods){
       const u=(x+7)*unit,v=(y+7)*unit;
       const r2=u*u+v*v;
       if(r2>(radius+margin)**2)continue;
-      if((v*rightX-u*rightY-margin)*c>h*s+.45)continue;
+      const back=v*rightX-u*rightY;
+      if((back-margin)*c>h*s+.45)continue;
+      const far=(margin-back)*c+(h+.29*Math.sqrt(r2)+1.4)*s;
+      if(Math.abs(u*rightX+v*rightY)>margin+spread*far+.3)continue;
       out[count++]=x;out[count++]=y;out[count++]=unit;out[count++]=radius;
     }
   }
-  if(woods){
-    out[count++]=-7;out[count++]=-7;out[count++]=8;out[count++]=53;
+  return count;
+}
+// Keep the nearest nine tiles first. This lets the shadow pass use the
+// same root list and lets the detailed branches use just the centre tile.
+// Four metres divide the 4096 m coordinate wrap exactly.
+function groveTiles(out,rx,ry,s,c,h,compact){
+  const reach=compact?152:204;
+  let count=0;
+  for(let ring=0;ring<=4;ring++)for(let i=-ring;i<=ring;i++)for(let j=-ring;j<=ring;j++){
+    if(Math.max(Math.abs(i),Math.abs(j))!==ring)continue;
+    if(ring>1&&(Math.hypot(i,j)*56>reach+46||((j*rx-i*ry)*56-46)*c>h*s+20))continue;
+    out[count++]=14*i-7;out[count++]=14*j-7;out[count++]=4;out[count++]=reach;
   }
   return count;
 }
@@ -32,9 +45,25 @@ function meadowProgram(gl,batch){
     uniform highp sampler2D ridgeMap, mosaic, closeHeight;
     uniform vec4 groundFrame, groundDetail, lens, basis, weather;
     uniform vec3 patchUV;
-    uniform vec4 tiles[101];
+    uniform vec4 tiles[101], sun;
+    uniform int grove;
+    uniform highp sampler2DArray landUse;
+    uniform vec4 district;
+    uniform vec2 tileEye;
+    uniform vec2 pages[9];
     out vec3 tint;
     out vec3 crown;
+    out vec2 crownTop;
+    out float clearance;
+    // Paired lower/upper XY vertices from Sculta's Z-up trunk.obj.
+    // Only the six side quads are visible between the soil and the crown.
+    const vec2 trunk[12]=vec2[12](
+      vec2(1.,0.),vec2(.32,0.),
+      vec2(.5,.866025),vec2(.16,.277128),
+      vec2(-.5,.866025),vec2(-.16,.277128),
+      vec2(-1.,0.),vec2(-.32,0.),
+      vec2(-.5,-.866025),vec2(-.16,-.277128),
+      vec2(.5,-.866025),vec2(.16,-.277128));
     ${groundHeightGLSL}
     ${coastGLSL}
     vec3 hash3(vec2 p){
@@ -45,6 +74,8 @@ function meadowProgram(gl,batch){
     void main(){
       gl_Position=vec4(2.,2.,2.,1.);tint=vec3(0.);
       crown=vec3(0.,0.,-1.);
+      crownTop=vec2(0.);
+      clearance=1.;
       vec2 right=basis.xy,along=vec2(-right.y,right.x);
       float s=basis.z,c=basis.w;
       vec4 tile=tiles[gl_InstanceID/196];
@@ -56,7 +87,13 @@ function meadowProgram(gl,batch){
       vec3 cell=hash3(mod(id,4096./unit));
       vec2 at=(id-anchor+cell.xy)*unit;
       float d=length(at);
-      if(d>tile.w||dot(at,along)*c>groundFrame.z*s+(tree?6.:.45)||(beyond&&d<weather.w*.049))return;
+      if(d>tile.w||(grove==2&&d>=24.)||(grove==3&&d>=76.))return;
+      if(grove!=3&&dot(at,along)*c>groundFrame.z*s+(tree?20.:.45))return;
+      if(beyond&&d<weather.w*.049)return;
+      if(tree&&grove!=3){
+        float depthMax=max(0.,-dot(at,along)*c+groundFrame.z*s)+20.;
+        if(abs(dot(at,right))>depthMax*(1.+abs(lens.z))/lens.x+16.)return;
+      }
       vec3 hue=textureLod(mosaic,patchUV.xy+at*patchUV.z,0.).rgb;
       float green=smoothstep(-.032,.04,hue.g-hue.r)*smoothstep(.0,.072,hue.g-hue.b);
       if(green<.15||hue.r>.49||weather.z>.12)return;
@@ -68,29 +105,127 @@ function meadowProgram(gl,batch){
       vec2 point=groundFrame.xy+at;
       float clump=textureLod(ridgeMap,point/64.,1.).r;
       float size=smoothstep(.15,.83,clump+.35*cell.z);
-      if(size<.04||cell.z>.94)return;
+      if(!tree&&(size<.04||cell.z>.94))return;
       float amplitude=smoothstep(.15,7.,weather.z*weather.y)*(.74+min(3.,length(groundDetail.xy)*14.));
       float z=dot(groundDetail.xy,at)+amplitude*(groundRipple(point)-groundRipple(groundFrame.xy));
       float flutter=sin(2.4*weather.x+dot(point,vec2(1.15355355,2.300971)));
       float gust=sin(.91*weather.x+dot(point,vec2(.073631,.047553)));
       if(tree){
-        // Three overlapping leaf clusters use the same eighteen vertices
-        // as a grass clump. Keep trunks rooted and fade into distant cover.
-        if(green<.34||cell.z>.51||clump<.41||d<1.6)return;
+        if(green<.3||d<1.6)return;
+        // Site moisture varies across stands. Species, age, bark and crown
+        // spread vary independently inside a stand, including at the seam.
+        vec3 pick=hash3(cell.xy*239.+cell.z*17.);
+        float stand=textureLod(ridgeMap,point/256.,2.).r;
+        float density=smoothstep(.37,.60,clump*.50+stand*.50);
+        if(cell.z>green*mix(.022,.94,density*density))return;
+        // Opaque district features own their trees. In open farm paint
+        // leave occasional volunteers, not a second forest across the crop.
+        if(district.x!=0.||district.y!=0.){
+          vec2 uv=tileEye+mat2(district.xy,district.zw)*at;
+          if(all(greaterThanEqual(uv,vec2(0.)))&&all(lessThan(uv,vec2(3.)))){
+            vec2 page=pages[int(uv.x)+3*int(uv.y)];
+            if(page.y>0.){
+              float cover=textureLod(landUse,vec3(fract(uv),page.x),0.).a;
+              // Retire individual roots over the same fade as the new tile.
+              float keep=cover>.10?0.:(cover>.052?.08:1.);
+              if(fract(cell.x*17.+cell.y*13.)>=mix(1.,keep,page.y))return;
+            }
+          }
+        }
+        bool pine=pick.x<smoothstep(.26,.76,stand+.13*(green-.6));
+        float species=floor(pick.y*3.)+(pine?3.:0.);
+        float fade=(1.-smoothstep(.76*tile.w,tile.w,d))*(1.-smoothstep(122.,218.,groundFrame.z));
+        float tall=(4.0+pick.z*(6.+8.*density)+(pine?2.:0.))*fade*groundDetail.z*bank*smoothstep(1.6,2.4,d);
+        if(tall<.15)return;
         int k=gl_VertexID%6;
-        float branch=float(gl_VertexID/6)-1.;
-        vec2 corner=vec2(k==1||k==2||k==4?1.:0.,k==2||k>=4?1.:0.);
-        float fade=(1.-smoothstep(34.,tile.w,d))*(1.-smoothstep(43.,92.,groundFrame.z));
-        float tall=(5.+8.*size)*fade*groundDetail.z*smoothstep(1.6,3.,d)*bank;
-        if(tall<.05)return;
-        float centre=1.-abs(branch);
-        float y=mix(.26+corner.y*(.55+.06*branch),corner.y,centre);
-        float x=(corner.x-.5)*(.37+.17*centre)+branch*.16;
-        x+=y*y*(.009*flutter+.022*gust);
-        at+=tall*(right*x+along*(.48-y)*s);
-        z+=tall*(.48+(y-.48)*c)-groundFrame.z-.09;
-        crown=vec3(corner*2.-1.,cell.x+2.*centre);
-        tint=mix(vec3(.095,.21,.094),vec3(.34,.445,.152),cell.y)*(.74+.26*y);
+        vec2 uv=vec2(k==1||k==2||k==4?1.:0.,k==2||k>=4?1.:0.);
+        float width=.75+.54*cell.y;
+        float sway=.003*flutter+.008*gust;
+        tint=vec3(.86+.30*cell.x,.91+.19*cell.x,.87+.23*cell.y);
+        float lean=.064*(cell.y-.5);
+        float pixels=sun.w*tall/max(1.,length(vec2(d,groundFrame.z-.5*tall)));
+        float detail=(1.-smoothstep(14.,24.,d))*smoothstep(85.,190.,pixels)
+                      *(1.-smoothstep(21.,32.,groundFrame.z));
+        if(grove==3){
+          // Project a soft footprint down-sun onto the local relief.
+          vec2 dir=length(sun.xy)<.001?vec2(0.,1.):-normalize(sun.xy);
+          float stretch=clamp(length(sun.xy)/max(.2,sun.z),.1,2.4);
+          int patchID=gl_VertexID/6;
+          vec2 q=vec2(patchID%2,patchID/2)+uv-1.;
+          at+=tall*(dir*(.36*stretch+(.40*stretch+.29)*q.y)+vec2(-dir.y,dir.x)*q.x*.33*width);
+          z=dot(groundDetail.xy,at)+amplitude*(groundRipple(groundFrame.xy+at)-groundRipple(groundFrame.xy))+.087;
+          crown=vec3(q,-2.);
+          float fadeShadow=(1.-smoothstep(52.,76.,d))*(1.-smoothstep(67.,106.,groundFrame.z));
+          tint=vec3(.25*smoothstep(-.05,.32,sun.z)*fadeShadow/(1.+.62*stretch));
+        }else if(grove==1){
+          // Retain the inner silhouette between levels. Rotate towards the
+          // overhead projection only in a steep descent.
+          float tilt=smoothstep(.42,.91,s);
+          // Withdraw the baked stem only as its solid counterpart takes
+          // over. Keep the junction below the first branch of each species.
+          float joint=pine?(species==4.?.24:.045):(species==2.?.15:.24);
+          uv.y=mix(joint*smoothstep(.72,1.,detail)*(1.-tilt),1.,uv.y);
+          // In plan view the crown is anchored in map space. Mirror the
+          // footprint after undoing camera yaw, just like district trees.
+          vec2 offset=right*(uv.x-.5)+along*(.5-uv.y);
+          crownTop=vec2(cell.x>.5?-offset.x:offset.x,-offset.y)+.5;
+          float x=mix((uv.x-.5)*width+uv.y*(sway+lean),uv.x-.5,tilt);
+          at+=tall*(right*x+along*(.5-uv.y)*tilt);
+          at+=along*(1.-tilt)*(uv.y-joint)*.052*tall;
+          z+=tall*mix(uv.y,.56,tilt)-.12;
+          crown=vec3(cell.x>.5?1.-uv.x:uv.x,uv.y,species);
+          tint*=mix(.58+.40*uv.y+.23*x*dot(sun.xy,right),.78,tilt);
+        }else{
+          // Six tapered trunk faces and 24 branch sprays in staggered whorls.
+          // Their length varies continuously with the projected size.
+          if(detail<.01)return;
+          float limb=float(gl_VertexID/6)-6.;
+          if(limb<0.){
+            int corner=(gl_VertexID/6+int(uv.x))%6;
+            vec2 axis=vec2(cos(cell.y),sin(cell.y));
+            vec2 stem=mat2(axis,vec2(-axis.y,axis.x))*trunk[2*corner+int(uv.y)];
+            float y=uv.y*(pine?.40:.53);
+            float radius=pine?.014:(species==1.?.012:.020);
+            at+=tall*(stem*radius*width*detail+right*(sway+lean)*y);
+            z+=tall*y-.17;
+            tint=(species==1.?vec3(.46,.43,.38):vec3(.24,.18,.13))*
+                 (.57+.36*max(0.,dot(normalize(stem),sun.xy))-.12*uv.y);
+            crown=vec3((limb+uv.x)/6.,uv.y,-3.);
+          }else{
+            vec3 seed=hash3(147.*cell.xy+limb*7.31);
+            float a=limb*2.399963+cell.y*6.28+.47*seed.y;
+            vec2 dir=vec2(cos(a),sin(a));
+            float t=(limb+seed.x)/24.;
+            float low=pine?(species==4.?.35:.17):(species==2.?.24:.34);
+            float base=mix(low,.845,t);
+            float reach=(pine?mix(.24,.065,t):.25-.52*(t-.46)*(t-.46))*(.85+.52*seed.z)*width*detail;
+            // Roll each spray about its own woody axis. Project its width
+            // perpendicular to the actual ray from the eye to the branch,
+            // so oblique boughs do not collapse into parallel slivers.
+            float lift=pine?(.16*t-.058):(.095+.095*(1.-t));
+            vec3 limbAxis=vec3(dir*reach,lift*detail);
+            vec3 root=vec3(at,z+base*tall-groundFrame.z);
+            vec3 side=cross(limbAxis,normalize(root));
+            float visibleLength=length(side);
+            side*=min(1.16,reach/max(.001,visibleLength));
+            vec3 offset=limbAxis*uv.y+side*(uv.x-.5);
+            float y=base+offset.z;
+            at+=tall*(offset.xy+right*(sway+lean)*y);
+            z+=tall*y;
+            crown=vec3(uv,pine?14.+step(.5,seed.y):(species==1.?13.:12.));
+            tint*=.31+.25*t+.15*max(0.,dot(sun.xy,dir))+.51*uv.y;
+          }
+        }
+        z-=groundFrame.z;
+        // Where the districts have cleared terrain depth, check the
+        // intervening relief along the actual sightline. The plane term
+        // is linear and only the unresolved height ripple needs sampling.
+        if((district.x!=0.||district.y!=0.)&&d>8.&&groundFrame.z<12.){
+          float eye=groundRipple(groundFrame.xy);
+          float rise=z-dot(groundDetail.xy,at);
+          clearance=groundFrame.z+min(.42*rise-amplitude*(groundRipple(groundFrame.xy+.42*at)-eye),
+                                      .78*rise-amplitude*(groundRipple(groundFrame.xy+.78*at)-eye));
+        }
       }else{
         float blade=float(gl_VertexID/3);
         float k=float(gl_VertexID%3);
@@ -116,26 +251,44 @@ function meadowProgram(gl,batch){
       vec2 screen=vec2(dot(at,right),-s*back+c*z);
       float w=-c*back-s*z;
       float depth=w>.012?(w-2.)*w/(w+2.):-w-.02;
+      if(tree&&(district.x!=0.||district.y!=0.))depth=w*.99999-.42;
       gl_Position=vec4(screen*lens.xy+lens.zw*w,depth,w);
     }`);
   job.shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
     in vec3 tint,crown;
+    in vec2 crownTop;
+    in float clearance;
     uniform vec3 light;
+    uniform highp sampler2D ridgeMap;
+    uniform vec4 basis;
+    ${foliageGLSL}
     out vec4 color;
     void main(){
+      if(clearance<0.)discard;
       vec3 rgb=tint;
-      if(crown.z>=0.){
-        bool trunk=crown.z>1.;
-        vec2 p=crown.xy;
-        vec2 q=vec2(p.x,(p.y-(trunk?.24:0.))*(trunk?1.33:1.));
-        float aa=1.-smoothstep(.015,.09,fwidth(p.y));
-        vec2 tile=floor(p*21.+fract(crown.z)*50.);
-        float leaf=mix(.5,fract(52.982*fract(dot(tile,vec2(.06711,.00584)))),aa);
-        if(dot(q,q)>.81+.31*leaf){
-          if(!trunk||abs(p.x)>.049||p.y>0.)discard;
-          rgb=vec3(.22,.15,.091);
-        }else rgb*=(.86+.25*q.y-.14*q.x)*(.78+.46*leaf);
+      float kind=round(crown.z);
+      if(kind>=0.){
+        vec4 leaf=foliageSample(kind,crown.xy);
+        if(kind<6.&&basis.z>.42){
+          vec4 top=foliageSample(kind+6.,crownTop);
+          if(any(greaterThan(abs(crownTop-.5),vec2(.5))))top.a=0.;
+          float w=smoothstep(.42,.91,basis.z);
+          vec2 weights=vec2((1.-w)*leaf.a,w*top.a);
+          leaf.a=weights.x+weights.y;
+          leaf.rgb=(weights.x*leaf.rgb+weights.y*top.rgb)/max(.001,leaf.a);
+        }
+        float footprint=max(fwidth(crown.x),fwidth(crown.y));
+        if(leaf.a<mix(.48,.16,smoothstep(.005,.062,footprint)))discard;
+        rgb*=leaf.rgb;
+      }else if(kind== -2.){
+        color=vec4(0.,0.,0.,tint.r*(1.-smoothstep(.02,1.,dot(crown.xy,crown.xy))));
+        return;
+      }else if(kind== -3.){
+        vec2 bark=vec2(crown.x,.41*crown.y);
+        float groove=texture(ridgeMap,bark*.25).r;
+        float grain=texture(ridgeMap,bark+groove*.02).r;
+        rgb*=.53+.60*groove+.42*grain;
       }
       color=vec4(rgb*light,1.);
     }`);
@@ -143,6 +296,7 @@ function meadowProgram(gl,batch){
 }
 function createMeadow(gl,main){
   const tiles=new Float32Array(101*4);
+  const pages=new Float32Array(18);
   let pending=false,program=null,u,geometry,release=0;
   async function prepare(){
     pending=true;
@@ -154,14 +308,14 @@ function createMeadow(gl,main){
       // The vertex shader generates six triangles per clump from the IDs.
       geometry=new THREE.InstancedBufferGeometry();
       geometry.setDrawRange(0,18);
-      u=Object.fromEntries(['ridgeMap','mosaic','closeHeight','coastAxes','patchUV','tiles[0]','groundFrame','groundDetail','lens','basis','weather','light']
+      u=Object.fromEntries(['ridgeMap','mosaic','closeHeight','coastAxes','patchUV','tiles[0]','groundFrame','groundDetail','lens','basis','weather','light','grove','sun','foliage','landUse','tileEye','district','pages[0]']
         .map(k=>[k,gl.getUniformLocation(program,k)]));
       dirty=true;
     }catch(error){console.warn(error)}
   }
-  function visible(f,fields){
+  function visible(f,fields,woods){
     const elevation=f.gain>0?f.floor/f.gain:0;
-    const show=f.blend>.99&&f.alt*20000000<92&&fields[0].texture&&elevation>1e-6&&elevation<.121;
+    const show=f.blend>.99&&f.alt*20000000<(woods?218:21)&&fields[0].texture&&elevation>1e-6&&elevation<.121;
     if(!show){
       if(program&&!release)release=setTimeout(()=>{
         geometry.dispose();geometry=null;
@@ -176,6 +330,8 @@ function createMeadow(gl,main){
   function draw(v,o,sky,patch,fields,axes){
     const f=v.flight;
     gl.useProgram(program);
+    gl.uniform1i(u.landUse,2);
+    gl.uniform4f(u.district,0,0,0,0);
     gl.uniform1i(u.ridgeMap,14);gl.uniform1i(u.mosaic,8);
     gl.uniform1i(u.closeHeight,13);gl.uniformMatrix4x2fv(u.coastAxes,false,axes);
     gl.uniform3f(u.patchUV,(patch[0]+f.ex*patch[2]*OUTER_RATIO)*patch[3],
@@ -187,18 +343,62 @@ function createMeadow(gl,main){
     gl.uniform4f(u.weather,o.waveTime,f.gain*20000000,(f.z+f.D*v.s-f.alt)/f.gain,n);
     const lat=Carto.latitude(Math.min(.99,Math.hypot(f.ex,f.ey)));
     const lon=Carto.inverse(lat,Math.atan2(f.ex,f.ey)/RAD);
-    const alt=Math.sin(lat*RAD)*Math.sin(sky.sun.lat*RAD)+Math.cos(lat*RAD)*Math.cos(sky.sun.lat*RAD)*Math.cos((lon-sky.sun.lon)*RAD);
+    const {east,south,alt}=districtLight(sky.sun,lat*RAD,lon);
     const day=o.shading?ease01((alt+.19)/.44):1;
     const b=o.brightness*.01;
     gl.uniform3f(u.light,b*(.115+.885*day),b*(.19+.81*day),b*(.30+.7*day));
     groundFrame(gl,u.groundFrame,u.groundDetail,fields,f);
-    const count=meadowTiles(tiles,n,Math.cos(v.a),-Math.sin(v.a),v.s,v.c,f.alt*MODEL_RADIUS_KM*1000,o.woods);
+    const material=mapEngines.get(gl).materials.get(program);
+    const pass=(id,vertices,roots)=>{
+      gl.uniform1i(u.grove,id);
+      geometry.setDrawRange(0,vertices);
+      geometry.instanceCount=roots;
+      renderMapMesh(gl,geometry,material);
+    };
+    const h=f.alt*MODEL_RADIUS_KM*1000,rx=Math.cos(v.a),ry=-Math.sin(v.a);
+    const spread=Math.max(f.x0,innerWidth-f.x0)/focal;
+    const count=meadowTiles(tiles,n,rx,ry,v.s,v.c,h,spread);
     if(count){
       gl.uniform4fv(u['tiles[0]'],tiles,0,count);
-      geometry.instanceCount=count/4*196;
-      renderMapMesh(gl,geometry,mapEngines.get(gl).materials.get(program));
+      pass(0,18,count/4*196);
     }
+    const ready=o.woods&&bindFoliage(gl,u.foliage,12);
     gl.useProgram(main);
+    if(!ready)return;
+    // The district starts a new depth buffer. Insert the canopy there
+    // when present so distant traffic cannot be painted over a near trunk.
+    // With no district, draw against the existing ray-marched depth.
+    return function canopy(anchor,stream,skyFade){
+      if(skyFade===1)return;
+      gl.useProgram(program);
+      if(anchor){
+        const {m:[a,b,c,d],ox,oy,left,top}=anchor,det=a*d-b*c;
+        pages.fill(0);
+        for(const [t,opacity] of stream){
+          const x=t.x-left,y=t.y-top;
+          if(x<0||y<0||x>=3||y>=3)continue;
+          const i=2*(x+3*y);
+          pages[i]=t.slot;pages[i+1]=opacity;
+        }
+        gl.uniform2fv(u['pages[0]'],pages);
+        gl.uniform4f(u.district,d/det,-b/det,-c/det,a/det);
+        gl.uniform2f(u.tileEye,ox,oy);
+      }
+      const bearing=Math.atan2(f.ex,f.ey);
+      if(o.shading)gl.uniform4f(u.sun,east*Math.cos(bearing)+south*Math.sin(bearing),
+        south*Math.cos(bearing)-east*Math.sin(bearing),alt,focal);
+      else gl.uniform4f(u.sun,-.69,-.47,.66,focal);
+      const groves=groveTiles(tiles,rx,ry,v.s,v.c,h,n<112);
+      gl.uniform4fv(u['tiles[0]'],tiles,0,groves);
+      if(h<106&&(!o.shading||alt>-.05)){
+        material.depthWrite=false;material.blending=THREE.NormalBlending;material.transparent=true;
+        pass(3,24,9*196);
+        material.depthWrite=true;material.blending=THREE.NoBlending;material.transparent=false;
+      }
+      pass(1,6,groves/4*196);
+      if(h<32)pass(2,180,196);
+      gl.useProgram(main);
+    };
   }
   return {draw,visible};
 }

@@ -63,7 +63,7 @@ if args.refresh_textures:
             channel=raw if key=='moon' else raw.getchannel(0)
             channel.resize(size,Image.Resampling.LANCZOS).save(tmp,'PNG',compress_level=4)
         tmp.replace(target)
-for key in ('realms','hive','basin','overview'):
+for key in ('realms','hive','basin','overview','woodland'):
     if tile_size((root/files[key]).read_bytes())!=(2048,2048):
         raise ValueError(f'Invalid texture dimensions for {key}')
 
@@ -229,6 +229,11 @@ tmp=dst.with_suffix('.html.part')
 with tmp.open('w') as stream:
     stream.write(re.sub(script_pattern,'',pref,flags=re.M))
     stream.write(reader)
+    # The same tree cutouts are shared across both ground styles.
+    woodland=image_uri('woodland')
+    (root/files['woodland']).with_name('ground-woodland.js').write_text(
+        "globalThis.woodlandAsset='"+woodland+"';\n")
+    asset(stream,'woodland',woodland)
     for prefix in ('','generated/'):
         for name in ('ground','ground-shape'):
             path=blobs/prefix/'base'/(name+'.webp')

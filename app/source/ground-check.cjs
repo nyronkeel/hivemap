@@ -411,7 +411,72 @@ async function testCache(width,surfacePrefix=''){
   bind(6000);assert.equal(pending.length,1);bind(0);pending.shift()();await Promise.resolve();
   assert.equal(textures.size,0);assert.equal(closed,3);assert.equal(pending.length,0);
 }
+// The same atlas is shared by the district and rural passes. Dropping a
+// context while decoding cannot upload old foliage into its replacement.
+async function woodland(){
+  const pending=[],listeners=new Map(),textures=new Set(),params=new Map();
+  class Image{
+    decode(){
+      assert.equal(this.src,'trees');
+      this.naturalWidth=this.naturalHeight=2048;
+      return new Promise(resolve=>pending.push(resolve));
+    }
+  }
+  const gl={
+    canvas:{addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k)},
+    TEXTURE_BINDING_2D:1,UNPACK_PREMULTIPLY_ALPHA_WEBGL:2,UNPACK_FLIP_Y_WEBGL:3,
+    createTexture(){const t={};textures.add(t);return t},
+    deleteTexture:t=>textures.delete(t),isContextLost:()=>false,
+    getParameter:k=>params.get(k),bindTexture:(_,t)=>params.set(1,t),
+    pixelStorei:(k,v)=>params.set(k,v),texParameteri(){},texImage2D(){},
+    generateMipmap(){assert.equal(params.get(2),true);assert.equal(params.get(3),false)}
+  };
+  const {prepare,release,groves,foliageStats}=Function('Image','surfaceFiles','location',[
+    read('forest'),read('meadow'),'let dirty=false;return {prepare:prepareFoliage,release:releaseFoliage,groves:groveTiles,foliageStats}'
+  ].join('\n'))(Image,{woodland:'trees'},{protocol:'http:'});
+  function stats(active=true,loading=false){
+    const state={loading};
+    foliageStats(gl,state,active);
+    return state;
+  }
+  assert(!stats().loading);
+  const first=prepare(gl);
+  assert.equal(first,prepare(gl));assert.equal(pending.length,1);
+  assert(stats().loading&&!stats(false).loading,'only visible woodland holds a snapshot');
+  listeners.get('webglcontextlost')();
+  assert(!stats().loading);
+  const next=prepare(gl);
+  pending.shift()();await Promise.resolve();
+  assert(!first.ready&&!next.ready&&stats().loading);
+  params.set(1,'road');params.set(2,false);params.set(3,true);
+  pending.shift()();await Promise.resolve();
+  assert.deepEqual([...params.values()],['road',false,true]);
+  assert(next.ready&&next.bytes===22369280);
+  assert.deepEqual(stats(),{loading:false,woodlandBytes:next.bytes});
+  assert(stats(true,true).loading,'preserve pending terrain loads');
+  release(gl);assert.equal(listeners.size+textures.size,0);
+  const failed=prepare(gl);
+  failed.retry=performance.now()+15000;
+  assert(!stats().loading,'a retry timer is not an active decode');
+  release(gl);pending.shift()();await Promise.resolve();
+
+  const tiles=new Float32Array(101*4);
+  for(const mobile of [false,true])for(const h of [1.8,45,190])for(let a=0;a<6.28;a+=.29){
+    const n=groves(tiles,Math.cos(a),Math.sin(a),.3,Math.sqrt(.91),h,mobile);
+    assert(n>=36&&n<=tiles.length);
+    assert.deepEqual([...tiles.slice(0,3)],[-7,-7,4]);
+    const unique=new Set();
+    for(let i=0;i<n;i+=4){
+      const [x,y,cell]=tiles.subarray(i,i+3);
+      assert.equal(4096%cell,0);
+      if(i<36)assert(Math.max(Math.abs(x+7),Math.abs(y+7))<=14);
+      unique.add(x+','+y);
+    }
+    assert.equal(unique.size,n/4);
+  }
+}
 (async()=>{
+  await woodland();
   await testCache(1120);await testCache(390,'generated/');
   console.log('OK — '+poses+' near poses, eye clearance, picking, serial decode, cancellation, release and sampler restoration');
 })().catch(err=>{console.error(err);process.exitCode=1});
