@@ -116,23 +116,27 @@ function cityProgram(gl,batch){
     }else if(kind==2){
       vec2 corner=extra.xy;
       float tall=pos.z;
-      // The canopy faces the lens even from directly above.
-      offset=right*(corner.x-.5)*tall*.95+along*(.5-corner.y)*basis.z*tall;
+      // Vertical profiles stay exactly rooted, even beside the eye.
+      // A steep descent gradually tilts the quad through the crown.
+      float top=smoothstep(.46,.93,basis.z);
+      offset=(right*(corner.x-.5)+along*(.5-corner.y)*basis.z*top)*tall;
       // Two wind frequencies, pinned at the roots. Share the existing
       // weather clock and vary the phase per planted tree.
       float phase=pos.w*19.+dot(pos.xy,vec2(12.,17.));
       float gust=sin(swell.x*1.65+phase)+.36*sin(swell.x*3.1+phase*.6);
-      offset+=vec2(.73,.41)*(.013*tall*corner.y*min(1.25,swell.y)*gust);
-      h=tall*(.5+(corner.y-.5)*basis.w);
+      float sway=mix(corner.y,.68,top);
+      offset+=vec2(.73,.41)*(.013*tall*sway*min(1.25,swell.y)*gust);
+      h=tall*mix(corner.y,.59+(corner.y-.5)*basis.w,top);
       // Reuse the flat wall parameters to keep the crown seed identical
       // across both triangles while the camera and wind move the quad.
-      facadeData=vec4(pos.w,fract(phase*.753),0.,0.);
+      float species=pos.w<.72?floor(pos.w*(3./.72)):3.+floor((pos.w-.72)*(3./.28));
+      facadeData=vec4(min(5.,species),fract(phase*.753),0.,top);
       // All four corners use the root UV. Pass its tile fade flat so the
       // fragment shader only has to resolve the leaves and trunk.
       float available;
       facadeData.z=tileAlpha(uv,uv+chunk.xy,available);
       if(any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.))))facadeData.z=0.;
-      coord.zw=corner;meta.zw=basis.zw;
+      coord.zw=corner;meta.zw=normalize(mix(vec2(0.,1.),basis.zw,top));
       meta.xy=normalize(vec2(dot(right,frame[0]),dot(right,frame[1])));
     }
     coord.xy=uv;
@@ -193,7 +197,7 @@ function cityProgram(gl,batch){
   in float column;
   flat in vec4 facadeData;
   out vec4 color;
-  ${ground?waterGLSL:''}
+  ${ground?waterGLSL:foliageGLSL}
   float hash(vec2 p){
     vec3 v=fract(p.xyx*vec3(.1231,.1177,.1001));v+=dot(v,v.zxy+33.33);
     return fract((v.x+v.y)*v.z);
@@ -602,71 +606,45 @@ function cityProgram(gl,batch){
     return wall*ao+(reflection+vec3(1.,.72,.42)*shopLight)*window*(1.-.84*bar*resolved);
   }
   vec3 tree(inout float opacity){
-    vec2 p=coord.zw*2.-1.,fw=fwidth(p);
-    float pixel=max(fw.x,fw.y),aa=clamp(.65*pixel,.002,.14);
-    float r=facadeData.x,j=facadeData.y*2.-1.,k=fract(r*19.)*2.-1.;
-    // Project the root and crown centres onto the same camera-facing plane.
-    // The trunk naturally retreats behind the leaves in a top-down view.
-    float upright=meta.w;
-    vec2 q=vec2(p.x/(.69+.20*r),(p.y-.205*upright)*1.32);
-    q.x*=1.+.43*smoothstep(.70,.92,r)*(q.y+.61)*upright;
-    // Four offset branch masses and a central volume on one instanced
-    // quad. Each channel stores a squared front depth along the view ray.
-    vec4 dx=q.x-vec4(-.40+.04*j,.41+.04*k,.15*k,-.20*j);
-    vec4 dy=q.y-vec4(-.09+.17*k,.02-.19*k,.41+.025*j,-.39+.05*k);
-    vec4 radius=vec4(.54+.03*j,.53-.03*j,.50+.025*k,.48-.04*k);
-    vec4 depth=radius*radius-dx*dx-dy*dy;
-    float core=.225-.63*dot(q,q);
-    float front=max(core,max(max(depth.x,depth.y),max(depth.z,depth.w)));
-    float leaf=0.,tips=0.;
-    // Fade out only the unresolved detail, never the main silhouette.
-    if(pixel<.24&&front>-.21){
-      // Share one silhouette at every distance. Resolve sprays and leaf
-      // gaps only while the projected area can support their frequency.
-      vec2 uv=mat2(.8,.6,-.6,.8)*q+facadeData.xy*13.;
-      leaf=leafGroup(uv*5.8)*(1.-smoothstep(.078,.24,pixel));
-      if(pixel<.075)leaf+=.76*leafGroup(q*19.7+facadeData.xy*71.)*(1.-smoothstep(.02,.075,pixel));
-      if(pixel<.032){
-        tips=leafGroup(uv*vec2(57.,78.))*(1.-smoothstep(.007,.032,pixel));
-        if(pixel<.014)tips+=.78*leafGroup(q*vec2(141.,108.)+r*31.)*(1.-smoothstep(.003,.014,pixel));
-      }
+    // One instance, one depth sample. Only the oblique transition needs
+    // both projections. Keep the overhead crown fixed to the map axes.
+    float species=facadeData.x,variation=facadeData.y,top=facadeData.w;
+    vec2 p=coord.zw-.5;
+    vec4 leaf=vec4(0.);
+    if(top<1.){
+      vec2 uv=coord.zw;
+      if(variation<.5)uv.x=1.-uv.x;
+      leaf=foliageSample(species,uv);
+      leaf.rgb*=leaf.a;
     }
-    float edge=front+.235*leaf+.205*tips;
-    if(edge<aa&&p.y<.24*upright&&p.y>=-upright){
-      float rise=p.y+upright;
-      float x=p.x-rise*(.045*k+.018*sin(9.*p.y+6.*r));
-      float radius=(.017+.014*r)*(1.-.56*rise)+.012*(1.-smoothstep(0.,.09,rise));
-      float trunk=radius-abs(x);
-      float side=sign(x);
-      float twig=abs(x)-(.56+.11*j*side)*(rise-.40-.09*k*side);
-      float fork=min(rise-.41-.09*k*side,.012-.009*rise-abs(twig));
-      float bark=max(trunk,fork);
-      if(bark>edge){
-        opacity*=smoothstep(-aa,aa,bark);
-        float grain=pixel<.026?leafGroup(vec2(x*155.,p.y*19.+r*57.))*(1.-smoothstep(.005,.026,pixel)):0.;
-        float roundness=sqrt(clamp(bark/max(.003,radius),0.,1.));
-        float light=.54+.5*roundness+.35*grain+.17*side*dot(meta.xy,solar.xy);
-        return vec3(.251,.204,.156)*light*(.6+.4*smoothstep(0.,.14,rise));
-      }
+    if(top>0.){
+      vec2 uv=mat2(meta.xy,vec2(meta.y,-meta.x))*p;
+      if(variation<.5)uv.x=-uv.x;
+      if(fract(4.*variation)<.5)uv.y=-uv.y;
+      vec4 crown=foliageSample(species+6.,uv+.5);
+      crown.a*=float(max(abs(uv.x),abs(uv.y))<=.5);
+      leaf=mix(leaf,vec4(crown.rgb*crown.a,crown.a),top);
     }
-    if(edge<=-aa)discard;
-    opacity*=smoothstep(-aa,aa,edge);
-    // Blend nearby normals. Intersections receive less sky light, while
-    // the outer clusters catch direct light and transmit a little at the rim.
-    vec4 weight=max(vec4(0.),depth-front+.075);
-    float center=max(0.,core-front+.075);
-    float sum=dot(weight,vec4(1.))+center;
-    vec2 slope=(vec2(dot(weight,dx),dot(weight,dy))+.63*center*q)/sum;
-    float z=sqrt(max(.002,front));
-    vec3 n=normalize(vec3(slope,z));
+    // Mips integrate the tiny gaps between sprays. As the tree recedes
+    // lower the cutout threshold while keeping the canopy core opaque.
+    vec2 footprint=fwidth(p);
+    float distant=smoothstep(.02,.23,max(footprint.x,footprint.y));
+    float edge=mix(.36,.14,distant);
+    float aa=clamp(.42*fwidth(leaf.a),.045,.16);
+    if(leaf.a<=max(.025,edge-aa))discard;
+    opacity*=smoothstep(edge-aa,edge+aa,leaf.a);
+    vec3 albedo=leaf.rgb/leaf.a;
+    // The atlas supplies branch occlusion. Modulate only the broad
+    // sun-facing side, preserving the baked detail under overcast skies.
     float back=dot(vec2(-meta.y,meta.x),solar.xy);
-    vec3 sun=vec3(dot(meta.xy,solar.xy),solar.z*upright-back*meta.z,back*upright+solar.z*meta.z);
-    float side=dot(n,sun),direct=sunlight();
-    float shade=.64+.53*z+.18*q.y*upright-.22*smoothstep(.075,.21,sum)+.74*leaf;
-    vec3 foliage=mix(vec3(.084,.176,.085),vec3(.285,.374,.125),r);
-    foliage*=max(.15,shade+direct*.54*max(0.,side)+tips*.97);
-    float glint=smoothstep(.19,.62,tips+.28*leaf);
-    return foliage+vec3(.162,.168,.052)*direct*(max(0.,-side)*(1.-n.z)+glint);
+    vec3 sun=vec3(dot(meta.xy,solar.xy),solar.z*meta.w-back*meta.z,back*meta.w+solar.z*meta.z);
+    vec2 slope=vec2(p.x,p.y-.10*meta.w)*2.;
+    float incidence=dot(normalize(vec3(slope,.58)),sun);
+    float direct=sunlight();
+    float diffuse=mix(.91,.70+.39*max(0.,incidence),direct);
+    float rim=max(0.,-incidence)*smoothstep(.42,.90,length(slope))*direct;
+    vec3 tint=mix(vec3(.91,.96,1.),vec3(1.09,1.04,.91),variation);
+    return albedo*tint*(diffuse+vec3(.21,.16,.045)*rim);
   }
   // Metric coordinates along/across the span keep the paint and timber
   // attached to the deck while the elevation layer comes into focus.
@@ -879,6 +857,11 @@ function cityProgram(gl,batch){
       // Show their water before fading in the surrounding roads, retaining
       // the shared, continuous alpha at the edge of a loaded section.
       a=mix(a,available,wet*coverage);
+      // Tints of open land should give way to the continuous landscape
+      // well before the rectangular edge of the streamed window.
+      vec2 offset=st-focus.xy;
+      float tint=(1.-smoothstep(.28,.5,coverage))*smoothstep(.035,.09,data.g-data.b);
+      coverage*=1.-tint*smoothstep(.04,1.,dot(offset,offset));
       a*=mix(coverage+coverage*(1.-coverage)*night,1.,weather.w);
       rgb=data.rgb;
       if(wet>0.){
@@ -1139,7 +1122,7 @@ function cityProgram(gl,batch){
         vec3 first=vec3(cloudFlow.xy,bankParams.z)+ray*enter;
         vec3 sunDir=normalize(vec3(cloudLight,weather.y));
         vec4 cloud=marchBank(first,ray,path,vec2(bottom,top),travel,phase,weather.x,
-                            .33,sunDir,int(bankParams.w),bankParams.w<6.?-1.:bankParams.w>=18.?1.:0.);
+                            .33,sunDir,int(bankParams.w),bankParams.w<6.?-1.:bankParams.w>=18.?1.:0.,0.);
         float haze=1.-smoothstep(.003,.032,enter)*(1.-smoothstep(.01,.14,abs(ray.z)));
         sky=mix(sky,cloud.rgb+sky*cloud.a,haze*bankParams.y*smoothstep(.0,.16,weather.x));
       }
@@ -1490,18 +1473,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     g.bytes=data.byteLength+corners.array.byteLength+g.index.array.byteLength+(bounds?.byteLength||0);
     return g;
   }
-  // Keep a 16×16 occupancy map after the GPU releases the mesh. Use the
-  // actual footprints and roads, not the bounding box of a coastal town.
-  function occupied(mesh,paths){
+  // Only building footprints can take over the horizon automatically.
+  // A road crossing open fields still needs the terrain on either side.
+  function occupied(mesh){
     const cells=new Uint16Array(16);
-    function mark(x,y){
+    for(let i=0;i<mesh.length;i+=24){
+      const x=mesh[i],y=mesh[i+1];
       if(x>=0&&x<1&&y>=0&&y<1)cells[y*16|0]|=1<<(x*16|0);
-    }
-    for(let i=0;i<mesh.length;i+=24)mark(mesh[i],mesh[i+1]);
-    if(paths)for(let i=0;i<paths.length;i+=4){
-      const x=paths[i],y=paths[i+1],dx=paths[i+2]-x,dy=paths[i+3]-y;
-      const steps=Math.min(32,Math.max(1,Math.ceil(16*Math.max(Math.abs(dx),Math.abs(dy)))));
-      for(let j=0;j<=steps;j++)mark(x+dx*j/steps,y+dy*j/steps);
     }
     return cells;
   }
@@ -1533,7 +1511,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     }
     if(!riverPending&&(data.counts?.roadCells||data.counts?.bridgeCells)&&
        (outliers.length||riverWork&&[...stream.tiles.values()].some(tile=>tile.riverCells)))riverPending=true;
-    t.occupied=occupied(data.mesh,data.paths);
+    t.occupied=occupied(data.mesh);
     t.trees=trees(data.trees);
   },t=>{shadow=null;pages.delete(t);t.blocks?.dispose();t.trees?.dispose();t.bridges?.dispose()},pixels=>{
     samples??=new Float32Array(192*192);
@@ -1620,7 +1598,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       u=uniforms(p,[...common,'paint','spectrum','street','inset','roadAtlas','roadNear','roadFar','aggregate','banks','coast','shadowMap','occlusion',
         'foundations','shelter','insetScale','waterOrigin','waterBend','waterPhase','waterTap','tracks[0]','curvature']);
       meshProgram=pair.mesh;
-      meshU=uniforms(meshProgram,[...common,'kind']);
+      meshU=uniforms(meshProgram,[...common,'kind','foliage']);
       program=p;dirty=true;
     }catch(error){failed=true;stop();console.warn(error);dirty=true}
   }
@@ -1689,22 +1667,22 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   // A fixed neighbourhood of the eye overlaps both sides of tile seams.
   // Each occupied cell contributes its own smooth falloff in map space.
   function districtAmount(t,u,v){
-    if(!(t.counts.roads||t.counts.buildings))return 0;
+    if(!t.counts.buildings)return 0;
     const gap=Math.max(0,Math.abs(u-.5)-.5,Math.abs(v-.5)-.5);
     if(gap>=.25)return 0;
     if(!t.occupied)return 0;
     const x=u*16-.5,y=v*16-.5;
-    let best=16;
-    for(let j=Math.max(0,Math.ceil(y-4));j<16&&j<=y+4;j++){
+    let weight=0;
+    for(let j=Math.max(0,Math.ceil(y-3));j<16&&j<=y+3;j++){
       let row=t.occupied[j];
       while(row){
         const i=31-Math.clz32(row);
         row^=1<<i;
-        best=Math.min(best,(i-x)**2+(j-y)**2);
-        if(best<=4)return 1;
+        weight+=ease01((9-(i-x)**2-(j-y)**2)/6);
+        if(weight>=8)return 8;
       }
     }
-    return ease01((16-best)/12);
+    return weight;
   }
   function landWeight(t,u,v){
     if(!t?.dry)return 1;
@@ -1871,12 +1849,15 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(!ready)return 0;
         if(!fade)continue;
       }
-      if(f.street||dense===1)continue;
+      if(near>=8&&(f.street||dense===1))continue;
       const w=districtAmount(t,x-t.x,y-t.y);
-      near=Math.max(near,w);
-      dense=Math.max(dense,w*ease01(Math.min((t.counts.buildings-1)/23,(t.counts.roads-1)/11)));
+      near+=w;
+      dense=Math.max(dense,Math.min(1,w/8)*ease01(Math.min((t.counts.buildings-1)/23,(t.counts.roads-1)/11)));
     }
-    if(f.street)return f.street.weight*ready;
+    // A single farmstead can straddle four occupancy cells. Accumulate
+    // neighbours across seams before deciding to replace the landscape.
+    near=ease01((near-4)/4);
+    if(f.street)return f.street.weight*ready*near;
     if(!near)return 0;
     const i=Math.floor(x),j=Math.floor(y);
     const ground=landWeight(stream.tiles.get(tileKey(i,j)),x-i,y-j);
@@ -2015,7 +1996,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const tile=stream.tiles.get(tileKey(gridLeft+1,gridTop+1));
     return !!tile&&!tile.error&&(!program||!tile.born);
   }
-  function draw(v,o,sky,scale){
+  function draw(v,o,sky,scale,insertCanopy){
     const f=v.flight,D=f.D*2e7;
     const near=scale>2100&&D<6800;
     const enabled=useOnline(o);
@@ -2244,6 +2225,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // Ease on a logarithmic range like the underlying district. Leave
     // the final octave for street detail once the silhouettes are solid.
     const volume=ease01(Math.log(6400/Math.max(960,D))/Math.log(6400/960));
+    if(volume&&treeSlots){
+      // The sky uses the independent 3D target on unit 12. Wait for the
+      // atlas before exposing either trees or their cached shadow mask.
+      gl.useProgram(meshProgram);
+      if(!bindFoliage(gl,meshU.foliage,12))treeSlots=0;
+      gl.useProgram(program);
+    }
     // Both sources use one cached mask. Fade to zero at sunset before
     // changing direction, with no second pass or solar glare at night.
     const key=alt>0?sun:lunar;
@@ -2257,7 +2245,6 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const shadowAmount=cast?volume*direct*(1-.56*cover):0;
     if(cast)gl.uniform4f(u.shadowMap,cast.cx,cast.cy,.5/cast.half,shadowAmount);
     else gl.uniform4f(u.shadowMap,0,0,0,0);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
     let material=materials.get(program);
     let changing=stream.demReady()&&now-demBorn<450||patch&&now-patch.born<250||
       visible.horizon&&skyline.changing();
@@ -2340,6 +2327,12 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       changing||=fade<1;
       if((lensPose||fadeSky>0||localView>0||tileDistance(t,anchor)<reach)&&inFront(t))list.push([t,fade]);
     }
+    // Keep terrain depth until a mapped surface actually reaches the grove.
+    const shared=insertCanopy&&list.some(([t,fade])=>fade>0&&tileDistance(t,anchor)<250);
+    if(insertCanopy&&!shared)insertCanopy();
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    if(shared)insertCanopy(anchor,list,fadeSky);
+    if(insertCanopy)gl.useProgram(program);
     function neighbor(x,y,fade){
       const t=stream.tiles.get(tileKey(x,y));
       return Math.min(fade,tileOpacity(t,now));

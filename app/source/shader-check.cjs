@@ -57,7 +57,7 @@ const earth=read('surface').split('  const small=compact||')[0]+`
 const run=Function('Hive','gl','batch','terrainRanges',[
   'const OUTER_RATIO=123/448,createShaderBatch=()=>batch,THREE={},mapContext=c=>c.getContext("webgl2");',
   'const innerWidth=391,navigator={deviceMemory:8};',
-  ...['scene','glacier','atmosphere','skyvolume','cavern','waves','marine','materials','shore','ground','meadow','street-props','city-draw','optics','ocean','basins','shells','mist'].map(read),
+  ...['scene','glacier','atmosphere','skyvolume','cavern','waves','marine','materials','shore','ground','forest','meadow','street-props','city-draw','optics','ocean','basins','shells','mist'].map(read),
   read('cell-lights'),read('cell-sky'),'createCellLights(gl,null,batch);createSkyPoints(gl,null,batch);createMist(gl,null,batch);',
   read('celestial'),'createLuminaries(gl,null,batch);',
   'meadowProgram(gl,batch);cityProgram(gl,batch);',

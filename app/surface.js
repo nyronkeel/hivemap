@@ -1562,13 +1562,14 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   const meadow=createMeadow(gl,program);
   const antialias=createAntialias(gl,program,()=>{dirty=true});
   draw.districts=districts;
-  let oceanTraffic=false;
+  let oceanTraffic=false,foliageIdle=0,canopy;
   draw.traffic=()=>oceanTraffic||districts.current()?.traffic;
   draw.cityStats=districts.stats;
   draw.groundStats=()=>{
     const stats=fieldCache.stats();
     stats.airBytes=buffer.bytes;
-    stats.bytes+=stats.airBytes;
+    stats.woodlandBytes=foliageCache.get(gl)?.bytes||0;
+    stats.bytes+=stats.airBytes+stats.woodlandBytes;
     return stats;
   };
   const patchLoc=uniform('patchInfo'),patch=new Float32Array(4);
@@ -1750,7 +1751,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     if(layer.expose){layer.expose(gl,catalogTexture);gl.useProgram(program)}
   }
   function draw(v,o,sky){
-    oceanTraffic=false;
+    oceanTraffic=false;canopy=null;
     beginMapFrame(gl,program);
     bindCatalog(o.catalog);
     // In the fully assembled hive the expensive Earth shader is needed
@@ -1758,6 +1759,18 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     const probe=draw.probe;
     probe?.poll();
     const scale=o.atlas?v.flight.scale:0;
+    // The district and meadow share one atlas, including during a switch
+    // of ground materials. Leaving the hive is not a reason to evict it.
+    if(o.woods&&(o.streetOnly||scale>512)){
+      if(foliageIdle){clearTimeout(foliageIdle);foliageIdle=0}
+      if(v.flight.alt*20000000<1500)prepareFoliage(gl);
+    }else if(!foliageIdle&&foliageCache.has(gl)){
+      const entry=foliageCache.get(gl);
+      foliageIdle=setTimeout(()=>{
+        if(foliageCache.get(gl)===entry)releaseFoliage(gl);
+        foliageIdle=0;
+      },4500);
+    }
     if(o.streetOnly||v.flight.scale<=4)buffer.idle();
     if(scale>512){
       requestPass('ground');
@@ -1789,8 +1802,15 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       if(probe?.skip!=='mist'){probe?.begin('mist');mist(v,o,dayTexture,reflect);probe?.end()}
       if(reflect){gl.activeTexture(gl.TEXTURE13);gl.bindTexture(gl.TEXTURE_2D,closeTexture)}
     }
-    probe?.begin('city');districts.draw(v,o,sky,scale);probe?.end();
+    probe?.begin('city');
+    districts.draw(v,o,sky,scale,canopy&&insertCanopy);
+    if(canopy)insertCanopy();
+    probe?.end();
     submit();
+  }
+  function insertCanopy(anchor,tiles,fade){
+    canopy(anchor,tiles,fade);
+    canopy=null;
   }
   function drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe){
     if(inHive||o.homeSky){
@@ -1888,8 +1908,9 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       gl.uniform4f(cameraLoc,f.tx,f.ty,f.z,f.D);
       gl.uniform4f(frustumLoc,f.gain,near,volume,plateReady?o.hiveFade:0);
       gl.uniform2f(centerLoc,f.x0*canvas.width/innerWidth,f.y0*canvas.height/innerHeight);
-      const height=(.011*(1-volume)+.00048*volume)*o.cloudHeight/100;
-      gl.uniform4f(met,o.airtime,height,samples,mode);
+      // The volume and its shadows keep their altitude throughout the
+      // handover. Only the distant map exaggerates cloud parallax.
+      gl.uniform4f(met,o.airtime,.00048*o.cloudHeight/100,samples,mode);
     }
     function setTerrain(u){
       gl.uniform4fv(u.demOrigin,demWindow);
@@ -1972,7 +1993,9 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         renderSurface(mainUniforms);
       }
     }
-    const stems=(!districts.current()||!districts.stats().buildings)&&meadow.visible(v.flight,fields);
+    // District paint masks the meadow locally. A distant building entering
+    // the stream must never turn off the whole foreground.
+    const stems=meadow.visible(v.flight,fields,o.woods);
     if(mix>0){
       use(local);
       const data=updateSea(o);
@@ -1982,7 +2005,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       gl.uniform4fv(local.tracks,fleet.tracks);
       renderSurface(local.uniforms,mix,stems||ships);
       if(ships)fleet.draw(v,o,sky);
-      if(stems)meadow.draw(v,o,sky,patch,fields,axes);
+      if(stems)canopy=meadow.draw(v,o,sky,patch,fields,axes);
       else gl.useProgram(program);
     }
     probe?.end();

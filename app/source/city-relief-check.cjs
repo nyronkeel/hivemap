@@ -186,6 +186,20 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}
   road.bridge=false;pixels.fill(0);assert.equal(scatter().length,0);
 }
 
+{
+  // Exercise the common base, approach and street paint encoding. A
+  // translucent field must survive as a hole in the terrain culling mask.
+  const size=128,paint=new Uint8ClampedArray(size*size*4);
+  const rgba=kind=>[...Buffer.from(palette[kind].slice(1),'hex'),255];
+  for(let i=0;i<paint.length;i+=4)paint.set(rgba('forest'),i);
+  paint.set([...rgba('farm'),...rgba('grass'),160,153,101,231,...rgba('asphalt'),
+    ...rgba('pavers'),...rgba('sand'),...rgba('water'),...rgba('park')]);
+  assert(!roadLights(paint,[],400,size));
+  assert.deepEqual(Array.from({length:8},(_,i)=>paint[i*4+3]),[20,32,20,128,128,128,128,128]);
+  const gaps=new Uint16Array(16);
+  assert(finish(paint,400,size,14,4824,6159,gaps).length,'keep planting on translucent forest');
+  assert(gaps.every(row=>row===65535),'do not cull terrain under open land');
+}
 const inland=Buffer.from(palette.water.slice(1),'hex');
 const shore=new Uint8ClampedArray([0,0,0,0,82,125,130,127,...inland,255,100,102,105,255]);
 assert.equal(roadLights(shore,[],100,2),false,'a coast needs the world underneath');
@@ -266,8 +280,18 @@ const options={districts:true,terrain:100,brightness:100,buildings:true,shading:
 const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,tx:0,ty:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
   x:1.5,y:1.5,left:0,top:0,ox:1.5,oy:1.5,m:[1000,0,0,1000],span:1000}};
 const seeds=new Set(),catalogue={pending:false};
+let foliageReady=false,foliageBinds=0;
 const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   THREE,mapEngines:new Map([[gl,{triangle,materials}]]),
+  foliageGLSL:'',
+  bindFoliage(context,location,unit){
+    assert.equal(context,gl);
+    assert.equal(activeProgram,'districts');
+    assert.equal(location,'foliage');
+    assert.equal(unit,12);
+    foliageBinds++;
+    return foliageReady;
+  },
   releaseMapProgram(_,p){materials.get(p).dispose();materials.delete(p)},
   createShaderBatch(){
     compiles++;
@@ -538,7 +562,13 @@ async function test(){
   assert.deepEqual([...edge.trees.index.array],[0,1,2,2,1,3]);
   assert.equal(creation.stats().trees,2);
   Object.assign(pose.flight,{x:1.69,y:1.5,ox:1.69,oy:1.5,span:2000});
+  assert.equal(foliageBinds,0);
+  draw();assert.equal(foliageBinds,1);
+  assert(!draws.get('districts')?.has(edge.trees));
+  assert(!draws.get('district-shadow')?.has(edge.trees));
+  foliageReady=true;
   draw();assert.equal(drift[3],1);
+  assert.equal(foliageBinds,2);
   assert(draws.get('district-shadow').has(edge.trees));
   assert(draws.get('districts').has(edge.trees));
   edge.trees.attributes.pos.onUploadCallback();assert.equal(edge.trees.attributes.pos.array,null);
@@ -773,6 +803,20 @@ async function test(){
   delete tile.props;
   options.terrain=100;pose.flight.ox=pose.flight.x=1.5;
   delete pose.flight.street;draw();assert(covers());assert.equal(weather[3],1);
+  {
+    const centre=creation.tiles.get('14/1/1'),saved=centre.occupied;
+    centre.counts.buildings=0;
+    draw();assert(!covers());assert.equal(weather[3],0,'a country road must not hide the meadow');
+    centre.counts.buildings=1;
+    centre.occupied=new Uint16Array(16);
+    centre.occupied[7]=centre.occupied[8]=3<<7;
+    draw();assert(!covers());assert.equal(weather[3],0,'an isolated farmhouse must keep the terrain');
+    pose.flight.street=lens;
+    draw();assert(!covers());assert.equal(weather[3],0,'the street lens must keep the same countryside');
+    delete pose.flight.street;
+    centre.occupied=saved;
+    draw();assert(covers(),'a continuous built-up area still replaces the horizon');
+  }
   pose.flight.D=74/2e7;draw();assert(!covers());assert.equal(weather[3],.5);
   const district=creation.tiles.get('14/1/1').counts,original={...district};
   Object.assign(district,{buildings:70,roads:80});
