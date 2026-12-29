@@ -358,19 +358,11 @@ function setWaterTap(gl,location,o,layer,x=0,y=0,scale=1){
     tap.radius*(layer==='city'?1:scale));
 }
 
-// Two independent real height fields fit in one complex inverse transform.
-// Both periods divide the 4096 m floating origin. The two bands cover long
-// swell and wind chop. Each angular frequency follows deep-water dispersion.
-function seaSpectrum(){
-  const n=64,count=n*n,mask=n-1;
-  const re=new Float32Array(count),im=new Float32Array(count);
-  const bytes=new Uint8ClampedArray(8*count),pixels=new Uint8Array(bytes.buffer);
-  const cos=new Float32Array(n/2),sin=new Float32Array(n/2);
-  const reverse=new Uint8Array(n),random=randomSeries(72813),modes=[];
-  for(let i=0;i<n;i++){
-    reverse[i]=(reverse[i>>1]>>1)|((i&1)*(n/2));
-    if(i<n/2){cos[i]=Math.cos(TAU*i/n);sin[i]=Math.sin(TAU*i/n)}
-  }
+// Both periods divide the 4096 m floating origin. Transfer one packed
+// buffer instead of cloning an object for every deep-water mode. Keep
+// double precision for phase and frequency even on long-running maps.
+function seaModes(){
+  const n=64,mask=n-1,random=randomSeries(72813),modes=[];
   for(const period of [128,16]){
     const first=modes.length;
     let energy=0;
@@ -382,11 +374,25 @@ function seaSpectrum(){
       const amp=Math.sqrt(-Math.log(1-random())*power);
       if(amp<.0005)continue;
       const index=(y&mask)*n+(x&mask),opposite=(-y&mask)*n+(-x&mask);
-      modes.push({index,opposite,amp,phase:TAU*random(),omega:Math.sqrt(9.81*TAU*k/period),chop:period===16});
+      modes.push(index,opposite,amp,TAU*random(),Math.sqrt(9.81*TAU*k/period),Number(period===16));
       energy+=2*amp*amp;
     }
     const gain=(period===128?.39:.038)/Math.sqrt(energy);
-    for(let i=first;i<modes.length;i++)modes[i].amp*=gain;
+    for(let i=first+2;i<modes.length;i+=6)modes[i]*=gain;
+  }
+  return new Float64Array(modes);
+}
+
+// Two independent real height fields fit in one complex inverse transform.
+function seaSpectrum(modes=seaModes()){
+  const n=64,count=n*n,mask=n-1;
+  const re=new Float32Array(count),im=new Float32Array(count);
+  const bytes=new Uint8ClampedArray(8*count),pixels=new Uint8Array(bytes.buffer);
+  const cos=new Float32Array(n/2),sin=new Float32Array(n/2);
+  const reverse=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    reverse[i]=(reverse[i>>1]>>1)|((i&1)*(n/2));
+    if(i<n/2){cos[i]=Math.cos(TAU*i/n);sin[i]=Math.sin(TAU*i/n)}
   }
   // In-place radix-2 butterflies, first along rows then along columns.
   function transform(stride){
@@ -424,10 +430,11 @@ function seaSpectrum(){
   }
   return time=>{
     re.fill(0);im.fill(0);
-    for(let i=0;i<modes.length;i++){
-      const {index,opposite,phase,omega,amp,chop}=modes[i],angle=phase-omega*time;
+    for(let i=0;i<modes.length;i+=6){
+      const index=modes[i],opposite=modes[i+1],amp=modes[i+2];
+      const angle=modes[i+3]-modes[i+4]*time;
       const x=amp*Math.cos(angle),y=amp*Math.sin(angle);
-      if(chop){re[index]-=y;re[opposite]+=y;im[index]+=x;im[opposite]+=x}
+      if(modes[i+5]){re[index]-=y;re[opposite]+=y;im[index]+=x;im[opposite]+=x}
       else{re[index]+=x;re[opposite]+=x;im[index]+=y;im[opposite]-=y}
     }
     transform(1);transform(n);
@@ -529,8 +536,47 @@ function surfProfiles(force=1){
 // target and leave the map's 2D binding untouched. One 32 KiB upload per
 // distinct wave time, independent of screen size and motion resolution.
 function seaBands(gl){
-  let texture,compute,last,data;
-  return (o,unit=2)=>{
+  let texture,compute,last,data,prepared,worker,timer,attempted=false;
+  function stop(){
+    if(!worker)return;
+    clearTimeout(timer);
+    gl.canvas.removeEventListener('webglcontextlost',stop);
+    worker.terminate();worker=null;
+  }
+  // Only a known descent pays for this one-shot job. Never enqueue frames
+  // in the worker. Ground and districts still sample the same current time.
+  function prepare(waveTime){
+    if(attempted||compute||typeof Worker==='undefined'||gl.isContextLost())return;
+    attempted=true;
+    try{
+      // Only a stopped simulation has a known phase on arrival. Do not
+      // predict a moving clock or queue intermediate waves during flight.
+      const paused=Number.isFinite(waveTime);
+      const source=`'use strict';const TAU=${TAU};
+        ${randomSeries}
+        ${seaModes}
+        ${surfProfiles}
+        ${paused?seaSpectrum:''}
+        const profiles=surfProfiles(),modes=seaModes();
+        const result={profiles,modes},transfer=[profiles.buffer,modes.buffer];
+        ${paused?`result.waveTime=${waveTime};
+          result.pixels=seaSpectrum(modes)(result.waveTime);
+          transfer.push(result.pixels.buffer);`:''}
+        self.postMessage(result,transfer);`;
+      const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+      try{worker=new Worker(url,{name:'Hive Map surf'})}finally{URL.revokeObjectURL(url)}
+      gl.canvas.addEventListener('webglcontextlost',stop);
+      worker.onmessage=e=>{
+        if(e.target!==worker)return;
+        if(!gl.isContextLost())prepared=e.data;
+        stop();
+      };
+      worker.onerror=e=>{e.preventDefault();stop()};
+      worker.onmessageerror=stop;
+      timer=setTimeout(stop,10000);
+    }catch{stop()}
+  }
+  function update(o,unit=2){
     gl.activeTexture(gl.TEXTURE0+unit);
     if(!texture){
       texture=gl.createTexture();
@@ -541,12 +587,18 @@ function seaBands(gl){
     if(!o.waves)return;
     if(last===o.waveTime)return data;
     if(!compute){
-      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,2,64,64,2,gl.RGBA,gl.UNSIGNED_BYTE,surfProfiles());
-      compute=seaSpectrum();
+      // Immediate camera jumps and blocked workers use the same solvers.
+      stop();
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,2,64,64,2,gl.RGBA,gl.UNSIGNED_BYTE,prepared?.profiles||surfProfiles());
+      compute=seaSpectrum(prepared?.modes);
     }
-    data=compute(o.waveTime);
+    // Resuming playback during the descent invalidates only the pixels.
+    data=prepared?.pixels&&prepared.waveTime===o.waveTime?prepared.pixels:compute(o.waveTime);
+    prepared=null;
     gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,0,64,64,2,gl.RGBA,gl.UNSIGNED_BYTE,data);
     last=o.waveTime;
     return data;
-  };
+  }
+  update.prepare=prepare;
+  return update;
 }

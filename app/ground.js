@@ -51,11 +51,17 @@ function groundCache(gl,redraw){
   // Blend for a bounded time. A spatial blend alone can trace the same
   // terrain twice on every frame of a long sideways flight. Separate
   // enter/leave thresholds also keep small zoom reversals from flickering.
+  const enterScale=1280,leaveScale=1024;
+  // Give an actual descent an extra octave to link the ground and boats.
+  // Otherwise wait until just before the first possible ground blend.
+  function needsProgram(scale,approach){
+    return scale>=leaveScale||scale>leaveScale*.5&&approach?.scale>=enterScale;
+  }
   let near=false,progress=0,stamp;
   function blend(scale,ready){
     const now=performance.now();
     const available=ready&&layers[0].amount>0;
-    const target=available&&scale>=(near?1024:1280);
+    const target=available&&scale>=(near?leaveScale:enterScale);
     if(!available||scale<=320)progress=0;
     else if(scale>=3000)progress=1;
     else if(stamp!==undefined&&target===near){
@@ -88,7 +94,7 @@ function groundCache(gl,redraw){
     fetchNext();
     return layers;
   }
-  return {bind,blend,stats:()=>({loading,refining:layers.some(l=>l.wanted&&l.texture&&performance.now()-l.stamp<360),
+  return {bind,blend,needsProgram,stats:()=>({loading,refining:layers.some(l=>l.wanted&&l.texture&&performance.now()-l.stamp<360),
     bytes:layers[0].bytes+layers[1].bytes,
     ready:layers.every(l=>l.wanted&&l.amount===1),
     resident:layers.filter(l=>l.texture).map(l=>l.name)})};

@@ -21,6 +21,13 @@ function depth(waterLevel,ocean=true,zoom=.067){
 assert.equal(depth(50,false),0);
 assert.equal(depth(70,true,.42),0);
 const depths=[depth(50),depth(60),depth(70)];
+for(const lake of valleys){
+  assert.equal(lake.level,0);
+  for(const percentage of [50,60,70]){
+    const tide=oceanState({zoom:.067},{ocean:true,waterLevel:percentage});
+    assert.equal(lake.level+tide.lakeDepth,tide.level);
+  }
+}
 assert(depths[0]>0&&depths[1]>depths[0]&&depths[2]>depths[1]);
 for(const lake of valleys)assert(lake.level+depths[2]<4.1,'water overtops the rock bridge');
 assert.equal(rows.length,17);
@@ -187,7 +194,7 @@ for(const lake of nearestLakes)for(const [i,r] of Hive.perimeter.entries()){
   const x=lake.mirror*Math.cos(a)/lake.scale,y=Math.sin(a)/lake.scale;
   const height=(radius,step)=>shelfHeight(lake.x+radius*(x*c+y*s),lake.y+radius*(y*c-x*s),step)-lake.level;
   assert(height(r,1)<depths[0],'ice tip above normal water');
-  assert(height(r,2)<depths[2],'moving mesh cuts through an ice cell at high tide');
+  assert(height(r,2)<depths[2],'high tide misses ice on alternate bearings');
   // A normal tide must stay within one bank width of the ice. At high
   // tide the wider bays can flood, but the ridge between hives stays dry.
   assert(height(r+1.3,1)>depths[0],'normal waterline detached from ice');
@@ -208,7 +215,9 @@ for(let k=stride;k<p.length;k+=8){
     }
   }
 }
-for(const [start,end] of [[0,full],[full,indices.length]]){
+assert.equal(indices.length,full);
+{
+  const start=0,end=indices.length;
   let maxSlope=0;
   const floors=new Uint32Array(nearestLakes.length);
   for(let t=start;t<end;t+=3){

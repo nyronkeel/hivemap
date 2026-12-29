@@ -20,6 +20,7 @@ function cityProgram(gl,batch){
   uniform vec4 chunk,weather,neighbors,diagonals;
   uniform vec3 focus;
   uniform float aerial;
+  ${districtEdgeGLSL}
   float tileAlpha(vec2 uv,vec2 st,out float available){
     // At a junction all four tiles must agree, even when just the
     // diagonal is missing. Blend from the common corner along each edge.
@@ -27,8 +28,7 @@ function cityProgram(gl,batch){
     vec2 edge=mix(neighbors.xy,neighbors.zw,side);
     vec2 row=mix(diagonals.xy,diagonals.zw,side.y);
     float corner=min(mix(row.x,row.y,side.x),min(edge.x,edge.y));
-    vec2 m=smoothstep(vec2(0.),vec2(.32),min(uv,1.-uv));
-    float a=mix(mix(corner,edge.y,m.x),mix(edge.x,chunk.w,m.x),m.y);
+    float a=districtEdgeAlpha(uv,chunk.w,edge,corner);
     // At altitude the complete 3x3 footprint fits in the image. Gradually
     // expose its central streets first, with the terrain filling the outskirts.
     // Tile indices jump by one on a pan. The projected point under
@@ -89,7 +89,12 @@ function cityProgram(gl,batch){
         // Both buffered copies of a house share the exact seam.
         terrainUV=vec2(centre&4095,centre>>12)/4095.;
         facadeData.y=pos.z;
-        if(extra.z<=-3.){
+        if(extra.z<=-5.){
+          // A complex hip shares a terrain anchor with every eave.
+          // Course distance starts at each gutter. The upper band
+          // suppresses the ridge roll on isolated hip tips.
+          if(extra.y>=64.){coord.z-=64.;facadeData.y=1800.;}
+        }else if(extra.z<=-3.){
           facadeData.y=extra.y;
           coord.z=dot(uv,vec2(-meta.y,meta.x))*tileSpan.x;
         }
@@ -241,56 +246,130 @@ function cityProgram(gl,batch){
               r<.70?vec3(.552,.378,.283):vec3(.694,.323,.196);
     return base*(.84+.32*fract(r*13.));
   }
+  // Metres per pixel along each roof axis. A diagonal seam should not
+  // disappear simply because the camera turned through 45 degrees.
+  vec2 roofPixel(vec2 uv){
+    vec2 dx=dFdx(uv),dy=dFdy(uv);
+    return sqrt(dx*dx+dy*dy);
+  }
+  // Filter both sides of the wrap. Conserve the width of a subpixel rib,
+  // then remove the periodic contrast before it aliases in flight.
+  float roofLine(float phase,float radius,float width){
+    float halfPixel=max(.001,.5*width);
+    float d=abs(fract(phase+.5)-.5);
+    return clamp((radius+halfPixel-d)/halfPixel*.5,0.,min(1.,radius/halfPixel))
+           *(1.-smoothstep(.26,.55,width));
+  }
+  // Keep the same physical tile size, firing batches and weathering on
+  // level spans, pitched faces and their lower-detail substitutes.
+  vec3 roofCourses(vec3 material,float r,vec2 uv,vec2 fw,float visible){
+    // Slate, standing-seam zinc, weathered clay and fired terracotta.
+    // A zinc pan runs all the way to the gutter without horizontal joints.
+    bool zinc=r>=.32&&r<.49;
+    vec2 freq=zinc?vec2(1.86,0.):vec2(3.86,2.85);
+    vec2 st=uv*freq;
+    vec2 width=fw*freq;
+    vec2 gain=1.-smoothstep(vec2(.19),vec2(.54),width);
+    vec3 tile=material;
+    if(zinc){
+      tile*=1.+.48*roofLine(st.x+.041,.034,width.x)-.42*roofLine(st.x-.041,.046,width.x);
+    }else{
+      // The lower edge overlaps the preceding row. Slate has broken
+      // joints, clay has a rounded roll continuous down the slope.
+      bool slate=r<.32;
+      if(slate)st.x+=.5*mod(floor(st.y),2.);
+      float roll=smoothstep(.025,.31,abs(fract(st.x)-.29));
+      if(!slate)st.y+=(.11*roll-.045)*gain.x;
+      float joint=roofLine(st.x,slate?.028:.03,width.x);
+      float bead=roofLine(st.y-.054,.041,width.y);
+      float shadow=roofLine(st.y+.048,.057,width.y);
+      float flute=slate?0.:(.66-roll)*gain.x;
+      tile*=1.+.20*bead-.46*shadow+.33*flute-.25*joint*(slate?gain.y:.72);
+    }
+    // Groups of tiles share a firing batch. Blend between the bands
+    // as a pixel grows wider than a course.
+    float band=zinc?st.x:uv.y*.58;
+    float bandPixel=zinc?width.x:fw.y*.58;
+    float strip=hash(vec2(floor(band),r));
+    float joint=abs(fract(band)-.5);
+    tile*=1.+.14*(strip-.5)*(1.-smoothstep(.5-.28*bandPixel,.51,joint))
+             *(1.-smoothstep(.29,.73,bandPixel));
+    float wear=visible>0.?leafGroup(uv*vec2(.45,.17)+r*19.):0.;
+    tile*=1.+(.163*wear+.17*(hash(floor(st))-.5)*gain.x*gain.y)*visible;
+    return tile;
+  }
   vec3 house(float seed,out vec3 emission){
     emission=vec3(0.);
     vec2 face=meta.xy;
     float h=facadeData.y;
-    if(seed> -2.&&dot(face,face)<.2){
+    bool coatedSlope=seed<=-6.;
+    if(coatedSlope||(seed> -2.&&dot(face,face)<.2)){
       vec2 uv=meta.zw;
+      float surface=coatedSlope?-seed-4.:seed;
+      if(coatedSlope)uv=vec2(dot(uv,normalize(vec2(-face.y,face.x))),coord.z);
       // Flat finishes follow the footprint's long axis. Use the surveyed
       // material when available and deterministic variation elsewhere.
-      float variant=fract(seed*17.73);
-      float finish=seed>=2.?floor(seed):variant<.48?2.:variant<.81?3.:4.;
+      float variant=fract(surface*17.73);
+      float finish=surface>=2.?floor(surface):variant<.48?2.:variant<.81?3.:4.;
       bool gravel=finish==3.,metal=finish==4.;
       vec3 roof=metal?vec3(.393,.459,.494):gravel?vec3(.595,.573,.518):vec3(.346,.363,.369);
-      roof*=.76+.47*fract(seed*3.1);
-      vec2 fw=fwidth(uv);
+      roof*=.76+.47*fract(surface*3.1);
+      vec2 fw=roofPixel(uv);
       float pixel=max(fw.x,fw.y);
       // Coping catches the sky above a dark, sheltered inner seam. Fade
       // both together once their combined width approaches a pixel.
-      float edge=min(min(coord.z,coord.w),column);
+      float edge=coatedSlope?coord.z:min(min(coord.z,coord.w),column);
       float aa=clamp(.5*fwidth(edge),.015,.52);
       float trim=1.-smoothstep(.245-aa,.245+aa,edge);
       float shelter=1.-smoothstep(.23,1.05,edge);
       float rim=(.67*trim-.40*shelter)*(1.-smoothstep(.29,1.54,pixel));
+      if(surface>=5.){
+        float r=fract(surface),visible=1.-smoothstep(.55,2.4,pixel);
+        vec3 tile=roofCourses(roofFinish(r),r,uv,fw,visible);
+        // Long, narrow courses merge well before the wider areas of
+        // runoff and repairs. Use one basis across every cap triangle.
+        float stain=visible>0.?leafGroup(uv*vec2(.21,.56)+r*77.):0.;
+        return tile*mix(.88,.64+.42*max(0.,solar.z),sunlight())*(1.+rim+.22*visible*stain);
+      }
       float relief=0.;
       if(pixel<4.){
         float stain=leafGroup(uv*vec2(.144,.31)+seed*13.);
         // Weathering spans the entire footprint. A triangle knows
         // only its own perimeter segments, so a wide distance-based
         // stain would expose its diagonals near a shared corner.
-        relief=.28*stain*(1.-smoothstep(1.,4.,pixel));
-        if(pixel<.45){
-          float streak=leafGroup(uv*(gravel?vec2(3.21):vec2(.52,3.7))+variant*81.);
-          relief+=(gravel?.24:.12)*streak*(1.-smoothstep(.07,.45,pixel));
-        }
+        relief=.18*stain*(1.-smoothstep(1.,4.,pixel));
         if(gravel){
-          // Bridge the gap between broad patches and individual stones
-          // when the camera is just above the roof.
-          if(pixel<.18)relief+=.31*leafGroup(mat2(7.,4.,-4.,7.)*uv)*(1.-smoothstep(.052,.18,pixel));
+          // Patches of aggregate, then clusters and individual stones.
+          // Rotate the scales independently of the parapet.
+          vec2 bed=mat2(.8,.6,-.6,.8)*uv+variant*41.;
+          if(pixel<1.1)relief+=.16*leafGroup(bed*1.14)*(1.-smoothstep(.24,1.1,pixel));
+          if(pixel<.32)relief+=.29*leafGroup(uv*4.2)*(1.-smoothstep(.07,.32,pixel));
+          if(pixel<.11)relief+=.44*leafGroup(bed*13.)*(1.-smoothstep(.022,.11,pixel));
         }else{
-          // Continuous standing seams or bonded membrane laps. No
-          // cross joints. Average each rib at its projected width.
+          // Standing seams run the full length. Membrane rolls have
+          // staggered end laps and occasionally a newer repair section.
           float frequency=metal?1.82:.84;
           float width=fw.y*frequency;
-          float t=fract(uv.y*frequency+variant);
-          float fold=(metal?.15:.048)*(1.-smoothstep(.008,.04+width,t));
-          float lip=(metal?.19:.075)*smoothstep(.943-width,.994,t);
-          relief+=(fold-lip)*(1.-smoothstep(.018,.28,width));
+          float t=uv.y*frequency+variant;
+          if(width<.66){
+            float strip=hash(vec2(floor(t),seed));
+            float lap=uv.x*.098+strip*5.;
+            float batch=metal?strip:hash(vec2(floor(lap),floor(t))+seed);
+            float gain=1.-smoothstep(.23,.66,width);
+            relief+=(metal?.18:.135)*(batch-.5)*gain;
+            relief-=(metal?.42:.31)*roofLine(t-.037,metal?.042:.032,width);
+            relief+=(metal?.49:.19)*roofLine(t+.036,.032,width);
+            if(!metal)relief-=.23*roofLine(lap,.005,fw.x*.098)*gain;
+          }
+          float streak=max(fw.x*.52,fw.y*3.7);
+          if(streak<1.4)relief+=.135*leafGroup(uv*vec2(.52,3.7)+variant*81.)
+                                    *(1.-smoothstep(.28,1.4,streak));
         }
-        if(pixel<.066)relief+=(gravel?.47:.19)*leafGroup(uv*21.5)*(1.-smoothstep(.01,.066,pixel));
+        if(pixel<.053)relief+=(gravel?.51:.23)*leafGroup(uv*30.)*(1.-smoothstep(.009,.053,pixel));
       }
-      return roof*(1.+relief+rim)*mix(.91,.70+.39*solar.z,sunlight());
+      float sun=solar.z;
+      if(coatedSlope)sun=max(0.,dot(vec3(face,sqrt(max(0.,1.-dot(face,face)))),solar.xyz));
+      return roof*(1.+relief+rim)*mix(.91,.70+.39*sun,sunlight());
     }
     if(seed<=-1.){
       float r=fract(-seed);
@@ -305,40 +384,30 @@ function cityProgram(gl,batch){
         return tile*lit*(1.-.24*overlap);
       }
       if(seed<=-5.){
+        bool level=dot(face,face)<.0064;
         // The fall distance starts at zero on every eave. Scale grooves
         // and overlapping courses in metres, independent of roof pitch.
         float invRise=inversesqrt(max(.001,dot(face,face)));
         float across=dot(meta.zw,vec2(-face.y,face.x))*invRise;
-        // Slate, standing-seam zinc, weathered clay and fired terracotta.
-        // A zinc pan runs all the way to the gutter without horizontal joints.
-        bool zinc=r>=.32&&r<.49;
-        vec2 freq=zinc?vec2(1.86,0.):vec2(3.86,2.85);
-        vec2 uv=vec2(across,coord.z),fw=fwidth(uv),st=uv*freq;
-        vec2 gain=1.-smoothstep(vec2(.18),vec2(.65),fw*freq);
-        float flute=smoothstep(zinc?.43:.27,.49,abs(fract(st.x)-.5))*gain.x;
-        float course=smoothstep(.69,.99,fract(st.y))*gain.y;
-        vec3 tile=roofFinish(r);
         // A rolled ridge sheds water above a narrow undercut. Both the
         // ridge and the darker eave survive when individual tiles average out.
+        bool zinc=r>=.32&&r<.49;
+        vec2 uv=level?meta.zw:vec2(across,coord.z),fw=roofPixel(uv);
         float run=max(0.,h-coord.w)*invRise;
         float pixel=max(fw.x,fw.y);
         float visible=1.-smoothstep(.55,2.4,pixel);
+        vec3 material=roofFinish(r),tile=roofCourses(material,r,uv,fw,visible);
+        if(level)return tile*lit;
         float cap=1.-smoothstep(.19-.46*pixel,.22+.46*pixel,run);
         float seam=1.-smoothstep(.24,.56+pixel,run);
         float gutter=1.-smoothstep(.0,.68+pixel*.48,coord.z);
         float wash=1.-smoothstep(.0,3.8,coord.z);
-        tile*=1.025-.19*flute-.26*course+visible*(.58*cap-.34*seam-.36*gutter-.11*wash);
-        // Groups of tiles share a firing batch. Blend between the bands
-        // as a pixel grows wider than a course.
-        float band=zinc?st.x:coord.z*.58;
-        float bandPixel=zinc?fw.x*3.21:pixel;
-        float strip=hash(vec2(floor(band),r));
-        float joint=abs(fract(band)-.5);
-        tile*=1.+.14*(strip-.5)*(1.-smoothstep(.5-.28*bandPixel,.51,joint))
-                 *(1.-smoothstep(.43,1.52,bandPixel));
-        float wear=visible>0.?leafGroup(uv*vec2(.45,.17)+r*19.):0.;
-        tile*=1.+(.187*wear+.086*(hash(floor(st))-.5)*gain.x*gain.y)*visible;
-        return tile*lit;
+        tile*=1.-visible*(.34*seam+.36*gutter+.11*wash);
+        // The ridge cap sits over the last course. Cover the grooves,
+        // and run its short overlapping pieces along the ridge instead.
+        float crown=1.28-.39*smoothstep(.01,.21,run);
+        if(!zinc)crown-=.23*roofLine(across*2.35,.043,fw.x*2.35);
+        return mix(tile,material*crown,cap*visible)*lit;
       }
       if(seed<=-3.){
         vec3 block=seed<=-4.?vec3(.31,.345,.38):mix(vec3(.58,.52,.45),vec3(.78,.736,.665),r);
@@ -509,8 +578,12 @@ function cityProgram(gl,batch){
       if(window*fine>.001){
         vec3 ray=normalize(vec3((coord.xy+chunk.xy-eye.xy)*light.w,meta.z));
         float incident=max(.001,-dot(ray.xy,face));
+        // The vertex shader fits an integer number of bays to this wall.
+        // Recover the fitted width from the two linear wall coordinates.
+        float bay=max(.001,wallPixel.x/max(.000001,footprint.x));
+        float depth=3.8+r*2.;
         vec3 dir=vec3(dot(ray.xy,vec2(-face.y,face.x)),ray.z,incident)
-                 /vec3(tower?1.67:2.52+1.23*fract(seed*13.),unit,3.8+r*2.);
+                 /vec3(bay,unit,depth);
         vec3 start=vec3(pane,0.);
         vec3 plane=(step(vec3(0.),dir)-start)/(dir+mix(vec3(-.00001),vec3(.00001),step(vec3(0.),dir)));
         vec3 hit=start+dir*min(plane.x,min(plane.y,plane.z));
@@ -525,7 +598,10 @@ function cityProgram(gl,batch){
           float shelf=hit.y*(2.5+floor(2.4*r))+.12;
           float blur=min(.49,aa.y*4.+aa.x*2.);
           float rail=1.-smoothstep(.059-blur,.059+blur,abs(fract(shelf)-.5));
-          float place=mix(hit.z,hit.x,rear)*(5.+floor(5.*r))+r;
+          // Unwrap both returns in metres. Blending unrelated coordinates
+          // across the back corners stretched the stock as the eye moved.
+          float along=hit.x*bay+(2.*hit.x-1.)*(1.-hit.z)*depth;
+          float place=along*(5.+floor(5.*r))/bay+r;
           float roll=hash(vec2(floor(place)+11.*floor(column),floor(shelf+.5))+seed*21.);
           float item=1.-smoothstep(.22-blur,.22+blur,abs(fract(place)-.5));
           item*=smoothstep(.33,.51,roll)*(1.-smoothstep(.12+.32*roll,.27+.32*roll,fract(shelf+.5)));
@@ -1233,14 +1309,75 @@ function citySurfaceSamples(samples,outliers,tiles,left,top){
   }
   return fixed||samples;
 }
+// A dry tile's new road mask can change a local outlier or the grade at
+// a wet neighbour. Allow one cell for a shared post, two for the road
+// cut and one for the shoulder. Include diagonal neighbours at the seams.
+function cityRoadTerrain(tile,counts,tiles,left,top,outliers){
+  if(!counts?.roadCells&&!counts?.bridgeCells)return false;
+  for(const p of outliers){
+    if((p.x>>6)===tile.x-left&&(p.y>>6)===tile.y-top)return true;
+  }
+  for(const bank of tiles.values()){
+    const cells=bank.riverCells;
+    if(!cells)continue;
+    const dx=64*(bank.x-tile.x),dy=64*(bank.y-tile.y);
+    if(Math.abs(dx)>64||Math.abs(dy)>64)continue;
+    for(let i=0;i<cells.length;i++){
+      const x=dx+(cells[i]&63),y=dy+(cells[i]>>6);
+      if(x>=-4&&x<68&&y>=-4&&y<68)return true;
+    }
+  }
+  return false;
+}
+function cityPostRow(nodes,surface,y){
+  const a=192*Math.max(0,y-1),b=192*Math.min(191,y);
+  let u=surface[a],v=surface[b];
+  for(let x=0;x<193;x++){
+    const i=Math.min(191,x),nextU=surface[a+i],nextV=surface[b+i];
+    nodes[y*193+x]=.25*(u+nextU+v+nextV);
+    u=nextU;v=nextV;
+  }
+}
+function cityRiverWork(){
+  const a=new Float32Array(194*194),b=new Float32Array(194*194);
+  // After three propagation passes the channel is in a and the uncut
+  // terrain in b. Create the views once, with the scratch planes.
+  const count=193*193,posts=new Uint16Array(a.buffer,0,count);
+  return {a,b,indices:new Uint16Array(192*192),posts,
+    marks:new Uint8Array(a.buffer,posts.byteLength,count),original:b.subarray(0,count),base:null};
+}
+// As districts arrive, rebuild the banks from uncut ground. The river
+// solver already preserves those posts in its scratch plane. Never reuse
+// a surface corrected for a different set of roads or bridge joints.
+function cityTerrainNodes(nodes,samples,outliers,tiles,left,top,work){
+  const surface=citySurfaceSamples(samples,outliers,tiles,left,top);
+  if(surface===samples&&work?.base)nodes.set(work.base);
+  else for(let y=0;y<193;y++)cityPostRow(nodes,surface,y);
+  for(const t of tiles.values()){
+    if(!t.riverCells)continue;
+    work??=cityRiverWork();
+    const original=levelCityRivers(nodes,surface,tiles,left,top,work);
+    work.base=surface===samples?original:null;
+    break;
+  }
+  return work;
+}
+function extendCityRiver(src,dst,indices,n){
+  for(let k=0;k<n;k++){
+    const i=indices[k];
+    dst[i]=Math.min(src[i],src[i-1],src[i+1],src[i-194],src[i+194]);
+  }
+}
 // A 25 m terrain texel can mix the deck of a quay with the river below.
 // Extend the channel floor through adjacent wet cells only. Limit the
 // reach to three cells so separate basins and distant slopes stay local.
 function levelCityRivers(nodes,samples,tiles,left,top,work){
   const stride=194;
-  let {a,b,indices}=work,n=0;
+  const {a,b,indices}=work;
+  let n=0,roads=false;
   a.fill(Infinity);b.fill(Infinity);
   for(const t of tiles.values()){
+    if(t.counts?.roadCells)roads=true;
     if(!t.riverCells)continue;
     const x0=64*(t.x-left),y0=64*(t.y-top);
     for(const cell of t.riverCells){
@@ -1254,30 +1391,29 @@ function levelCityRivers(nodes,samples,tiles,left,top,work){
     const i=indices[k],near=Math.min(a[i-1],a[i+1],a[i-stride],a[i+stride]);
     b[i]=Math.max(a[i],near);
   }
-  for(let pass=0;pass<3;pass++){
-    for(let k=0;k<n;k++){
-      const i=indices[k];
-      a[i]=Math.min(b[i],b[i-1],b[i+1],b[i-stride],b[i+stride]);
-    }
-    const tmp=a;a=b;b=tmp;
-  }
-  // The propagation scratch arrays can now hold the original posts and road flags.
-  a.set(nodes);
+  extendCityRiver(b,a,indices,n);
+  extendCityRiver(a,b,indices,n);
+  extendCityRiver(b,a,indices,n);
+  if(roads)b.set(nodes);
   for(let k=0;k<n;k++){
-    const i=indices[k],row=Math.floor(i/stride)-1,j=i-stride-1-row,z=b[i];
+    const i=indices[k],row=Math.floor(i/stride)-1,j=i-stride-1-row,z=a[i];
     indices[k]=j;
     nodes[j]=Math.min(nodes[j],z);
     nodes[j+1]=Math.min(nodes[j+1],z);
     nodes[j+193]=Math.min(nodes[j+193],z);
     nodes[j+194]=Math.min(nodes[j+194],z);
   }
-  gradeCityBanks(nodes,a,b,tiles,left,top,indices,n);
+  if(!roads||!n)return;
+  // Every channel height has now been consumed, so it is safe to write
+  // the grade indices and flags over that plane.
+  gradeCityBanks(nodes,b,work.marks,tiles,left,top,indices,n,work.posts);
+  return work.original;
 }
 
 // A diagonal road can run through triangles with one river post lowered
 // by metres and the other two still high on a slope. Follow the actual
 // cut on the shared terrain, without moving the river or a bridge joint.
-function gradeCityBanks(nodes,original,marks,tiles,left,top,indices,n){
+function gradeCityBanks(nodes,original,marks,tiles,left,top,indices,n,posts){
   const road=1,bridge=2,water=4;
   marks.fill(0);
   function flag(j,bit){
@@ -1297,11 +1433,23 @@ function gradeCityBanks(nodes,original,marks,tiles,left,top,indices,n){
     markTile(t.counts?.roadCells,origin,road);
     markTile(t.counts?.bridgeCells,origin,bridge);
   }
-  for(let k=0;k<n;k++)flag(indices[k],water);
-  for(let j=0;j<nodes.length;j++){
-    if(marks[j]!==(road|water))continue;
+  // Road and bridge masks from both sides of a seam must be complete
+  // before wet posts are visited. The water bit deduplicates shared corners.
+  let cuts=0;
+  function wet(j){
+    if(marks[j]===road&&nodes[j]<original[j])posts[cuts++]=j;
+    marks[j]|=water;
+  }
+  for(let k=0;k<n;k++){
+    const j=indices[k];
+    wet(j);wet(j+1);wet(j+193);wet(j+194);
+  }
+  // Wet sources and dry destinations are disjoint. Both fit in the
+  // same list, as each dry post is appended only on its first real drop.
+  let end=cuts;
+  for(let k=0;k<cuts;k++){
+    const j=posts[k];
     const cut=original[j]-nodes[j];
-    if(cut<=0)continue;
     const x=j%193,y=Math.floor(j/193);
     for(let v=Math.max(0,y-2);v<=Math.min(192,y+2);v++){
       for(let u=Math.max(0,x-2);u<=Math.min(192,x+2);u++){
@@ -1316,16 +1464,17 @@ function gradeCityBanks(nodes,original,marks,tiles,left,top,indices,n){
         }
         // Allow one metre of rise on the first post and four on the
         // next. Never extrapolate more than twice the adjacent cut.
-        nodes[i]=Math.min(nodes[i],Math.max(original[i]-2*cut,nodes[j]+d2));
+        const previous=nodes[i];
+        nodes[i]=Math.min(previous,Math.max(original[i]-2*cut,nodes[j]+d2));
+        if(previous===original[i]&&nodes[i]<previous)posts[end++]=i;
       }
     }
   }
   // Fade the new cut into the first unoccupied row of the hillside.
   // Read only edited road posts. The shoulder itself cannot propagate.
-  for(let i=0;i<nodes.length;i++){
-    if(marks[i]!==road)continue;
+  for(let k=cuts;k<end;k++){
+    const i=posts[k];
     const drop=original[i]-nodes[i];
-    if(drop<=0)continue;
     const x=i%193,y=Math.floor(i/193);
     for(let v=Math.max(0,y-1);v<=Math.min(192,y+1);v++){
       for(let u=Math.max(0,x-1);u<=Math.min(192,x+1);u++){
@@ -1343,6 +1492,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   let paint,foundations,height,grid,program,pending=false,u,size,demBorn=0,visible=null,failed=false,relief,activeKey='',since;
   let street,patch,request,samples,lowest=0,highest=0;
   let roadAtlas,roadView,roadSize,aggregate;
+  let canopyPages;
   const pages=new Map();
   function releaseRoads(){
     if(roadAtlas)gl.deleteTexture(roadAtlas);
@@ -1414,14 +1564,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     for(const edge of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(target,edge,gl.CLAMP_TO_EDGE);
     return tex;
   }
-  // The worker transfers immutable arrays. The context-loss path starts
-  // a fresh renderer, so discard the CPU copy after the first GPU upload.
-  function uploaded(){this.array=null}
   const multiDraw=!!gl.getExtension?.('WEBGL_multi_draw');
   let starts=new Int32Array(0),counts=new Int32Array(0);
   function blocks(data,groups){
     if(!data.length)return;
-    const g=new THREE.BufferGeometry(),vertices=new THREE.InterleavedBuffer(data,8).onUpload(uploaded);
+    const g=new THREE.BufferGeometry(),vertices=new THREE.InterleavedBuffer(data,8).onUpload(releaseMapArray);
     g.setAttribute('pos',new THREE.InterleavedBufferAttribute(vertices,4,0));
     g.setAttribute('extra',new THREE.InterleavedBufferAttribute(vertices,4,4));
     g.setDrawRange(0,vertices.count);
@@ -1455,7 +1602,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     }
     g.treeBounds={x0,y0,x1,y1,h,pad:treePad*h};
     if(bounds){
-      const roots=new THREE.InstancedInterleavedBuffer(data,4).onUpload(uploaded);
+      const roots=new THREE.InstancedInterleavedBuffer(data,4).onUpload(releaseMapArray);
       // Three reads the array type at attribute creation, before upload
       // releases the CPU copy. All offsets reference the same GPU buffer.
       const offsets=Array.from({length:bounds.length/5},(_,i)=>
@@ -1463,7 +1610,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       g.setAttribute('pos',offsets[0]);
       g.groves={bounds,step,offsets};
       g.addEventListener('dispose',()=>g.groves.view?.dispose());
-    }else g.setAttribute('pos',new THREE.InstancedBufferAttribute(data,4).onUpload(uploaded));
+    }else g.setAttribute('pos',new THREE.InstancedBufferAttribute(data,4).onUpload(releaseMapArray));
     // Both shaders use the same corners under different attribute names.
     const corners=new THREE.Float32BufferAttribute([0,0,1,0,0,1,1,1],2);
     g.setAttribute('extra',corners);
@@ -1509,11 +1656,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       t.riverCells=cityRiverCells(data.pixels,size);
       if(t.riverCells)riverPending=true;
     }
-    if(!riverPending&&(data.counts?.roadCells||data.counts?.bridgeCells)&&
-       (outliers.length||riverWork&&[...stream.tiles.values()].some(tile=>tile.riverCells)))riverPending=true;
+    if(!riverPending&&cityRoadTerrain(t,data.counts,stream.tiles,gridLeft,gridTop,outliers))riverPending=true;
     t.occupied=occupied(data.mesh);
     t.trees=trees(data.trees);
-  },t=>{shadow=null;pages.delete(t);t.blocks?.dispose();t.trees?.dispose();t.bridges?.dispose()},pixels=>{
+  },t=>{shadow=null;pages.delete(t);t.blocks?.dispose();t.trees?.dispose();t.bridges?.dispose()},(pixels,readyAt)=>{
     samples??=new Float32Array(192*192);
     lowest=Infinity;highest=-Infinity;
     for(let i=0;i<samples.length;i++){
@@ -1521,8 +1667,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       lowest=Math.min(lowest,z);highest=Math.max(highest,z);
       samples[i]=z;
     }
+    // The sample array is refilled in place, including after a window shift.
+    if(riverWork)riverWork.base=null;
     outliers=cityOutliers(samples);
-    uploadTerrain();
+    uploadTerrain(readyAt);
   },(position,{pixels,opaque,mesh,contact,groups,bands})=>{
     if(bands)return uploadRoads(position,bands);
     if(!request||request.x!==position.x||request.y!==position.y||request.width!==position.width)return;
@@ -1538,7 +1686,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const now=performance.now();
     patch={x,y,span,width,opaque,born:overlap?patch.born:now,
       expand:overlap&&width>patch.width?now:overlap?patch.expand:undefined};
-  });
+  },()=>!!landing&&!visible);
   function setBridges(t){
     if(!t.decks)return;
     const x=t.x-gridLeft,y=t.y-gridTop;
@@ -1552,27 +1700,19 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const {vertices,indices}=cityBridgeMesh(t.decks,t.span);
     t.bridges?.dispose();
     const g=t.bridges=blocks(vertices);
-    g.setIndex(new THREE.BufferAttribute(indices,1).onUpload(uploaded));
+    g.setIndex(new THREE.BufferAttribute(indices,1).onUpload(releaseMapArray));
     g.setDrawRange(0,indices.length);
     g.bytes+=indices.byteLength;
     shadow=null;
   }
   const crossing={};
-  function uploadTerrain(){
+  function uploadTerrain(readyAt){
     const nodes=relief||new Float32Array(193*193);
-    const surface=citySurfaceSamples(samples,outliers,stream.tiles,gridLeft,gridTop);
-    for(let y=0;y<193;y++)for(let x=0;x<193;x++){
-      const i=Math.max(x-1,0),j=Math.min(191,x),a=192*Math.max(0,y-1),b=192*Math.min(191,y);
-      nodes[y*193+x]=.25*(surface[a+i]+surface[a+j]+surface[b+i]+surface[b+j]);
-    }
-    if([...stream.tiles.values()].some(t=>t.riverCells)){
-      riverWork??={a:new Float32Array(194*194),b:new Float32Array(194*194),indices:new Uint16Array(192*192)};
-      levelCityRivers(nodes,surface,stream.tiles,gridLeft,gridTop,riverWork);
-    }
+    riverWork=cityTerrainNodes(nodes,samples,outliers,stream.tiles,gridLeft,gridTop,riverWork);
     riverPending=false;
     gl.activeTexture(gl.TEXTURE3);gl.bindTexture(target,height);
     gl.texSubImage3D(target,0,0,0,0,193,193,1,gl.RED,gl.FLOAT,nodes);
-    if(!relief)demBorn=activeKey?performance.now():-Infinity;
+    if(!relief)demBorn=activeKey?(readyAt??performance.now()):-Infinity;
     relief=nodes;
     for(const t of stream.tiles.values())setBridges(t);
   }
@@ -1983,13 +2123,22 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     gridLeft=anchor.left;gridTop=anchor.top;
     stream.update({...anchor,size,ahead,online,lens});
   }
-  function prime(lat,lon,o){
-    if(disposed||failed||paint||gl.isContextLost())return;
-    const [tx,ty]=Carto.xy(lat,lon);
-    const anchor=CityGeo.frame({tx,ty,ex:tx,ey:ty,D:0});
-    if(!anchor||!CityGeo.available(anchor.left+1,anchor.top+1))return;
+  function primeWindow(anchor,o){
+    if(disposed||failed||gl.isContextLost()||!anchor)return false;
+    if(paint&&anchor.left===gridLeft&&anchor.top===gridTop)return true;
+    if(!CityGeo.available(anchor.left+1,anchor.top+1))return false;
     online=useOnline(o);
     updateWindow({...anchor,coast:CityCoast.ready},null,true);
+    return true;
+  }
+  function prime(lat,lon,o){
+    if(paint)return;
+    const [tx,ty]=Carto.xy(lat,lon);
+    primeWindow(CityGeo.frame({tx,ty,ex:tx,ey:ty,D:0}),o);
+  }
+  function setLanding({tx,ty},{left,top}){
+    landing={tx,ty,left,top};
+    revealAt=Infinity;visible=null;
   }
   function awaitingCenter(){
     if(!paint||disposed||failed||gl.isContextLost())return false;
@@ -2002,7 +2151,6 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const enabled=useOnline(o);
     if(enabled!==online){stop();online=enabled}
     const waiting=typeof CityCatalog!=='undefined'&&CityCatalog.pending;
-    if(waiting&&!paint)return;
     // A fast descent crosses the last few kilometres in a second. Decode
     // the bundled destination in the existing worker while still aloft.
     // Do not render the destination while it is still outside the camera.
@@ -2011,6 +2159,24 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // regional range. Use an idle window immediately on these flights.
     // Keep an already visible district until the camera has left it.
     const destination=o.moving&&o.approach?.D*2e7<22000?o.approach:null;
+    const prefetched=waiting&&!activeKey&&landing;
+    // Catalogue waits and same-window redirects can skip updateWindow.
+    // Publish the latest partial grid before the landing key can change.
+    if(landing&&o.districts&&(destination||regional))stream.flush();
+    if(waiting){
+      // The bundled tile registry is independent of the place index.
+      // Only redirect a hidden prefetch. Keep a linked or visible district
+      // intact and let the stream retain overlapping tiles on a new approach.
+      const redirect=prefetched&&destination&&
+        (prefetched.tx!==destination.tx||prefetched.ty!==destination.ty);
+      if(destination&&o.districts&&(!paint||redirect)){
+        const target=CityGeo.frame(destination);
+        if(primeWindow(target,o))setLanding(destination,target);
+        else if(paint)stop();
+        return;
+      }
+      if(!paint)return;
+    }
     const remote=destination&&(!paint||landing)&&Math.hypot(f.tx-destination.tx,f.ty-destination.ty)*2e7>6000;
     const ahead=destination&&(!regional||remote);
     let anchor=o.districts&&(regional||ahead)&&CityGeo.frame(ahead?destination:f);
@@ -2032,7 +2198,12 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const {x,y,left,top,ox,oy,m,lat,lon,span}=anchor;
     // A slow place search index must not hide an already measured window.
     // Do not start a different window until infill has its city outlines.
-    if(waiting&&(ahead||left!==gridLeft||top!==gridTop)){visible=null;return}
+    if(waiting&&(ahead||left!==gridLeft||top!==gridTop)){
+      // An interrupted flight may leave the hidden window out of view.
+      if(prefetched&&!landing)stop();
+      else visible=null;
+      return;
+    }
     const now=performance.now(),id=windowKey(anchor);
     const local=CityGeo.available(left+1,top+1);
     const dry=online&&near&&(typeof CityCatalog==='undefined'||!CityCatalog.dry||CityCatalog.dry(lat,lon));
@@ -2072,8 +2243,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(!waiting)updateWindow(anchor,lens,!!ahead);
     if(riverPending&&samples&&stream.demReady())uploadTerrain();
     if(ahead){
-      landing={tx:destination.tx,ty:destination.ty,left,top};
-      revealAt=Infinity;visible=null;return;
+      setLanding(destination,anchor);return;
     }
     if(!program)return; // The compiler and tile worker can overlap.
     visible={...anchor,D,amount};
@@ -2229,7 +2399,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       // The sky uses the independent 3D target on unit 12. Wait for the
       // atlas before exposing either trees or their cached shadow mask.
       gl.useProgram(meshProgram);
-      if(!bindFoliage(gl,meshU.foliage,12))treeSlots=0;
+      const reveal=bindFoliage(gl,meshU.foliage,12);
+      if(!reveal)treeSlots=0;
+      else if(reveal<1)for(const t of stream.tiles.values()){
+        if(treeSlots & (1<<t.slot))t.treeFade*=reveal;
+      }
       gl.useProgram(program);
     }
     // Both sources use one cached mask. Fade to zero at sunset before
@@ -2321,17 +2495,32 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const reach=districtReach(D,Math.max(fadeSky,localView),vc);
     const range2=(1-localView)*(span/reach)**2;
     gl.uniform3f(u.focus,x-left,y-top,range2);
+    // Pad the 3x3 window with empty neighbors. Include loaded districts
+    // behind the eye, just like the city shader's edge uniforms below.
+    if(insertCanopy){
+      canopyPages??=new Float32Array(2*25);
+      canopyPages.fill(0);
+    }
     for(const t of stream.tiles.values()){
       if(!t.born)continue;
       const fade=tileOpacity(t,now);
       changing||=fade<1;
+      if(insertCanopy&&fade>0){
+        const tx=t.x-left,ty=t.y-top;
+        if(tx>=0&&ty>=0&&tx<3&&ty<3){
+          const i=2*(6+tx+5*ty);
+          canopyPages[i]=t.slot;canopyPages[i+1]=fade;
+        }
+      }
       if((lensPose||fadeSky>0||localView>0||tileDistance(t,anchor)<reach)&&inFront(t))list.push([t,fade]);
     }
-    // Keep terrain depth until a mapped surface actually reaches the grove.
-    const shared=insertCanopy&&list.some(([t,fade])=>fade>0&&tileDistance(t,anchor)<250);
+    // Grove roots are centered on the eye. At shallow angles the focus can
+    // already be over an unloaded district while the eye is still in town.
+    const eye=insertCanopy&&{x:left+ox,y:top+oy,span};
+    const shared=insertCanopy&&list.some(([t,fade])=>fade>0&&tileDistance(t,eye)<250);
     if(insertCanopy&&!shared)insertCanopy();
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    if(shared)insertCanopy(anchor,list,fadeSky);
+    if(shared)insertCanopy(anchor,canopyPages,fadeSky);
     if(insertCanopy)gl.useProgram(program);
     function neighbor(x,y,fade){
       const t=stream.tiles.get(tileKey(x,y));

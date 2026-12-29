@@ -66,7 +66,7 @@ function shellShape(cell){
   const radii=seamDistance2.map(d2=>shellProfile(R,d2));
   const angles=circle.map(([x,y],i)=>Math.asin(Math.hypot(x-cx,y-cy)/radii[i]));
   for(let j=1;j<=capRows;j++){
-    // Sample by angle so even the moving LOD resolves the steep shoulder.
+    // Sample by angle to resolve the steep shoulder.
     const row=circle.map(([u,v],i)=>{
       const f=Math.sin(angles[i]*j/capRows)/Math.sin(angles[i]);
       const x=j===capRows?u:cx+(u-cx)*f,y=j===capRows?v:cy+(v-cy)*f;
@@ -164,6 +164,9 @@ function shellMesh(cells,chartOnly=false) {
   const corner=new Uint8Array(support,elevation.byteLength+vertices,vertices);
   const Index=vertices>65535?Uint32Array:Uint16Array;
   const indices=new Index(3*faces);
+  // Neighbours share all vertex attributes. Sample two chords per side,
+  // retaining the actual triple junctions, curved crowns and ice sockets.
+  const outer=[],inner=[];
   const bounds=new Int32Array([vertices,vertices,vertices]);
   let cursor=0,offset=0;
   const batches=records.map(({cell,kind,rows,apex,extent,bases,crown,radius,radii},serial)=>{
@@ -172,9 +175,9 @@ function shellMesh(cells,chartOnly=false) {
     // Both sides traverse a common wall in reverse. For a nonplanar
     // quad use the same physical diagonal on both sides, even in motion.
     // Otherwise the two pieces separate into overlapping wedges.
-    function strip(target,k,prev,base,j){
-      for(let i=0;i<n;i++){
-        const next=(i+1)%n,u=base+i,v=base+next;
+    function strip(target,k,prev,base,j,step=1){
+      for(let i=0;i<n;i+=step){
+        const next=(i+step)%n,u=base+i,v=base+next;
         if(prev===top){
           target[k++]=top;target[k++]=u;target[k++]=v;continue;
         }
@@ -214,7 +217,7 @@ function shellMesh(cells,chartOnly=false) {
         data.set(row[i],cursor);cursor+=3;
         if(!kind&&j<capRows){
           // The exact radial derivative and the circumferential tangent
-          // give one smooth normal, shared by both levels of detail.
+          // give one smooth normal, shared by the neighbouring hives.
           const x=row[i][0],y=row[i][1],dx=x-apex[0],dy=y-apex[1];
           const d2=dx*dx+dy*dy,radial=d2/(shellAltitude*Math.sqrt(radii[i]**2-d2));
           const dz=left[2]-right[2],det=dx*ty-dy*tx;
@@ -238,20 +241,29 @@ function shellMesh(cells,chartOnly=false) {
       }
       offset=strip(indices,offset,j?base-n:top,base,j);
     }
-    // Drop horizontal rows in motion, never the contacts along the rim.
-    const levels=[];
-    for(let j=1;j<(kind?rings:capRows);j+=2)levels.push(j);
-    if(!kind)levels.push(capRows,capRows+1,capRows+2);
-    const coarse=new Index(3*(2*levels.length-1)*n);
-    let prev=top,k=0;
-    for(const j of levels){
-      const base=top+1+j*n;
-      k=strip(coarse,k,prev,base,j);
-      prev=base;
+    {
+      const target=kind?inner:outer;
+      let step=kind?Math.max(1,Math.floor(n/10)):6;
+      while(n%step)step--;
+      let prev=top;
+      // The pane bends at the ice contact. Cutting directly from the
+      // bevel to the buried socket displaces the foot and its reflection.
+      for(const j of kind?[rings/2-1,rings-1]:[4,7,capRows-1,capRows,capRows+1,capRows+2]){
+        const base=top+1+j*n;
+        strip(target,target.length,prev,base,j,step);
+        prev=base;
+      }
     }
-    return {cell,kind,radius,extent,serial,offset:first*indices.BYTES_PER_ELEMENT,count:offset-first,coarse};
+    return {cell,kind,radius,extent,serial,offset:first*indices.BYTES_PER_ELEMENT,count:offset-first};
   });
-  return {data,elevation,indices,batches,bounds};
+  // Shade nested caps before their enclosing shells. Reverse triangle
+  // winding for the mirrored charts without changing transparency order.
+  const count=inner.length+outer.length,colony=new Index(2*count);
+  colony.set(inner);colony.set(outer,inner.length);
+  for(let i=0;i<count;i+=3){
+    colony[count+i]=colony[i];colony[count+i+1]=colony[i+2];colony[count+i+2]=colony[i+1];
+  }
+  return {data,elevation,indices,batches,bounds,colony};
 }
 
 function shellHeights(o){
@@ -315,10 +327,13 @@ function createShells(gl,main,preparedScene,shaders){
     layout(location=3) in float profile;
     layout(location=4) in float corner;
     ${Hive.lensGLSL}
+    ${Hive.lakeGLSL}
     ${skyClearanceGLSL}
     uniform vec4 frame; // center in pixels, scene radius, central chart weight
     uniform vec4 pose;  // yaw cosine & sine, opacity and inner radius scale
     uniform ivec3 bounds;
+    uniform float mirror;
+    uniform vec4 openings[${Hive.lakes.filter(Boolean).length}];
     uniform vec4 heights,weights;
     uniform vec4 eye;   // tilt sine & cosine, viewport dimensions
     out vec3 N,site;
@@ -330,8 +345,18 @@ function createShells(gl,main,preparedScene,shaders){
       mat2 rot=mat2(pose.x,pose.y,-pose.y,pose.x);
       int kind=gl_VertexID<bounds.x?0:gl_VertexID<bounds.y?1:gl_VertexID<bounds.z?2:3;
       float scale=kind==3?pose.w:1.;
-      vec2 q=rot*position.xy*scale;
+      vec2 local=position.xy*scale;
+      vec2 center=vec2(0.);
+      mat2 basis=mat2(1.);
+      if(mirror!=0.){
+        vec4 opening=openings[gl_InstanceID];
+        center=opening.xy;
+        basis=mat2(opening.zw*mirror,-opening.w,opening.z);
+        local=basis*local;
+      }
+      vec2 q=rot*(center+local);
       transmission=pose.z*weights[kind];
+      if(mirror!=0.)transmission*=1.-shelfHorizon(length(center+local));
       if(kind<2)transmission*=1.-smoothstep(8.87,9.13,length(position.xy));
       float z=position.z*heights[kind]+elevation.x;
       // Leave a film of liquid over the tallest cap even at 160% inflation.
@@ -346,15 +371,17 @@ function createShells(gl,main,preparedScene,shaders){
       // Undo the sky-clearance scaling. Keep the eye, reflected sky
       // and the cliff aperture in the same fixed frame as the ice.
       observer=eyePosition/inverseRadius.xxy;
-      site=vec3(position.xy*scale,z);
+      observer.xy-=center;
+      site=vec3(local,z);
       transmission*=smoothstep(.08,.26,gl_Position.w);
       // The near wall of a neighbouring cell can span the chart as
       // the eye descends. Soften those panels before revealing the grid.
-      if(kind<3&&frame.w>0.){
+      if(mirror==0.&&kind<3&&frame.w>0.){
         float distanceFromChart=skyDistance(vec3(position.xy,z));
         transmission*=mix(1.,smoothstep(1.22,2.02,distanceFromChart),frame.w);
       }
       vec2 n=(normal.xy*heights[kind]+elevation.yz)*(compression/scale);
+      if(mirror!=0.)n=basis*n/dot(basis[0],basis[0]);
       N=normalize(vec3(n,normal.z));
       arc=profile/120.;
       wall=vec2(corner,eye.y);
@@ -457,58 +484,74 @@ function createShells(gl,main,preparedScene,shaders){
   // independent, but only link and look up the program once per context.
   const uniforms={};
   shaders.afterLink(()=>{
-    for(const key of ['frame','pose','eye','bounds','heights','weights','lens','eyePosition','inverseRadius','weather','vapor'])
+    for(const key of ['frame','pose','eye','bounds','heights','weights','lens','eyePosition','inverseRadius','weather','vapor','mirror','openings'])
       uniforms[key]=gl.getUniformLocation(job.program,key);
   });
   return {chartCaps:shellLayer(gl,main,job,uniforms,null),caps:shellLayer(gl,main,job,uniforms,preparedScene)};
 }
-// Keep both resolutions resident. A change of transparency order then
-// only reorders byte ranges, including when a dome enters the frustum.
-function shellIndexPlan({indices,batches}){
+// A change of glass chords also changes refraction and ocean depth.
+// Keep the full surface at every zoom. Only reorder visible byte ranges.
+function shellIndexPlan({batches}){
   const starts=new Int32Array(batches.length),counts=new Int32Array(batches.length);
-  const coarseStarts=new Int32Array(batches.length);
-  const packed=new indices.constructor(indices.length+batches.reduce((n,b)=>n+b.coarse.length,0));
-  packed.set(indices);
-  let at=indices.length;
-  for(const b of batches){
-    coarseStarts[b.serial]=at*packed.BYTES_PER_ELEMENT;
-    packed.set(b.coarse,at);
-    at+=b.coarse.length;
-  }
-  return {packed,starts,counts,order(visible,coarse){
-    for(let i=0;i<visible.length;i++){
-      const b=visible[i];
-      starts[i]=coarse?coarseStarts[b.serial]:b.offset;
-      counts[i]=coarse?b.coarse.length:b.count;
+  let length=-1;
+  function order(visible){
+    let changed=visible.length!==length;
+    length=visible.length;
+    for(let i=0;i<length;i++){
+      const {offset,count}=visible[i];
+      if(starts[i]!==offset||counts[i]!==count)changed=true;
+      starts[i]=offset;
+      counts[i]=count;
     }
-  }};
+    return changed;
+  }
+  function pack(indices,packet){
+    let count=0;
+    for(let i=0;i<length;i++){
+      const first=starts[i]/indices.BYTES_PER_ELEMENT;
+      packet.set(indices.subarray(first,first+counts[i]),count);
+      count+=counts[i];
+    }
+    return count;
+  }
+  return {starts,counts,order,pack};
 }
 function shellLayer(gl,main,{program,material},uniforms,preparedScene){
   const chartOnly=!preparedScene;
-  let geometry,mesh,plan,lastKey='';
+  let geometry,mesh,plan,colonies;
   function upload(){
-    mesh??=preparedScene?.shells??shellMesh(Hive.cells,chartOnly);
-    if(preparedScene)preparedScene.shells=mesh;
+    const source=preparedScene?.shells??shellMesh(Hive.cells,chartOnly);
+    if(preparedScene)preparedScene.shells=null;
+    mesh={batches:source.batches,bounds:source.bounds};
     geometry=new THREE.BufferGeometry();
-    const vertices=new THREE.InterleavedBuffer(mesh.data,6);
+    const vertices=new THREE.InterleavedBuffer(source.data,6).onUpload(releaseMapArray);
     geometry.setAttribute('position',new THREE.InterleavedBufferAttribute(vertices,3,0));
     geometry.setAttribute('normal',new THREE.InterleavedBufferAttribute(vertices,3,3));
     // View the worker's packed bytes directly. Only corner is normalized,
     // since the vertex shader already scales profile by 1/120.
-    const {elevation,indices}=mesh,offset=elevation.byteOffset+elevation.byteLength;
+    const {elevation,indices}=source,offset=elevation.byteOffset+elevation.byteLength;
     const profile=new Uint8Array(elevation.buffer,offset,vertices.count);
     const corner=new Uint8Array(elevation.buffer,offset+vertices.count,vertices.count);
-    geometry.setAttribute('elevation',new THREE.BufferAttribute(elevation,3));
-    geometry.setAttribute('profile',new THREE.BufferAttribute(profile,1));
-    geometry.setAttribute('corner',new THREE.BufferAttribute(corner,1,true));
+    geometry.setAttribute('elevation',new THREE.BufferAttribute(elevation,3).onUpload(releaseMapArray));
+    geometry.setAttribute('profile',new THREE.BufferAttribute(profile,1).onUpload(releaseMapArray));
+    geometry.setAttribute('corner',new THREE.BufferAttribute(corner,1,true).onUpload(releaseMapArray));
+    {
+      const group=new THREE.InstancedBufferGeometry();
+      for(const [name,attribute] of Object.entries(geometry.attributes))group.setAttribute(name,attribute);
+      group.setIndex(new THREE.BufferAttribute(source.colony,1).onUpload(releaseMapArray));
+      const lakes=Hive.lakes.filter(lake=>Math.hypot(lake.x,lake.y)<102).map(({x,y,angle,scale,mirror})=>
+        ({x,y,mirror,c:Math.cos(angle)/scale,s:-Math.sin(angle)/scale}));
+      colonies={group,lakes,origins:new Float32Array(lakes.length*4)};
+    }
+    plan=shellIndexPlan(mesh);
     if(!chartOnly&&gl.getExtension('WEBGL_multi_draw')){
-      plan=shellIndexPlan(mesh);
-      geometry.setIndex(new THREE.BufferAttribute(plan.packed,1));
+      geometry.setIndex(new THREE.BufferAttribute(indices,1).onUpload(releaseMapArray));
     }else{
+      // Rebuild this list in JS whenever transparency order changes.
+      mesh.indices=indices;
       const packet=new indices.constructor(indices.length);
       geometry.setIndex(new THREE.BufferAttribute(packet,1).setUsage(THREE.DynamicDrawUsage));
     }
-    // Only the compact CPU mesh is retained for the next flight.
     if(!chartOnly)for(const c of Hive.cells)shellShapes.delete(c);
   }
   function drawShells(v,o,writeDepth=false){
@@ -518,25 +561,13 @@ function shellLayer(gl,main,{program,material},uniforms,preparedScene){
     p.visible=Hive.frustum(v,p.w,p.h,projection);
     if(!geometry)upload();
     const visible=mesh.batches.filter(b=>shellVisible(b,v,p)).sort((a,b)=>a.depth-b.depth||a.radius-b.radius);
-    if(!visible.length)return;
-    const coarse=!chartOnly&&(o.moving&&v.r<180||v.r<48);
-    // On drivers without multi-draw keep a single submission, rebuilding
-    // the element list only when visibility, detail or depth order change.
-    const key=plan?null:(coarse?'L':'H')+visible.map(b=>b.serial).join('.');
-    if(plan)plan.order(visible,coarse);
-    else if(key!==lastKey){
-      const {index}=geometry,packet=index.array;
-      let count=0;
-      for(const b of visible){
-        const i=b.offset/packet.BYTES_PER_ELEMENT;
-        const range=coarse?b.coarse:mesh.indices.subarray(i,i+b.count);
-        packet.set(range,count);count+=range.length;
-      }
+    // Repack the single-draw fallback only when the submitted order changes.
+    if(plan.order(visible)&&mesh.indices){
+      const {index}=geometry,count=plan.pack(mesh.indices,index.array);
       geometry.setDrawRange(0,count);
       index.clearUpdateRanges();
       index.addUpdateRange(0,count);
       index.needsUpdate=true;
-      lastKey=key;
     }
     const {frame,pose,eye,bounds,heights,weights,lens,eyePosition,inverseRadius}=uniforms;
     gl.useProgram(program);
@@ -550,13 +581,38 @@ function shellLayer(gl,main,{program,material},uniforms,preparedScene){
     gl.uniform4fv(lens,projection);
     material.depthTest=!!o.hive;
     material.depthWrite=!!writeDepth&&!!o.hive;
-    if(plan)renderMapBatch(gl,geometry,material,plan.starts,plan.counts,visible.length);
-    else renderMapMesh(gl,geometry,material);
+    if(o.hive){
+      const {group,lakes,origins}=colonies,count=group.index.count/2;
+      // Cull whole openings in camera space. Two orientations, at most
+      // two submissions, no per-lake buffers, images or render targets.
+      for(let sign=1;sign>=-1;sign-=2){
+        let k=0;
+        for(const lake of lakes){
+          if(lake.mirror!==sign)continue;
+          const x=p.ca*lake.x-p.sa*lake.y,y=p.sa*lake.x+p.ca*lake.y;
+          if(!p.visible(x,y,9,9,0,2.30))continue;
+          origins[k++]=lake.x;origins[k++]=lake.y;
+          origins[k++]=lake.c;origins[k++]=lake.s;
+        }
+        if(!k)continue;
+        group.instanceCount=k/4;
+        group.setDrawRange(sign>0?0:count,count);
+        gl.uniform1f(uniforms.mirror,sign);
+        gl.uniform4fv(uniforms.openings,origins,0,k);
+        renderMapMesh(gl,group,material);
+      }
+      gl.uniform1f(uniforms.mirror,0);
+    }
+    if(visible.length){
+      if(mesh.indices)renderMapMesh(gl,geometry,material);
+      else renderMapBatch(gl,geometry,material,plan.starts,plan.counts,visible.length);
+    }
     gl.useProgram(main);
   }
   drawShells.release=()=>{
     geometry?.dispose();
-    geometry=plan=null;lastKey='';
+    colonies?.group.dispose();
+    geometry=plan=mesh=colonies=null;
   };
   return drawShells;
 }

@@ -1262,25 +1262,52 @@ function cityWorker(){
     markStillWater(data.areas,span);
     return data;
   }
+  // Keep only the last street source in this worker, never the rendered
+  // pixels, paths or mesh. Limit decoded geometry independently of gzip
+  // size. A new tile discards it before decoding its own input.
+  let street;
+  function fitsStreet({roads,rivers,buildings,areas}){
+    if(roads.length+rivers.length+buildings.length+areas.length>8192)return false;
+    let points=0;
+    for(const lines of [roads,rivers])for(const line of lines)
+      if((points+=line.path.length)>65536)return false;
+    for(const polygons of [buildings,areas])for(const polygon of polygons)
+      for(const ring of polygon.rings)if((points+=ring.length)>65536)return false;
+    return true;
+  }
+  async function prepareTile(job){
+    const {z,x,y,span,source}=job;
+    const cacheable=job.patch&&source&&!job.canFill;
+    if(cacheable&&street?.source===source)return street;
+    street=null;
+    const data=await compose(job);
+    if(!data)return;
+    if(z===14&&x===8848&&y===5550){
+      // Keep the square footprint and its shadow as an inner core.
+      // The landmark supplies the projecting bay, roof and pinnacles.
+      const parts=new Set([4819865682,4822354382,4819865742,4819865700,4819865692]);
+      data.buildings=data.buildings.filter(b=>!parts.has(b.id));
+      const core=data.buildings.find(b=>b.id===3913549252);
+      if(core){
+        core.height=40;core.roofHeight=0;
+        core.rings=core.rings.map(r=>r.map(([a,b])=>[.30064+(a-.30064)*.89,.37935+(b-.37935)*.89]));
+      }
+    }
+    const bridges=bridgeDecks(data,span);
+    const surface=bridges?{...data,roads:bridges.roads}:data;
+    if(cacheable&&fitsStreet(surface)){
+      const {roads,rivers,areas,buildings,dry,surveyGround,land}=surface;
+      street={source,surface:{roads,rivers,areas,buildings,dry,surveyGround,land}};
+    }
+    return {data,bridges,surface};
+  }
   self.onmessage=async({data:job})=>{
     const {id,z,x,y,span,southSpan,size,focus,patch,width,refine}=job;
     try{
       if(!(span>0&&Number.isFinite(span))||!(size===512||size===640||size===768||size===1024))throw Error('Invalid city tile dimensions');
-      const data=await compose(job);
-      if(!data)return self.postMessage({id,more:true});
-      if(z===14&&x===8848&&y===5550){
-        // Keep the square footprint and its shadow as an inner core.
-        // The landmark supplies the projecting bay, roof and pinnacles.
-        const parts=new Set([4819865682,4822354382,4819865742,4819865700,4819865692]);
-        data.buildings=data.buildings.filter(b=>!parts.has(b.id));
-        const core=data.buildings.find(b=>b.id===3913549252);
-        if(core){
-          core.height=40;core.roofHeight=0;
-          core.rings=core.rings.map(r=>r.map(([a,b])=>[.30064+(a-.30064)*.89,.37935+(b-.37935)*.89]));
-        }
-      }
-      const bridges=bridgeDecks(data,span);
-      const surface=bridges?{...data,roads:bridges.roads}:data;
+      const prepared=await prepareTile(job);
+      if(!prepared)return self.postMessage({id,more:true});
+      const {data,bridges,surface}=prepared;
       if(job.bands){
         const bands=job.bands.map(b=>streetPatch(surface,span,b.size,b,b.width));
         self.postMessage({id,bands},bands.map(b=>b.pixels.buffer));
@@ -1288,7 +1315,7 @@ function cityWorker(){
       }
       if(patch){
         const {pixels,opaque}=streetPatch(surface,span,1024,focus,width);
-        const {mesh,contact,groups}=refine?structures(data,span,focus,southSpan,size):{};
+        const {mesh,contact,groups}=refine?structures(surface,span,focus,southSpan,size):{};
         self.postMessage({id,patch:true,pixels,opaque,mesh,contact,groups},mesh?[pixels.buffer,mesh.buffer,contact.buffer,groups.bounds.buffer]:[pixels.buffer]);
         return;
       }
@@ -1336,6 +1363,6 @@ function cityWorker(){
       }
       self.postMessage({id,mesh,trees,pixels,contact,groups,streets,labels,counts,route,decks:bridges?.decks,paths:lines,props},
         [mesh.buffer,trees.buffer,pixels.buffer,lines.buffer,props.buffer,contact.buffer,groups.bounds.buffer]);
-    }catch(error){self.postMessage({id,error:String(error.message||error)})}
+    }catch(error){street=null;self.postMessage({id,error:String(error.message||error)})}
   };
 }

@@ -140,6 +140,7 @@ function nextTick(){
   if(!tickFrame)tickFrame=requestAnimationFrame(tick);
 }
 let activeDraw=false,playbackDraw=false,firstReady=0,lastHiveFrame=0;
+let gesturePixels=0;
 const pacing=framePacer(),fadeDetail=detailFade();
 let fenceBlocked=false,emptyFront=false,refining=false;
 // Only a paused scene needs a final still. While the clock runs, let the
@@ -162,17 +163,23 @@ function settleResolution(afterFlight=false){
     refining=reduced||renderer.keepsFrame?'restore':'capture';dirty=true;
   },afterFlight?165:900);
 }
+function overHive(){
+  return gpu&&o.outer&&o.hive&&cam.zoom<2.8;
+}
 function resolution(capture=false){
   // Canvas warps the hive in strips. Limit that work to one sample per
   // CSS pixel during gestures, independent of GPU timing feedback.
   const refine=!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
   const adaptive=(activeDraw||playbackDraw)&&!capture;
-  // Only a sustained queue can reach the emergency steps. Restore the
-  // normal playback floor on release, even while the clock is running.
+  // Over the hive the same scene keeps animating between gestures.
+  // Keep a proven playback size on press, and don't force an overloaded
+  // GPU back up to the playback floor on release.
   const area=innerWidth*innerHeight;
-  const floor=Math.min(410000,area*.245,activeDraw&&gpu?Math.max(128000,area*.072):Infinity);
+  const hive=overHive();
+  const floor=Math.min(410000,area*.245,gpu&&(activeDraw||hive)?Math.max(128000,area*.072):Infinity);
   const limit=!capture&&renderer?.compact?Math.min(780000,innerWidth*innerHeight*1.6):4000000;
-  const ceiling=Math.min(activeDraw?1370000:4000000,limit,innerWidth*innerHeight*(dpr*o.quality)**2);
+  const motionLimit=hive?Math.max(1370000,gesturePixels):1370000;
+  const ceiling=Math.min(activeDraw?motionLimit:4000000,limit,area*(dpr*o.quality)**2);
   if(adaptive)pacing.fit(floor,ceiling);
   const cap=adaptive?Math.min(ceiling,Math.max(floor,pacing.pixels)):refine?Math.min(limit,1100000):limit;
   // Compare to the attainable resolution, even on a 4K screen or when
@@ -257,6 +264,7 @@ function renderFrame(ctx,output){
   if(!output)emptyFront=clearOnly;
   const zoomApproach=activeDraw&&goal.zoom>cam.zoom&&goal.zoom>128;
   const destination=!output&&gpu&&v.adjusted&&(selectedCode||zoomApproach)?(activeDraw?centralView(goal):v):null;
+  if(o.borders&&destination)prefetchCountryPaths(v,destination);
   if(gpu){
     if(destination){
       atlas.prefetch(destination);
@@ -265,7 +273,6 @@ function renderFrame(ctx,output){
     }
     dem?.prefetch(destination,v);
   }
-  if(o.borders&&destination?.adjusted&&destination.r>1000&&destination.flight.scale<150)prepareCountryPaths();
   if(dem?.update(v)){
     // The GPU now sees a different height patch. Re-anchor the eye in
     // this same frame, even when the clock is paused and no input follows.
@@ -277,6 +284,7 @@ function renderFrame(ctx,output){
   // Near Earth, stop submitting the cavern and all neighbouring worlds.
   const hiveFade=o.outer&&o.hive?hiveVisibility(v):0;
   const scene={...o,simTime:time,orbit:orbitalBodies(v,o,sky),solidBodies:gpu,hive:hiveFade>0,hiveFade,homeSky:o.outer&&o.hive,approach:destination?.flight};
+  scene.wavePaused=!playing||seeking;
   if(gpu)Lookout.prepare(scene,sky);
   scene.streetOnly=!!renderer.districts?.covers(v,scene,o.atlas?v.flight.scale:0);
   if(!output&&pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
@@ -290,10 +298,11 @@ function renderFrame(ctx,output){
   // The resident plate covers four radii in 1536–2048 texels.
   // Skip redundant uploads while the current render size cannot resolve
   // extra texels. A paused or full-detail view still refines the atlas.
-  const resident=gpu&&o.outer&&(o.moving||o.playbackPreview)&&wide.r*d<=384;
-  const useTiles=!resident&&(!scene.hive||(gpu?wide.r*d>111:cam.zoom>.17));
+  const resident=!output&&gpu&&o.outer&&(o.moving||o.playbackPreview)&&wide.r*d<=384;
+  // A low-resolution gesture can still use the window loaded at full DPR.
+  const useTiles=!scene.hive||(gpu?resident||wide.r*d>111:cam.zoom>.17);
   const mosaic=atlas.update(v,tiled()&&useTiles,target,renderer,o.lost,
-    o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,!output&&motionAtlas());
+    o.outer&&o.expanded?wide:null,o.borders,gpu,scene.hive,!output&&motionAtlas(),resident);
   // Promote useful predictions to visible requests before dropping the rest.
   if(gpu&&!destination)atlas.prefetch(null);
   if(output){
@@ -437,10 +446,15 @@ function tick(t){
   const fps=(moving||pointers.size||dirty||o.spin)?60:rate;
   if(dt>=1/fps-.001||dirty||moving||!gpu&&activeDraw&&!interactive){
     const playback=gpu&&playing&&!interactive;
+    const hive=overHive();
     if(activeDraw!==interactive||playbackDraw!==playback){
+      // Short gestures must not erase the queue samples or retry delay.
+      const handoff=hive&&(activeDraw||playbackDraw||settling);
+      // A temporary drop must not lower the ceiling for this whole flight.
+      gesturePixels=interactive&&hive?pacing.pixels:0;
       activeDraw=interactive;
       playbackDraw=playback;
-      pacing.begin(!gpu||interactive&&renderer.compact);
+      if(!handoff)pacing.begin(!gpu||interactive&&renderer.compact&&!hive);
       if(gpu){
         refining=false;fadeDetail.cancel();
         if(!interactive&&!playback)settleResolution(true);else if(settling){clearTimeout(settle);settling=false}
@@ -450,17 +464,20 @@ function tick(t){
       // resolution on release, even when the clock is paused.
       if(interactive||playback||!gpu){resolution();dirty=true}
     }
-    // At a stalled display cadence a free GPU queue supplies no evidence
-    // that shrinking the hive will help. Ignore those long RAF gaps for
-    // resolution feedback only. A single denied submission re-enables it.
-    else if(gpu&&o.outer&&o.hive&&cam.zoom<2.8&&!fenceBlocked&&firstReady-last>=50){
-      pacing.begin();
-    }else if(interactive&&pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043,
-      gpu&&o.outer&&o.hive&&cam.zoom<2.8?23:1000/30)){
-      resolution();dirty=true;
+    // Ignore compositor stalls for resolution feedback, not motion time.
+    else if(hive&&!fenceBlocked&&firstReady-last>=50){
+      pacing.stalled(firstReady-last);
+    }else if(interactive){
+      // Only a rejected submission needs the tighter hive budget. At a
+      // free 60 Hz, normalizing 16.67 ms to 23 ms would give 24.15 ms,
+      // just above the recovery threshold, locking in the lower detail.
+      const budget=hive&&fenceBlocked?23:1000/30;
+      if(pacing.update(dt*1000,fenceBlocked||!gpu&&dt>.043,budget,hive)){
+        resolution();dirty=true;
+      }
     }else if(playback&&!seeking){
       const ms=firstReady-last,budget=Math.min(75,1000/Math.min(30,rate));
-      if(pacing.update(ms,fenceBlocked&&ms>budget+1,budget)){resolution();dirty=true}
+      if(pacing.update(ms,fenceBlocked&&ms>budget+1,budget,hive,fenceBlocked)){resolution();dirty=true}
     }
     fenceBlocked=false;
     firstReady=0;
@@ -1445,7 +1462,9 @@ async function loadScene(id,recover){
   const fallback=recover==='cpu';
   const small=!!recover||innerWidth<700||navigator.deviceMemory<=4;
   if(!fallback)sceneCanvas.addEventListener('webglcontextlost',lostScene,{once:true});
-  const loading=loadSurfaceImages(small,!fallback);
+  // Each renderer owns its handoff, including overlapping context recovery.
+  const base={};
+  base.ready=loadSurfaceImages(small,!fallback,base);
   const ownsStartup=()=>id===startupId&&!ready;
   const fresh=!recover&&history.state?.hiveView?.source!==window.surfaceSource;
   const starting=fresh&&location.hash==='#hive'&&o.hive&&o.outer?ownsStartup:null;
@@ -1462,7 +1481,7 @@ async function loadScene(id,recover){
     try{early.prime(target[2],target[3],o)}
     catch(error){cancelCity();console.warn(error)}
   }
-  const drawing=fallback?null:createSurface(canvas,loading,!!recover,starting,target?prepareCity:null)
+  const drawing=fallback?null:createSurface(canvas,base,!!recover,starting,target?prepareCity:null)
     .catch(error=>{cancelCity();console.warn(error);return null});
   // Use idle slices during driver setup for the CPU-only island textures.
   // Leave the synchronous path in chartInk available for an early first draw.
@@ -1480,7 +1499,7 @@ async function loadScene(id,recover){
     scheduleWarmup();
   }
   if(o.lost&&!recover)scheduleWarmup();
-  let [images,initial]=await Promise.all([loading,drawing,CityCoast.ready])
+  let [images,initial]=await Promise.all([base.ready,drawing,CityCoast.ready])
     .catch(error=>{cancelCity();throw error})
     .finally(()=>canvas.removeEventListener('webglcontextlost',cancelCity));
   // A context loss during the transition from a direct street link may
@@ -1506,7 +1525,7 @@ async function loadScene(id,recover){
   if(id===startupId&&!gpu){
     // A late driver/link failure can follow a partial texture upload.
     // In that case recover a small, complete set for the Canvas path.
-    if(!images.day){
+    if(base.partial){
       for(const image of Object.values(images))image.close?.();
       images=await loadSurfaceImages(true,false);
       if(id!==startupId){for(const image of Object.values(images))image.close?.();return}
@@ -1560,7 +1579,8 @@ async function loadScene(id,recover){
   if(cam.zoom>descentZoom)tasks.unshift(()=>renderer.warmFlight?.());
   scheduleWarmup();
   renderer.setWeather?.(meteo);
-  pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs>1050);
+  // Interleaved driver calls used to run outside the decode interval.
+  pacing.begin(gpu&&atlasBoot.imagesMs-atlasBoot.decodeStartMs-(base.uploadMs||0)>1050);
   settleResolution();resolution();
   setSpeed(speed);play(playing);clock();render();
   if(id!==startupId)return;

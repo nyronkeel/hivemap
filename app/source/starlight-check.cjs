@@ -34,13 +34,15 @@ for(let i=0;i<seeds.length;i+=8){
 }
 assert(depths.size>18&&hues.size>=6);
 
-// Trace vertical rays through the indexed triangles. Use the actual LOD
-// chords and the real inner ring contours instead of an ideal sphere.
+// Trace vertical rays through each shell's full range of indexed triangles,
+// including the actual inner ring contours.
 const outer=shellMesh([Hive.cells[0]]),inner=shellMesh([Hive.cells[0]],true);
-function vertical(mesh,batch,coarse,scale){
+function vertical(mesh,batch,scale){
   const {indices,data,elevation}=mesh;
   const start=batch.offset/indices.BYTES_PER_ELEMENT;
-  const tri=coarse?batch.coarse:indices.subarray(start,start+batch.count);
+  const tri=indices.subarray(start,start+batch.count);
+  assert.equal(tri.length,batch.count);
+  assert(tri.length>0&&tri.length%3===0);
   const hits=[];
   for(let k=0;k<seeds.length;k+=8){
     const x=seeds[k]/scale,y=seeds[k+1]/scale;
@@ -62,21 +64,19 @@ function vertical(mesh,batch,coarse,scale){
   }
   return (key,h)=>hits[key][0]*h+hits[key][1];
 }
+const ceiling=vertical(outer,outer.batches[0],1);
+const large=vertical(inner,inner.batches[0],1);
+const small=vertical(inner,inner.batches[1],1.55);
 let minGap=Infinity,checked=0;
-for(const coarse of [false,true]){
-  const ceiling=vertical(outer,outer.batches[0],coarse,1);
-  const large=vertical(inner,inner.batches[0],coarse,1);
-  const small=vertical(inner,inner.batches[1],coarse,1.55);
-  for(const shellHeight of [25,35,50,100,160])for(const domeKm of [12000,16000,20000]){
-    const o={...opts,shellHeight,domeKm};
-    const h=shellHeights(o),{data}=cellLightField(o);
-    for(let k=0;k<data.length;k+=8){
-      assert.equal(data[k],seeds[k]);assert.equal(data[k+1],seeds[k+1]);
-      const j=k/8,below=Math.max(large(j,h[2]),small(j,h[3])),above=ceiling(j,h[0]);
-      const gap=Math.min(data[k+2]-below,above-data[k+2]);
-      assert(gap>.018,'light touching glass '+[j,gap,coarse,shellHeight,domeKm]);
-      minGap=Math.min(minGap,gap);checked++;
-    }
+for(const shellHeight of [25,35,50,100,160])for(const domeKm of [12000,16000,20000]){
+  const o={...opts,shellHeight,domeKm};
+  const h=shellHeights(o),{data}=cellLightField(o);
+  for(let k=0;k<data.length;k+=8){
+    assert.equal(data[k],seeds[k]);assert.equal(data[k+1],seeds[k+1]);
+    const j=k/8,below=Math.max(large(j,h[2]),small(j,h[3])),above=ceiling(j,h[0]);
+    const gap=Math.min(data[k+2]-below,above-data[k+2]);
+    assert(gap>.018,'light touching glass '+[j,gap,shellHeight,domeKm]);
+    minGap=Math.min(minGap,gap);checked++;
   }
 }
 assert.deepEqual(cellLightField(opts).data,seeds);

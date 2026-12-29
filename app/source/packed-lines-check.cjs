@@ -71,7 +71,7 @@ function verify(){
     (maxError*32768).toFixed(5),'px');
 }
 async function check(mode){
-  const files=[];
+  const files=[],timers=new Set();
   let uploads=0,strokes=0,created=0,now=100,failed=mode==='retry';
   class Path2D{
     constructor(){created++}
@@ -85,14 +85,22 @@ async function check(mode){
     stroke(p){assert(p.n>=2);strokes++}
   },{get:(obj,k)=>obj[k]??(()=>{})});
   const env={
-    AbortSignal,atob,Path2D,console:{warn(){}},location:{protocol:mode==='file'?'file:':'http:'},
+    AbortController,atob,Path2D,console:{warn(){}},location:{protocol:mode==='file'?'file:':'http:'},
+    setTimeout(cancel,ms){const id={cancel,ms};timers.add(id);return id},
+    clearTimeout(id){timers.delete(id)},
     performance:{now:()=>now},dirty:false,document:{},navigator:{deviceMemory:8},
     innerWidth:1100,innerHeight:675,OUTER_RATIO:Carto.OUTER_RATIO,Hive:{span:4},gpu:false,
     layer:screen,createPyramid:fn=>{arrived??=fn;return {draw(){},clear(){}}},
     paintRareIslands(){islands++},
-    fetch:async url=>{
+    fetch:async (url,{signal})=>{
       files.push(url);
       if(failed||mode==='blocked')return {ok:false};
+      if(mode==='timeout'||mode==='slow')return {ok:true,arrayBuffer:async()=>{
+        for(const {cancel,ms} of timers)if(ms<12000||mode==='timeout')cancel();
+        signal.throwIfAborted();
+        return buffer();
+      }};
+      if(mode==='late'&&files.length===1)throw new DOMException('late','TimeoutError');
       return {ok:true,arrayBuffer:async()=>buffer()};
     },
     atlasScript:async url=>{
@@ -107,13 +115,23 @@ async function check(mode){
   if(mode==='embedded')env.atlasAsset=key=>{files.push(key);return binary.toString('base64')};
   const context=vm.createContext(env);
   if(mode==='file')vm.runInContext('Uint8Array.fromBase64=undefined',context);
-  const api=vm.runInContext(names+'\n'+arctic+'\n;({prepareCountryPaths,countryLines,drawCountries,createAtlas})',context);
+  const api=vm.runInContext(names+'\n'+arctic+'\n;({prepareCountryPaths,prefetchCountryPaths,countryLines,drawCountries,createAtlas})',context);
   const atlas=api.createAtlas(()=>{}),renderer={setAtlas(){uploads++}};
   const [tx,ty]=Carto.xy(49,23);
   const view={x:550-4096*tx,y:337-4096*ty,r:4096,a:0,s:1,adjusted:true,flight:{tx,ty,scale:3}};
   const update=()=>atlas.update(view,true,{width:1100,height:675},renderer,false,null,true,true,false);
   const draw=()=>api.drawCountries(screen(),view,{borders:true,names:false},false);
   assert.equal(files.length,0);
+  if(mode==='slow'){
+    const street={...view,flight:{tx,ty,scale:30000}};
+    api.prefetchCountryPaths(street,street);
+    api.prefetchCountryPaths(view,{...view,r:500});
+    api.prefetchCountryPaths(view,{...street,flight:{...street.flight,tx:4}});
+    assert.equal(files.length,0,'skip local pans, distant overviews and neighboring cells');
+    api.prefetchCountryPaths(view,street);
+    api.prefetchCountryPaths(view,street);
+    assert.equal(files.length,1,'one early request before crossing the border band');
+  }
   update();draw();assert.equal(uploads,1);assert.equal(strokes,0);
   const request=api.prepareCountryPaths();
   assert.equal(request,api.prepareCountryPaths());
@@ -125,6 +143,13 @@ async function check(mode){
   assert.equal(api.countryLines.version,1);assert.equal(env.dirty,true);
   assert.equal(env.atlasPackedLines,undefined);
   assert.equal(created,0);
+  const bin='terrain/base/lines.bin',js='terrain/base/lines.js';
+  const expected={file:[js],http:[bin],embedded:['lines'],blocked:[bin,js],retry:[bin,js,bin],
+    slow:[bin],late:[bin,bin],timeout:[bin,bin,js]}[mode];
+  assert.deepEqual(files,expected);
+  assert.equal(timers.size,0,'no deadline survives a completed request');
+  // The timeout cases share the HTTP and sidecar rendering paths below.
+  if(['slow','late','timeout'].includes(mode))return;
   update();assert.equal(uploads,2);assert(strokes>0);
   const gpuStrokes=strokes;
   draw();assert(strokes>gpuStrokes);
@@ -193,8 +218,7 @@ async function check(mode){
   assert.equal(islands,3);
   atlas.clear();flight(.3);
   assert.equal(islands,4,'a cleared atlas has no stale ink');
-  const bin='terrain/base/lines.bin',js='terrain/base/lines.js';
-  assert.deepEqual(files,{file:[js],http:[bin],embedded:['lines'],blocked:[bin,js],retry:[bin,js,bin]}[mode]);
+  assert.deepEqual(files,expected,'redraws reuse the decoded data');
 }
 async function run(){
   const ink=Function('innerHeight','ease01',names+';return urbanInk')(800,t=>Math.max(0,Math.min(1,t)));
@@ -205,7 +229,7 @@ async function run(){
   assert(stops.at(-1)>0&&stops.at(-1)<1&&stops.every((k,i)=>!i||k>=stops[i-1]));
   assert.equal(ink(ctx,{...v,c:0,s:1},'184,237,255',1),'rgba(184,237,255,1)');
   verify();
-  for(const mode of ['file','http','embedded','blocked','retry'])await check(mode);
+  for(const mode of ['file','http','embedded','blocked','retry','slow','late','timeout'])await check(mode);
   console.log('OK — file, HTTP, embedded, fallback, retry, stationary redraw, Path2D reuse');
 }
 run().catch(error=>{console.error(error);process.exitCode=1});

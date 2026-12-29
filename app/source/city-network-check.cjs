@@ -9,7 +9,16 @@ const grid=(x,y)=>({left:x-1,top:y-1,x:x+.5,y:y+.5,size:512,span:1500});
 const a=grid(5003,6003),b=grid(5004,6004),c=grid(9303,6603);
 const active=new Set(),network=[],accepted=[],timers=new Set(),nycJobs=[];
 let peak=0,workers=0,workerPeak=0,aborted=0,stalls=false;
-const fakeClock=(fn,delay)=>{const ticket={fn,delay};timers.add(ticket);return ticket};
+let nowMs=1;
+const fakeClock=(fn,delay)=>{
+  const ticket={fn,delay,due:nowMs+delay};
+  timers.add(ticket);return ticket;
+};
+function fire(ticket){
+  assert(timers.delete(ticket));
+  nowMs=Math.max(nowMs,ticket.due);
+  ticket.fn();
+}
 function fetch(url,{signal,credentials,mode}){
   assert.equal(mode,'same-origin');
   assert.match(url,/^terrain\/city\/(?:12\/\d+\/\d+\.png|14\/\d+\/\d+\.pbf\.gz|14\/4824\/6159\.trees)$/);
@@ -31,7 +40,7 @@ function fetch(url,{signal,credentials,mode}){
   });
 }
 class Worker{
-  constructor(){workerPeak=Math.max(workerPeak,++workers)}
+  constructor(){Worker.last=this;workerPeak=Math.max(workerPeak,++workers)}
   terminate(){workers--}
   postMessage({id,bytes,x,y,patch},transfer){
     if(x===4824&&y===6159)nycJobs.push([new TextDecoder().decode(bytes),patch]);
@@ -44,9 +53,8 @@ class OffscreenCanvas{
   drawImage(){}
   getImageData(){return {data:new Uint8Array(256*256*4)}}
 }
-let delayMs=0;
 const ctx=vm.createContext({
-  fetch,Worker,OffscreenCanvas,performance:{now:()=>performance.now()+delayMs},AbortController,AbortSignal,URL,Blob,atob,dirty:false,
+  fetch,Worker,OffscreenCanvas,performance:{now:()=>nowMs},AbortController,AbortSignal,URL,Blob,atob,dirty:false,
   setTimeout:fakeClock,clearTimeout:t=>timers.delete(t),console,location:{protocol:'https:'},
   decodeCity(){},cityWorker(){},cityMesh(){},
   async createImageBitmap(){return {width:256,height:256,close(){}}}
@@ -89,6 +97,30 @@ async function test(){
     assert.equal(workers,0);assert.equal(active.size,0);assert.equal(timers.size,0);
   };
   idle();
+  // A descent to a known pack gets its decoder during the first fetch.
+  // Repeated camera frames and a cancellation must not leave a second one.
+  const bundled={...a,ahead:true},start=network.length;
+  stream.update(bundled);stream.update(bundled);await settle();
+  assert.equal(network[start],'14/5003/6003');
+  assert.equal(network.length-start,5);assert.equal(workers,1);assert.equal(workerPeak,1);
+  assert([...active].filter(job=>job.key.startsWith('14/')).length<=3);
+  const staleError=Worker.last.onerror;
+  stream.reset();await settle();idle();
+  const onlineApproach={...bundled,online:true};
+  stream.update(onlineApproach);await settle();
+  assert.equal(active.size,5);
+  assert.equal([...active].filter(job=>job.key.startsWith('12/')).length,2);
+  staleError();assert.equal(workers,1);
+  stream.reset();await settle();idle();
+  const restart=network.length;
+  accepted.length=0;
+  stream.update(bundled);await settle();
+  Worker.last.onerror();assert.equal(workers,0);
+  await load(bundled);
+  assert.equal(network.length-restart,13);assert.equal(accepted.length,9);
+  assert.equal(accepted[0],'14/5003/6003');
+  assert.equal(workerPeak,1);assert.equal(peak,5);
+  stream.reset();await settle();idle();
   // A slow central request must not block other tiles. Moving away also
   // cancels the outstanding body and the stale worker, not just its upload.
   accepted.length=0;
@@ -114,8 +146,8 @@ async function test(){
   // Emulate a blocking driver with elevation responses already queued.
   stream.update(c);await settle();
   const late=[...timers].find(t=>t.delay===9500);assert(late);
-  delayMs+=12000;
-  timers.delete(late);late.fn();
+  nowMs+=12000;
+  fire(late);
   assert([...timers].some(t=>t.delay===500));
   await round();await load(c);
   assert(!stream.issue()&&!stream.demFailed());
@@ -123,7 +155,7 @@ async function test(){
   // Timeouts must not block the rest of the queue.
   stream.update(c);await settle();
   const timeout=[...timers].find(t=>t.delay===10500);assert(timeout);
-  timers.delete(timeout);timeout.fn();await settle();await round();
+  fire(timeout);await settle();await round();
   assert.equal(stream.issue(),'timeout');assert(stream.demReady());
   stream.reset();await settle();idle();
   // With external providers disabled the optional census must not hold or
@@ -137,7 +169,7 @@ async function test(){
     assert.deepEqual([...active].map(t=>t.key),[nyc+'.trees']);
     if(deadline){
       const ticket=[...timers].find(t=>t.delay===deadline);assert(ticket);
-      timers.delete(ticket);ticket.fn();await settle();
+      fire(ticket);await settle();
       assert.equal(active.size,0);
       assert(stream.refine(4824.5,6159.5,128));await settle();
       assert.deepEqual(nycJobs,[[nyc,false],[nyc,true]]);
@@ -237,10 +269,10 @@ async function providers(){
   const mixed=mergeSurvey(data,plan,1800);
   assert.deepEqual(mixed.buildings.map(b=>b.id),[1,4,12,13],'preserve mapped structures, island and lots away from diagonal roads');
   assert.deepEqual(mixed.roads,[bridge,diagonal],'only measured bridges may cross the water');
-  let now=1,mode='partial',active=0,peak=0,frozen=0,aborts=0;
+  let mode='partial',active=0,peak=0,frozen=0,aborts=0;
   const calls=[],failures=[],jobs=[],ofm='https://tiles.openfreemap.org/planet';
   const vs='https://tiles.versatiles.org/tiles/',meta={tiles:[ofm+'/version/{z}/{x}/{y}.pbf']};
-  ctx.performance={now:()=>now};
+  nowMs=1;
   ctx.TextDecoder=TextDecoder;
   ctx.fetch=async(url,options)=>{
     try{
@@ -314,7 +346,7 @@ async function providers(){
   for(let i=0;i<60&&jobs.length<8;i++)await settle();
   assert.equal(jobs.length,8);assert.equal(active,1);
   const timeout=[...timers].find(t=>t.delay===10500);assert(timeout);
-  timers.delete(timeout);timeout.fn();await settle();
+  fire(timeout);await settle();
   assert.equal(jobs.length,9);assert.equal(jobs.at(-1).buildings[0].id,'partial');
   const requests=calls.length;
   assert(online.refine(7784.5,6666.5,128));await settle();
@@ -322,10 +354,10 @@ async function providers(){
   assert.deepEqual(jobs.at(-1),jobs.at(-2));
   mode='limit';await visit(7800);
   assert(count(vs+'osm-vector')>0&&count(vs+'osm-vector')<=3);
-  now=90000;await visit(7900);
+  nowMs+=90000;await visit(7900);
   assert(online.demFailed());
   assert.equal(count(vs),0,'honour Retry-After across layers'); // local heights remain available
-  now=125000;mode='freeze';
+  nowMs+=35000;mode='freeze';
   online.update({...grid(8000,6666),online:true});
   await settle();
   assert(frozen>0);

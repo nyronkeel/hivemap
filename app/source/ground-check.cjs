@@ -151,6 +151,77 @@ function testInnerFlight(){
   }
 }
 testInnerFlight();
+// A low advertised core count does not mean the driver will compile
+// in parallel with a draw. Exercise the actual startup dispatch.
+function testDescentWarmup(){
+  const source=read('surface');
+  const dispatch=Function('state',`
+    const {cores=1,compact=false,reduced=false,small=true,sharedMarch=true,khr=true,city=false}=state;
+    const navigator={hardwareConcurrency:cores,deviceMemory:8},gl={getExtension:()=>khr};
+    const calls=[],draw={},starting=true,requestPass=name=>calls.push(name),program={};
+    const createMeadow=(_gl,_main,preload)=>{if(preload)calls.push('meadow')};
+    const districts={warm:()=>calls.push('districts')},prepareCity=city?()=>calls.push('prime'):null;
+    ${source.slice(source.indexOf('const canQueue='),source.indexOf('let dayTexture,'))}
+    ${source.slice(source.indexOf('draw.terrainLinks=0;'),source.indexOf('let loaded=false,plateReady='))}
+    return calls;
+  `);
+  for(const cores of [1,2,4,8])for(const small of [true,false]){
+    assert.deepEqual(dispatch({cores,small}),['center','ground','districts','meadow']);
+  }
+  for(const state of [{compact:true},{khr:false},{reduced:true},{sharedMarch:false}])
+    assert.deepEqual(dispatch(state),[]);
+  assert.deepEqual(dispatch({city:true}),['ground','districts','prime']);
+  assert.deepEqual(dispatch({small:false,cores:4,reduced:true}),['center','ground','districts']);
+  assert.deepEqual(dispatch({small:false,cores:4,city:true}),['center','ground','districts','prime']);
+  assert.deepEqual(dispatch({small:false,cores:4,sharedMarch:false}),['flight','ground','districts']);
+  const trees=Function('scale','altitude','state',`
+    const o={woods:true,moving:true,approach:{alt:145/2e7},...state};
+    const v={flight:{alt:altitude/2e7}},foliageCache=new WeakMap(),gl={};
+    let foliageIdle=0,count=0;
+    const prepareFoliage=()=>count++;
+    ${source.slice(source.indexOf('const descending='),source.indexOf('if(o.streetOnly||v.flight.scale<=4)'))}
+    return count;
+  `);
+  assert.equal(trees(31,500000),0);
+  assert.equal(trees(32,500000),1);
+  for(const state of [{moving:false},{woods:false},{approach:null},{approach:{alt:2500/2e7}}])
+    assert.equal(trees(640,15000,state),0);
+  assert.equal(trees(60000,145,{moving:false,approach:null}),1);
+}
+testDescentWarmup();
+// Exercise the draw loop's link decisions with a cold travel cache. A
+// redundant link on the first drag can block the GPU queue for seconds.
+function testRegionalLinks(){
+  const source=read('surface');
+  const select=Function('state',`
+    const {inside=true,center=null,detail=null,transit=null,sharedMarch=true,
+      transitPass=true,surveyRay=false,lens=24,splitAir=true}=state;
+    const surveyHit={},mix=0,scale=133,started=new Set(state.started),failedPasses=new Set(state.failed);
+    const requested=[],requestPass=name=>requested.push(name),innerFlight=()=>false,v={},canvas={};
+    ${source.slice(source.indexOf('const reuse=surveyRay'),source.indexOf('const cityMask=urbanCoverage'))}
+    return requested;
+  `);
+  for(const surveyRay of [false,true]){
+    const pose={surveyRay,center:{}};
+    assert.deepEqual(select(pose),[],'first turn over an already drawn region');
+    const outside={...pose,inside:false};
+    assert.deepEqual(select(outside),[],'survey and center share the first hit on zoom out');
+    assert.deepEqual(select({...outside,transitPass:false}),[],'no second link on release');
+    assert.deepEqual(select({...outside,transit:{inland:true}}),[],'inland does not cover the rim');
+    assert.deepEqual(select({...outside,splitAir:false}),['flight'],'fallback needs the full plate');
+    assert.deepEqual(select({...outside,splitAir:false,transit:{inland:true}}),['flight']);
+    assert.deepEqual(select({...outside,splitAir:false,transitPass:false}),['detail']);
+    assert.deepEqual(select({...outside,sharedMarch:false,surveyRay:false}),['flight']);
+    assert.deepEqual(select({...pose,inside:false,detail:{},splitAir:false}),[]);
+    assert.deepEqual(select({surveyRay}),[surveyRay?'inland':'flight'],'cold descent');
+    const pending={surveyRay,started:['center'],inside:false};
+    assert.deepEqual(select(pending),[],'first drag while the center is still linking');
+    assert.deepEqual(select({...pending,failed:['center']}),['flight'],'a failed link must allow recovery');
+    assert.deepEqual(select({...pending,splitAir:false}),['flight'],'no shared rim after target failure');
+    assert.deepEqual(select({surveyRay,transit:{},transitPass:false}),['center'],'refine after motion');
+  }
+}
+testRegionalLinks();
 function testTerrainCeilings(){
   const {terrainCeilings}=lib,TAU=2*Math.PI,metres=20000000,F=Math.fround;
   // Synthetic DEM with a single narrow peak at a time. Use the same byte at
@@ -322,7 +393,7 @@ for(const name of ['ground','ground-shape']){
 // failure nor an interrupted idle release may steal another pass's target.
 function testAirTarget(march){
   const bindings=[],textures=new Set(),buffers=new Set(),pending=new Set(),ocean={};
-  let unit,frame,allocations=0,valid=true;
+  let unit,frame,attachments,allocations=0,valid=true;
   const gl={
     drawingBufferWidth:753,drawingBufferHeight:413,TEXTURE0:0,FRAMEBUFFER_COMPLETE:1,
     activeTexture:i=>unit=i,bindTexture:(_,tex)=>bindings[unit]=tex,
@@ -330,7 +401,9 @@ function testAirTarget(march){
     deleteTexture(tex){assert(textures.delete(tex))},
     createFramebuffer(){allocations++;const fb={};buffers.add(fb);return fb},
     bindFramebuffer:(_,next)=>frame=next,deleteFramebuffer(fb){assert(buffers.delete(fb))},
-    texParameteri(){},texStorage2D(){},framebufferTexture2D(){},drawBuffers(){},
+    COLOR_ATTACHMENT0:0,COLOR_ATTACHMENT1:1,
+    texParameteri(){},texStorage2D(){},framebufferTexture2D(){},
+    drawBuffers(ids){assert(buffers.has(frame));attachments=ids},
     checkFramebufferStatus:()=>Number(valid||march&&buffers.size===1)
   };
   const make=Function('setTimeout','clearTimeout',read('surface')+';return airTarget')(
@@ -346,6 +419,15 @@ function testAirTarget(march){
     target.sample();assert(textures.has(bindings[16]));
   }
   target.begin();assert(buffers.has(frame)&&frame!==hit);
+  assert.deepEqual(attachments,[0,1]);
+  if(march){
+    target.colorOnly();assert.deepEqual(attachments,[0]);
+    target.read(ocean,true);assert.equal(frame,ocean);
+    assert.equal(bindings[8],bindings[16],'the shared ray covers the entire image');
+    assert.deepEqual(attachments,[0,1],'restore both targets before drawing water');
+    target.end('urban','atlas');
+    target.begin();
+  }
   target.read(ocean);assert.equal(frame,ocean);
   assert(textures.has(bindings[3])&&textures.has(bindings[8])&&bindings[3]!==bindings[8]);
   if(march)assert(bindings[16]!==bindings[3]&&bindings[16]!==bindings[8]);
@@ -378,6 +460,12 @@ async function testCache(width,surfacePrefix=''){
       return new Promise(resolve=>pending.push(()=>resolve({close(){closed++}})));
     }};
   const cache=Function(...Object.keys(kit),read('ground')+';return groundCache(gl,()=>{})')(...Object.values(kit));
+  assert(!cache.needsProgram(512,{scale:8000}));
+  assert(!cache.needsProgram(546),'a shallow cloud flight does not need ground shaders');
+  assert(!cache.needsProgram(600,{scale:900}));
+  assert(cache.needsProgram(600,{scale:1280}),'a known descent keeps its head start');
+  assert(cache.needsProgram(1024),'continuous zoom prepares before the first blend');
+  assert(cache.needsProgram(8000),'direct ground view');
   const bind=n=>cache.bind(n,'hive','day');
   bind(0);assert.equal(pending.length,0);
   bind(600);bind(600);assert.equal(pending.length,1);
@@ -413,27 +501,84 @@ async function testCache(width,surfacePrefix=''){
 }
 // The same atlas is shared by the district and rural passes. Dropping a
 // context while decoding cannot upload old foliage into its replacement.
+async function meadowWarmup(){
+  const src=read('meadow');
+  const gl={isContextLost:()=>false,getUniformLocation:()=>0};
+  const flight={blend:1,gain:1,floor:.03,alt:10/2e7};
+  for(const failures of [0,1,2]){
+    let attempts=0,warnings=0;
+    const create=Function('createShaderBatch','meadowProgram','console',
+      src.slice(src.indexOf('function createMeadow('))+';let dirty=false;return createMeadow;')(
+      ()=>({async ready(){if(++attempts<=failures)throw Error('compile')}}),
+      ()=>({}),{warn:()=>warnings++});
+    const meadow=create(gl,{},true);
+    const visible=()=>meadow.visible(flight,[{texture:{}}],true);
+    assert.equal(visible(),false,'reuse the in-flight compilation');
+    await new Promise(setImmediate);
+    assert.equal(attempts,1);
+    assert.equal(visible(),failures===0);
+    await new Promise(setImmediate);
+    for(let i=0;i<5;i++)assert.equal(visible(),failures<2);
+    assert.equal(attempts,failures?2:1,'at most one demand retry');
+    assert.equal(warnings,failures);
+  }
+}
 async function woodland(){
   const pending=[],listeners=new Map(),textures=new Set(),params=new Map();
+  const frames=new Map(),uploads=[],signals=[],tick=()=>new Promise(setImmediate);
+  let closed=0,filtered=0,allocated=0,serial=0;
+  const resource=read('resources');
+  const loader=Function('fetch','createImageBitmap','Image','location',
+    resource.slice(resource.indexOf('async function loadImage('),resource.indexOf('// Keep the colour and elevation'))+
+    'return loadImage;');
+  const location={protocol:'http:'};
+  async function fetch(url,{signal}){
+    assert.equal(url,'trees');
+    signals.push(signal);
+    return {ok:true,blob:async()=>url};
+  }
+  function bitmap(blob,{resizeWidth:width,resizeHeight:height,premultiplyAlpha}){
+    assert.deepEqual([blob,width,height,premultiplyAlpha],['trees',2048,2048,'premultiply']);
+    return new Promise(resolve=>pending.push(()=>resolve({width,height,close(){closed++}})));
+  }
   class Image{
-    decode(){
+    async decode(){
       assert.equal(this.src,'trees');
-      this.naturalWidth=this.naturalHeight=2048;
-      return new Promise(resolve=>pending.push(resolve));
+      this.width=this.height=2048;
     }
   }
+  let decode=loader(fetch,bitmap,Image,location);
   const gl={
     canvas:{addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k)},
     TEXTURE_BINDING_2D:1,UNPACK_PREMULTIPLY_ALPHA_WEBGL:2,UNPACK_FLIP_Y_WEBGL:3,
+    UNPACK_SKIP_ROWS:4,UNPACK_SKIP_PIXELS:5,
     createTexture(){const t={};textures.add(t);return t},
     deleteTexture:t=>textures.delete(t),isContextLost:()=>false,
     getParameter:k=>params.get(k),bindTexture:(_,t)=>params.set(1,t),
-    pixelStorei:(k,v)=>params.set(k,v),texParameteri(){},texImage2D(){},
-    generateMipmap(){assert.equal(params.get(2),true);assert.equal(params.get(3),false)}
+    pixelStorei:(k,v)=>params.set(k,v),texParameteri(){},
+    texStorage2D(_,levels,format,w,h){
+      const texture=params.get(1);
+      assert(!texture.allocated,'never replace storage after a sampler has seen it');
+      texture.allocated=true;
+      allocated++;
+      assert.deepEqual([levels,w,h],[8,2048,2048]);
+    },
+    activeTexture(){},uniform1i(){assert(params.get(1).allocated)},
+    texSubImage2D(_,level,x,y,w,h){
+      assert(textures.has(params.get(1)));
+      assert.deepEqual([...params.values()].slice(1),[true,false,y,0]);
+      assert.deepEqual([level,x,w],[0,0,2048]);
+      uploads.push([y,h]);
+    },
+    generateMipmap(){filtered++;assert.equal(uploads.at(-1)[0]+uploads.at(-1)[1],2048)}
   };
-  const {prepare,release,groves,foliageStats}=Function('Image','surfaceFiles','location',[
-    read('forest'),read('meadow'),'let dirty=false;return {prepare:prepareFoliage,release:releaseFoliage,groves:groveTiles,foliageStats}'
-  ].join('\n'))(Image,{woodland:'trees'},{protocol:'http:'});
+  const warnings=[];
+  let now=1000;
+  const {prepare,release,bind,groves,foliageStats}=Function('loadImage','requestAnimationFrame','cancelAnimationFrame','surfaceFiles','location','console','performance','ease01',[
+    read('forest'),read('meadow'),'let dirty=false;return {prepare:prepareFoliage,release:releaseFoliage,bind:bindFoliage,groves:groveTiles,foliageStats}'
+  ].join('\n'))((...args)=>decode(...args),fn=>{frames.set(++serial,fn);return serial},
+    id=>frames.delete(id),{woodland:'trees'},location,{warn:(_,error)=>warnings.push(error.message)},
+    {now:()=>now},Function(read('flight')+';return ease01')());
   function stats(active=true,loading=false){
     const state={loading};
     foliageStats(gl,state,active);
@@ -441,24 +586,63 @@ async function woodland(){
   }
   assert(!stats().loading);
   const first=prepare(gl);
-  assert.equal(first,prepare(gl));assert.equal(pending.length,1);
+  assert.equal(first,prepare(gl));await tick();assert.equal(pending.length,1);
   assert(stats().loading&&!stats(false).loading,'only visible woodland holds a snapshot');
   listeners.get('webglcontextlost')();
-  assert(!stats().loading);
+  assert(!stats().loading&&signals[0].aborted);
   const next=prepare(gl);
-  pending.shift()();await Promise.resolve();
+  pending.shift()();await tick();
   assert(!first.ready&&!next.ready&&stats().loading);
-  params.set(1,'road');params.set(2,false);params.set(3,true);
-  pending.shift()();await Promise.resolve();
-  assert.deepEqual([...params.values()],['road',false,true]);
+  assert.equal(closed,1);assert.equal(uploads.length,0);
+  assert.equal(bind(gl,'foliage',12),0,'late atlas stays hidden during a draw');
+  assert.equal(next.texture,params.get(1));
+  assert.equal(stats().woodlandBytes,22369280);
+  params.set(1,'road');params.set(2,false);params.set(3,true);params.set(4,17);params.set(5,3);
+  pending.shift()();await tick();
+  for(let i=1;i<8;i++){
+    assert.deepEqual([...params.values()],['road',false,true,17,3]);
+    assert(!next.ready&&stats().loading&&stats().woodlandBytes===22369280);
+    assert.equal(filtered,0);assert.equal(frames.size,1);
+    const [id,frame]=frames.entries().next().value;
+    frames.delete(id);frame();await tick();
+  }
+  assert.deepEqual(uploads,Array.from({length:8},(_,i)=>[256*i,256]));
+  assert.deepEqual([filtered,closed,allocated,frames.size],[1,2,2,0]);
+  assert.deepEqual([...params.values()],['road',false,true,17,3]);
   assert(next.ready&&next.bytes===22369280);
+  assert.equal(bind(gl,'foliage',12),0);
+  now+=165;
+  assert.equal(bind(gl,'foliage',12),.5);
+  assert.equal(frames.size,1,'city and countryside share the wake-up');
+  assert(stats().loading&&!stats(false).loading,'wait for visible crowns in a still');
+  now+=165;
+  assert.equal(bind(gl,'foliage',12),1);
+  assert.equal(next.texture,params.get(1));
   assert.deepEqual(stats(),{loading:false,woodlandBytes:next.bytes});
   assert(stats(true,true).loading,'preserve pending terrain loads');
-  release(gl);assert.equal(listeners.size+textures.size,0);
-  const failed=prepare(gl);
-  failed.retry=performance.now()+15000;
-  assert(!stats().loading,'a retry timer is not an active decode');
-  release(gl);pending.shift()();await Promise.resolve();
+  release(gl);assert.equal(listeners.size+textures.size+frames.size,0);
+  const interrupted=prepare(gl);await tick();pending.shift()();await tick();
+  assert.equal(frames.size,1);
+  listeners.get('webglcontextlost')();await tick();
+  assert.deepEqual([frames.size,closed,filtered,uploads.length,interrupted.ready],[0,3,1,9,false]);
+  decode=loader(fetch,undefined,Image,location);
+  const fallback=prepare(gl);await tick();
+  assert(fallback.ready);assert.deepEqual(uploads.at(-1),[0,2048]);
+  assert.equal(bind(gl,'foliage',12),1,'a completed prefetch needs no extra fade');
+  release(gl);
+  decode=async()=>{throw Error('offline')};
+  const failed=prepare(gl);await tick();
+  assert.deepEqual(warnings,['offline']);
+  assert(failed.retry&&!stats().loading,'a retry timer is not an active decode');
+  const reserved=allocated;
+  failed.retry=now-1;
+  decode=loader(fetch,bitmap,Image,location);
+  assert.equal(prepare(gl),failed);
+  await tick();pending.shift()();await tick();
+  assert.equal(allocated,reserved,'retry shares the same immutable texture');
+  release(gl);
+  await tick();
+  assert.equal(listeners.size+textures.size+frames.size,0);
 
   const tiles=new Float32Array(101*4);
   for(const mobile of [false,true])for(const h of [1.8,45,190])for(let a=0;a<6.28;a+=.29){
@@ -476,6 +660,7 @@ async function woodland(){
   }
 }
 (async()=>{
+  await meadowWarmup();
   await woodland();
   await testCache(1120);await testCache(390,'generated/');
   console.log('OK — '+poses+' near poses, eye clearance, picking, serial decode, cancellation, release and sampler restoration');

@@ -3,8 +3,9 @@
 // non-planar height field. No WebGL context, worker or network required.
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=['atmosphere','street-props','city-mesh','city-draw'].map(name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n');
+const {cityRiverCells,cityRiverWork,levelCityRivers,cityOutliers,citySurfaceSamples,cityTerrainNodes}=Function(source+
+  ';return {cityRiverCells,cityRiverWork,levelCityRivers,cityOutliers,citySurfaceSamples,cityTerrainNodes}')();
 {
-  const {cityRiverCells,levelCityRivers}=Function(source+';return {cityRiverCells,levelCityRivers}')();
   const size=640,image=new Uint8Array(size*size*4);
   const water=(x,y,rgb)=>{
     for(let j=0;j<10;j++)for(let i=0;i<10;i++)
@@ -19,7 +20,7 @@ const source=['atmosphere','street-props','city-mesh','city-draw'].map(name=>fs.
   const samples=new Float32Array(192*192).fill(201),nodes=new Float32Array(193*193).fill(200);
   const tiles=[{x:8,y:5,riverCells:cityRiverCells(image,size)},{x:9,y:5,riverCells:[64,65,66,68,69]}];
   samples.set([187,187,190,195,201,197,197],192+63);
-  const work={a:new Float32Array(194*194),b:new Float32Array(194*194),indices:new Uint16Array(192*192)};
+  const work=cityRiverWork();
   levelCityRivers(nodes,samples,tiles,8,5,work);
   for(const row of [193,386]){
     assert.deepEqual([...nodes.slice(row+62,row+72)],[200,187,187,187,187,187,197,197,197,200]);
@@ -33,7 +34,6 @@ const source=['atmosphere','street-props','city-mesh','city-draw'].map(name=>fs.
 const worker=fs.readFileSync(__dirname+'/../city-worker.js','utf8');
 const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}=Function(worker.replace('self.onmessage=', 'return {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad};self.onmessage=')+';return cityWorker()')();
 {
-  const {cityOutliers,citySurfaceSamples}=Function(source+';return {cityOutliers,citySurfaceSamples}')();
   const samples=new Float32Array(192*192).fill(100);
   const roadCells=new Uint32Array(128),bridgeCells=new Uint32Array(128);
   markRoad(roadCells,[0,12.5/64],[1,12.5/64]);
@@ -54,8 +54,7 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}
 {
   // A road along a diagonal bank crosses the tile seam at x=64.
   // Sample the same triangles that carry the asphalt and the eye.
-  const level=Function(source+';return levelCityRivers')();
-  const work={a:new Float32Array(194*194),b:new Float32Array(194*194),indices:new Uint16Array(192*192)};
+  const work=cityRiverWork();
   const samples=new Float32Array(192*192).fill(100);
   const tiles=[0,1].map(x=>{
     const riverCells=[],roadCells=new Uint32Array(128);
@@ -69,7 +68,7 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}
   const raw=Float32Array.from({length:193*193},(_,i)=>100+Math.max(0,81-i%193-Math.floor(i/193))*6);
   function run(tiles){
     const field=raw.slice();
-    level(field,samples,tiles,0,0,work);
+    levelCityRivers(field,samples,tiles,0,0,work);
     return field;
   }
   function maxStep(field){
@@ -96,6 +95,96 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}
   markRoad(bridge,[.2/64,14.2/64],[.2/64,20/64]);
   assert.equal(run(tiles)[seam],ungraded[seam],'bridge joint wins over the adjacent road');
   assert.deepEqual(run(tiles.map(t=>({...t,riverCells:[]}))),raw,'no grading left after river eviction');
+}
+{
+  // The post grid is larger than the wet cell grid. Leave just one dry
+  // corner to be graded after every other vertex has been queued.
+  const work=cityRiverWork();
+  const samples=new Float32Array(192*192).fill(100);
+  const nodes=new Float32Array(193*193).fill(200);
+  const wet=Uint16Array.from({length:4096},(_,i)=>i);
+  const roadCells=new Uint32Array(128).fill(0xffffffff);
+  const tiles=Array.from({length:9},(_,i)=>({x:i%3,y:Math.floor(i/3),
+    riverCells:i===8?wet.subarray(0,4095):wet,counts:{roadCells}}));
+  levelCityRivers(nodes,samples,tiles,0,0,work);
+  assert(nodes.subarray(0,-1).every(z=>z===100));
+  assert.equal(nodes.at(-1),101,'the last dry corner still receives the cut');
+  const bridge=tiles[8].counts.bridgeCells=new Uint32Array(128);
+  bridge[127]=0x80000000;
+  nodes.fill(200);
+  levelCityRivers(nodes,samples,tiles.reverse(),0,0,work);
+  assert.equal(nodes.at(-1),200,'a late bridge protects the corner on the same scratch plane');
+}
+{
+  // The ramp has independent east and south slopes. Its first and last
+  // posts duplicate the nearest sample, including both axes at corners.
+  const ramp=Float32Array.from({length:192*192},(_,i)=>i/8-2000);
+  const nodes=new Float32Array(193*193);
+  assert.equal(cityTerrainNodes(nodes,ramp,[],[],0,0),undefined,'dry terrain needs no river storage');
+  const center=p=>Math.max(0,Math.min(191,p-.5));
+  for(const y of [0,1,64,128,191,192])for(const x of [0,1,64,128,191,192]){
+    assert.equal(nodes[193*y+x],(192*center(y)+center(x))/8-2000);
+  }
+}
+{
+  const samples=new Float32Array(192*192).fill(100);
+  samples[192*5+5]=180;
+  samples.fill(80,192*10+2,192*10+4);
+  const outliers=cityOutliers(samples),nodes=new Float32Array(193*193);
+  const roadCells=new Uint32Array(128),tile={x:0,y:0,counts:{roadCells},riverCells:[642,643]};
+  let work=cityRiverWork();
+  const refresh=()=>{work=cityTerrainNodes(nodes,samples,outliers,[tile],0,0,work)};
+  const road=193*5+5,bank=193*10+2;
+  const {posts,marks,original}=work;
+  assert.equal(posts.buffer,work.a.buffer);
+  assert.equal(marks.buffer,work.a.buffer);
+  assert.equal(marks.byteOffset,posts.byteLength);
+  refresh();
+  assert.equal(nodes[road],120);assert.equal(nodes[bank],80);
+  assert.equal(work.base.buffer,work.b.buffer,'reuse the propagation storage');
+  const initial=nodes.slice();
+  delete tile.riverCells;refresh();
+  assert.equal(nodes[bank],95,'eviction restores the uncut bank');
+  tile.riverCells=[642,643];refresh();
+  assert.deepEqual(nodes,initial);
+  roadCells[10]=1<<5;refresh();
+  assert.equal(nodes[road],100,'a new road repairs the isolated return');
+  tile.counts.bridgeCells=roadCells.slice();refresh();
+  assert.deepEqual(nodes,initial,'a bridge must not reuse the repaired surface');
+  assert.equal(work.posts,posts);
+  assert.equal(work.marks,marks);
+  assert.equal(work.original,original);
+
+  // The actual stream callback overwrites its DEM buffer in place.
+  // A plateau arriving after a fallback must replace every cached post.
+  let heights,uploaded;
+  const gl={activeTexture(){},bindTexture(){},texSubImage3D(...args){uploaded=args.at(-1)}};
+  const make=Function('mapEngines','cityStream',source+';return createDistricts')(
+    new Map([[gl,{}]]),(_accept,_discard,refresh)=>{heights=refresh;return {tiles:[tile]}});
+  make(gl);
+  const pixels=new Uint8Array(192*192*4);
+  for(const z of [0,256,0]){
+    for(let i=0;i<pixels.length;i+=4)pixels[i]=128+z/256;
+    heights(pixels);
+    assert(uploaded.every(v=>v===z),'the same window received a new DEM');
+  }
+}
+{
+  const needs=Function(source+';return cityRoadTerrain')();
+  const tile={x:7,y:10},roadCells=new Uint32Array(128).fill(0xffffffff);
+  const changed=(tiles,outliers=[],counts={roadCells})=>needs(tile,counts,tiles,6,9,outliers);
+  assert(!changed([], [{x:63,y:64}]),'an outlier in a different tile cannot depend on this road');
+  assert(changed([], [{x:64,y:64}]),'retain local DEM repair');
+  assert(needs(tile,{roadCells},[],7,9,[{x:63,y:64}]),'rebase the same tile after an eastward pan');
+  for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){
+    if(!dx&&!dy)continue;
+    const edge=(d,n)=>d<0?63-n:d>0?n:32;
+    const wet=n=>[{x:tile.x+dx,y:tile.y+dy,riverCells:[64*edge(dy,n)+edge(dx,n)]}];
+    assert(changed(wet(3)),'a shared post, two graded posts and a shoulder');
+    assert(changed(wet(3),[],{bridgeCells:roadCells}),'bridge mask can protect a joint');
+    assert(!changed(wet(4)),'skip distant banks');
+    assert(!changed(wet(0),[],{}),'a dry tile with no roads has no grading work');
+  }
 }
 {
   const file=fs.readFileSync(__dirname+'/../terrain/city/14/4824/6159.trees');
@@ -220,7 +309,8 @@ const THREE=Function(fs.readFileSync(__dirname+'/../vendor/three.js','utf8')+';r
 const triangle=new THREE.BufferGeometry(),materials=new Map(),draws=new Map();
 const deckProbe=new THREE.BufferGeometry();
 let roadAlpha,deckAlpha;
-let accept,discard,terrain,ranges,shadowRanges,viewLens;
+let accept,discard,terrain,ranges,shadowRanges,viewLens,holdingTerrain,flushes=0;
+let waitForCentre=false,centreReadyAt;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
 const chunks=new Set(),neighbors=new Map(),diagonals=new Map(),banks=new Map();
@@ -280,17 +370,18 @@ const options={districts:true,terrain:100,brightness:100,buildings:true,shading:
 const pose={a:0,s:1,c:0,flight:{lat:0,lon:0,tx:0,ty:0,D:140/2e7,scale:1,alt:1.75/2e7,x0:400,y0:300,
   x:1.5,y:1.5,left:0,top:0,ox:1.5,oy:1.5,m:[1000,0,0,1000],span:1000}};
 const seeds=new Set(),catalogue={pending:false};
-let foliageReady=false,foliageBinds=0;
+let foliageReveal=0,foliageBinds=0;
 const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   THREE,mapEngines:new Map([[gl,{triangle,materials}]]),
-  foliageGLSL:'',
+  releaseMapArray:Function(fs.readFileSync(__dirname+'/../shader.js','utf8')+';return releaseMapArray')(),
+  foliageGLSL:'',districtEdgeGLSL:'',
   bindFoliage(context,location,unit){
     assert.equal(context,gl);
     assert.equal(activeProgram,'districts');
     assert.equal(location,'foliage');
     assert.equal(unit,12);
     foliageBinds++;
-    return foliageReady;
+    return foliageReveal;
   },
   releaseMapProgram(_,p){materials.get(p).dispose();materials.delete(p)},
   createShaderBatch(){
@@ -332,9 +423,17 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   createSkyline:()=>({sample:()=>null,dispose(){}}),
   CityGeo:{frame:f=>f.D===0?pose.flight:f,seeds,available:(i,j)=>seeds.has('14/'+i+'/'+j),geo:(u,v)=>[u,v]},time:0,meteo:{cloudAt:()=>({cloud:20,wind:10,direction:270})},
   dirty:false,requestAnimationFrame:()=>{},ease01:t=>{t=clamp(t,0,1);return t*t*(3-2*t)},RAD:Math.PI/180,clamp,
-  cityStream:(_accept,_discard,heights,detail)=>({
-    tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null},demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
-    update(f){windowTop=f.top;viewLens=f.lens;accept=_accept;discard=_discard;terrain=heights;updates++;if(!upload)heights(pixels)},
+  cityStream:(_accept,_discard,heights,detail,hold)=>({
+    tiles:new Map(),reset(){this.tiles.forEach(_discard);this.tiles.clear();upload=null;centreReadyAt=undefined},
+    demReady:()=>!!upload,demFailed:()=>false,issue:()=>'',
+    flush(){
+      flushes++;
+      if(centreReadyAt!==undefined){heights(pixels,centreReadyAt);centreReadyAt=undefined}
+    },
+    update(f){
+      windowTop=f.top;viewLens=f.lens;accept=_accept;discard=_discard;terrain=heights;holdingTerrain=hold;updates++;
+      if(!upload&&!waitForCentre)heights(pixels);
+    },
     refine(x,y,width){
       stale=opaque=>detail({x,y,span:1000,width},{pixels,opaque});
       return true;
@@ -355,8 +454,43 @@ async function test(){
   pose.flight.D=180000/2e7;options.moving=true;
   options.approach={...pose.flight,D:1100/2e7};
   draw();assert.equal(allocated+updates+compiles,0);
-  seeds.add('14/1/1');creation.draw(pose,options,{sun:{lat:0,lon:0}},.1);
-  assert.equal(compiles,1);assert.equal(updates,1);assert(allocated>0);
+  catalogue.pending=true;
+  draw();assert.equal(allocated+updates+compiles,0,'infill must wait for the catalogue');
+  seeds.add('14/1/1');
+  const approachDraw=()=>creation.draw(pose,options,{sun:{lat:0,lon:0}},.1);
+  options.districts=false;approachDraw();
+  assert.equal(allocated+updates+compiles,0,'districts disabled');
+  options.districts=true;
+  approachDraw();approachDraw();
+  assert(holdingTerrain());assert.equal(flushes,1,'consume hidden heights even while the catalogue blocks update');
+  assert.equal(updates,1,'start one bundled window before the place index is ready');
+  assert(allocated>0);assert.equal(compiles,0);assert.equal(creation.current(),null);
+  const windowSize=allocated;
+  const destination=options.approach;
+  options.approach={...destination,ty:.000001};
+  approachDraw();
+  assert.equal(flushes,2,'a moving destination must not keep delaying the grid');
+  assert.equal(updates,1,'retain the window for a new target in the same tile');
+  seeds.add('14/1/2');
+  options.approach={...destination,ty:.00008,top:1,y:2.5,oy:1.5};
+  approachDraw();approachDraw();
+  assert.equal(windowTop,1,'redirect a hidden prefetch while the catalogue is loading');
+  assert.equal(updates,2);assert.equal(allocated,windowSize);
+  assert.equal(compiles,0);assert.equal(creation.current(),null);
+  const second=options.approach;
+  options.approach=null;
+  creation.draw({...pose,flight:{...pose.flight,D:9000/2e7}},options,{sun:{lat:0,lon:0}},2600);
+  assert.equal(allocated,0,'stop a hidden prefetch if the flight ends in a different window');
+  options.approach=second;
+  approachDraw();assert.equal(updates,3,'a new destination can still start before the catalogue');
+  options.approach={...destination,ty:.001,top:12};
+  approachDraw();
+  assert.equal(allocated,0,'cancel a stale prefetch when the new target needs the catalogue');
+  seeds.delete('14/1/2');
+  options.approach=destination;
+  approachDraw();assert.equal(updates,4);
+  catalogue.pending=false;approachDraw();
+  assert.equal(compiles,1);assert.equal(updates,5);assert.equal(allocated,windowSize);
   assert.equal(creation.current(),null,'a prefetched city is still invisible');
   await new Promise(resolve=>setImmediate(resolve));
   // Two temporary rows must not evict the destination during descent.
@@ -365,6 +499,7 @@ async function test(){
   for(const [top,y,d] of [[-2,-.12,21100],[-1,.7,15500],[0,1.14,9600]]){
     approach(top,y,d);
     assert.equal(creation.current().top,0);
+    assert(!holdingTerrain(),'never defer a visible grid while retaining the destination origin');
     assert(Math.abs(eye[1]-y)<1e-8,'the prefetched origin must preserve the eye');
     assert.equal(focus[1],y);
   }
@@ -384,9 +519,13 @@ async function test(){
   creation.stop();
   Object.assign(options.approach,{tx:0,ty:0});
   const wideHop={...pose,flight:{...pose.flight,D:18000/2e7,tx:0,ty:-.003,top:-36}};
+  waitForCentre=true;
   creation.draw(wideHop,options,{sun:{lat:0,lon:0}},1200);
+  waitForCentre=false;
   assert.equal(windowTop,0);
   assert.equal(creation.current(),null);
+  assert(!upload&&holdingTerrain());
+  centreReadyAt=now;
   // Loading time behind a distant camera must not consume the fade.
   // A single large frame step can carry the eye directly into the city.
   creation.tiles.set('14/1/1',{x:1,y:1,slot:0,born:now,counts:{roads:1}});
@@ -394,6 +533,7 @@ async function test(){
   for(const alpha of [0,.5,1]){
     chunkAlpha=undefined;
     approach(0,1.5,1500);
+    assert.equal(creation.current().level,1,'deferred relief ages from the centre arrival');
     assert.equal(chunkAlpha,alpha,'reveal begins with the first visible frame');
     now+=165;
   }
@@ -566,7 +706,7 @@ async function test(){
   draw();assert.equal(foliageBinds,1);
   assert(!draws.get('districts')?.has(edge.trees));
   assert(!draws.get('district-shadow')?.has(edge.trees));
-  foliageReady=true;
+  foliageReveal=1;
   draw();assert.equal(drift[3],1);
   assert.equal(foliageBinds,2);
   assert(draws.get('district-shadow').has(edge.trees));
@@ -584,6 +724,11 @@ async function test(){
     draw();assert.equal(chunk,'0/1');
     assert(chunkAlpha>low&&chunkAlpha<high);
     assert(Math.abs(casterAlpha-.74*chunkAlpha)<.001);
+    foliageReveal=.5;
+    const full=chunkAlpha;
+    draw();assert(Math.abs(chunkAlpha-full*.5)<.001);
+    assert(Math.abs(casterAlpha-.74*chunkAlpha)<.001);
+    foliageReveal=1;
   }
   pose.flight.x=pose.flight.ox=1+1400.02/2000;
   draws.clear();draw();assert(!draws.get('districts')?.has(edge.trees));
@@ -641,16 +786,48 @@ async function test(){
   // supported by a local DEM. Ignore neighbors still being decoded.
   const river=creation.tiles.get('14/1/1');
   for(const t of creation.tiles.values())t.slot=t.x+3*t.y;
+  // The rural pass sees the same four neighbors and diagonals. The
+  // zero padding represents the absent row beyond each outside edge.
+  let pages;
+  function canopyPages(centerFade=1){
+    let calls=0;
+    creation.draw(pose,options,{sun:{lat:0,lon:0}},2600,(anchor,data)=>{
+      assert(anchor&&data);
+      if(pages)assert.equal(data,pages);
+      pages=data;calls++;
+    });
+    assert.equal(calls,1);
+    const expected=new Array(50).fill(0);
+    for(const t of creation.tiles.values())if(t.born){
+      const i=2*(6+t.x+5*t.y);
+      expected[i]=t.slot;expected[i+1]=t===river?centerFade:1;
+    }
+    assert.deepEqual([...pages],expected);
+  }
+  canopyPages();
+  // The lens can look across a missing column while the roots are still
+  // under the eye, well inside the previously loaded district.
+  const eastColumn=[...creation.tiles.values()].filter(t=>t.x===2);
+  const births=eastColumn.map(t=>t.born);
+  for(const t of eastColumn)t.born=0;
+  pose.flight.x=2.3;
+  canopyPages();
+  pose.flight.x=1.5;
+  eastColumn.forEach((t,i)=>t.born=births[i]);
+  const riverBorn=river.born;
+  river.born=now-165;
+  canopyPages(.5);
+  river.born=riverBorn;
   Object.assign(river,{districts:[],water:true});
   draw();assert.equal(banks.get('1/1')[0],-1,'open sea should keep the global waves');
   for(const [key,edge] of [['0/1',4],['1/0',8],['2/1',1],['1/2',2]])
     creation.tiles.get('14/'+key).counts.riverEdges=edge;
   draw();assert.deepEqual(banks.get('1/1'),[4,2,6,8]);
   const northBank=creation.tiles.get('14/1/0');
-  northBank.born=0;draw();assert.deepEqual(banks.get('1/1'),[4,0,6,8]);
+  northBank.born=0;canopyPages();assert.deepEqual(banks.get('1/1'),[4,0,6,8]);
   northBank.born=1;river.relief=true;draw();assert.equal(banks.get('1/1')[0],-1);
   delete river.relief;delete river.districts;delete river.water;
-  creation.tiles.get('14/0/0').born=0;draw();
+  creation.tiles.get('14/0/0').born=0;canopyPages();
   assert.deepEqual(diagonals.get('1/1'),[0,1,1,1],'feather the missing northwest corner');
   assert.deepEqual(neighbors.get('1/1'),[1,1,1,1]);
   creation.tiles.get('14/0/0').born=1;
@@ -978,6 +1155,7 @@ async function test(){
   draw();
   assert(creation.current(),'a slow place index must not hide the linked city');
   assert.equal(creation.current().level,1,'no climb from a flat DEM on the first frame');
+  assert(!holdingTerrain(),'a direct link has no hidden flight');
   assert.equal(chunkAlpha,1,'a prepared street must start fully visible');
   pose.flight.left++;
   draw();

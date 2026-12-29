@@ -1,8 +1,8 @@
 'use strict';
 const assert=require('node:assert/strict');
 const read=name=>require('node:fs').readFileSync(__dirname+'/../'+name+'.js','utf8');
-const {detailFade,basinGrid,framePacer}=Function('document','reduced',[
-  read('pacing'),read('basins'),'return {detailFade,basinGrid,framePacer}'
+const {detailFade,basinGrid,basinPatch,basinDetail,framePacer}=Function('document','reduced',[
+  read('pacing'),read('basins'),'return {detailFade,basinGrid,basinPatch,basinDetail,framePacer}'
 ].join('\n'))({createElement(){
   return {
     style:{},setAttribute(){},getContext(){return {drawImage(source){assert.equal(source,frame)}}},
@@ -144,6 +144,48 @@ for(const n of [1,6,7,8,24,64,128]){
   }
   assert.equal(vertices.length,2*(n+1)**2);assert.equal(seen.size,n*n);
 }
+// Each split must preserve the previous triangles for *any* elevation
+// field. Reconstruct the parent from the offset passed to the shader.
+{
+  const key=points=>points.map(([x,y])=>x+33*y).sort((a,b)=>a-b).join();
+  let parents;
+  for(let level=0;level<=2;level++){
+    const {vertices,indices,stride}=basinPatch(level),faces=new Map();
+    assert.equal(indices.length,3*(512<<level));
+    for(let i=0;i<indices.length;i+=3){
+      const points=[];
+      let midpoint=-1,dx,dy;
+      for(let j=0;j<3;j++){
+        const k=indices[i+j]*stride;
+        points.push([32*vertices[k],32*vertices[k+1]]);
+        if(stride===4&&(vertices[k+2]||vertices[k+3])){
+          assert.equal(midpoint,-1);
+          midpoint=j;dx=32*vertices[k+2];dy=32*vertices[k+3];
+        }
+      }
+      const [[a,b],[c,d],[e,f]]=points;
+      assert.equal((c-a)*(f-b)-(d-b)*(e-a),4>>level);
+      faces.set(key(points),0);
+      if(!parents)continue;
+      assert(midpoint>=0);
+      const [x,y]=points[midpoint];
+      const end=points.findIndex(([u,v])=>Math.abs(u-x)===Math.abs(dx)&&Math.abs(v-y)===Math.abs(dy)
+        &&(u-x)*dy===(v-y)*dx);
+      assert(end>=0);
+      points[midpoint]=[2*x-points[end][0],2*y-points[end][1]];
+      const parent=key(points);
+      assert(parents.has(parent));
+      parents.set(parent,parents.get(parent)+1);
+    }
+    assert.equal(faces.size,indices.length/3);
+    if(parents)for(const children of parents.values())assert.equal(children,2);
+    parents=faces;
+  }
+  for(const [r,level] of [[46,0],[84,1],[94,1],[152,2]]){
+    for(const delta of [-1e-5,0,1e-5])
+      assert(Math.abs(basinDetail({flight:{R:r+delta,ratio:1}})-level)<1e-10);
+  }
+}
 // A paused Canvas hive must redraw at full DPR on the very next frame
 // after either a touch gesture or a keyboard camera step ends.
 const app=read('app');
@@ -269,12 +311,12 @@ for(let i=0;i<10;i++)stalled.update(600,true);
 assert(stalled.pixels<950000);
 // Run the actual clock and resolution code with deterministic GPU fences.
 // The first free RAF matters, including on a slow 5 Hz clock.
-const createLoop=Function('framePacer','detailFade',[
+const createLoop=Function('framePacer','detailFade','options={}',[
   app.slice(app.indexOf('let tickFrame='),app.indexOf('let layout;')),
   app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
   `
-  const gpu=true,ready=true,reduced=true,innerWidth=3840,innerHeight=2160;
-  const dpr=Math.sqrt(2950000/(innerWidth*innerHeight)),cam={zoom:1},earth={},pointers=new Set();
+  const gpu=true,ready=true,reduced=true,innerWidth=options.width||3840,innerHeight=options.height||2160;
+  const dpr=options.dpr||Math.sqrt(2950000/(innerWidth*innerHeight)),cam={zoom:1},earth={},pointers=new Set();
   const o={quality:1,wind:100},idle=()=>false,document={body:{classList:{toggle:idle}}};
   const Telescope={active:idle},Lookout=Telescope,clock=idle,requestAnimationFrame=idle;
   let touring=false,seconds=0,frames=0;
@@ -282,7 +324,8 @@ const createLoop=Function('framePacer','detailFade',[
   const seeking=false,realtime=false,moved=false;
   let playing=true,speed=7200,time=0,elapsed=0,mistClock=0,last=0,dirty=true;
   let blocked=false,move=true,timer;
-  const cameraMoving=()=>move,renderer={busy:()=>blocked};
+  const cameraMoving=()=>move,renderer={busy:()=>blocked,compact:options.compact};
+  if(renderer.compact)pacing.begin(true);
   let motionTiles;
   const setTime=t=>{time=t;dirty=true},render=()=>{frames++;motionTiles=motionAtlas();dirty=false};
   const setTimeout=cb=>timer=cb,clearTimeout=()=>{timer=null};
@@ -291,7 +334,9 @@ const createLoop=Function('framePacer','detailFade',[
     tour(){touring=true},
     sample:()=>({seconds,frames,time}),
     hive(){o.outer=o.hive=true},
+    ocean(){o.outer=o.hive=true;o.waves=82;cam.zoom=.098;speed=1},
     drag(){move=dirty=true},release(){move=false;dirty=true},slow(){speed=1},pause(){playing=false;dirty=true},
+    resume(){playing=dirty=true},
     get pixels(){return earth.width*earth.height},get preview(){return o.playbackPreview},
     get motionTiles(){return motionTiles},
     get pending(){return timer}
@@ -317,6 +362,163 @@ for(const tour of [true,false]){
   assert.equal(scene.pixels,resolution,'a late compositor alone should not blur the hive');
   for(let i=1;i<=60;i++)scene.step(3010+17*i,i%3!==0);
   assert(scene.pixels<resolution,'actual rejected frames must still trigger GPU pacing');
+}
+// A free 24–30 Hz display and a busy GPU on a 60 Hz display can yield
+// the same submission interval. Only the latter should reduce detail.
+for(const hz of [24,25,30]){
+  for(const playback of [false,true]){
+    const map=createLoop(framePacer,detailFade);
+    map.hive();
+    if(playback)map.release();
+    let t=10;
+    map.step(t);
+    const initial=map.pixels;
+    let previous=initial;
+    for(let i=0;i<60;i++){
+      map.step(t+=1000/hz);
+      assert(map.pixels>=previous,'unblocked hive lost resolution at '+hz+' Hz');
+      previous=map.pixels;
+    }
+    assert(previous>initial,'a free low-refresh display never refined the hive');
+    const frames=map.sample().frames;
+    for(let i=0;i<60;i++)map.step(t+=1000/60,i%2===0);
+    assert.equal(map.sample().frames-frames,30,'rendered a rejected frame');
+    // Playback targets 30 Hz. A 60 Hz gesture needs spare time for input.
+    if(!playback)assert(map.pixels<initial,'fence pressure failed to reduce resolution');
+    for(let i=0;i<120;i++)map.step(t+=1000/60);
+    assert(map.pixels>=initial,'a free 60 Hz queue must recover hive detail');
+    if(!playback)assert(Math.abs(map.sample().seconds-(t-10)/1000)<1e-8);
+  }
+}
+// A 30 Hz ocean clock can hit every deadline while waiting on alternate
+// 60 Hz refreshes. Only a genuinely free queue can afford a larger target.
+for(const hz of [24,25,30,40]){
+  for(const playback of [false,true]){
+    const map=createLoop(framePacer,detailFade,{width:391,height:802,dpr:1});
+    let t=10;
+    map.ocean();map.step(t);
+    const full=map.pixels;
+    for(let i=0;i<12;i++)map.step(t+=1000/60,i%2===0);
+    const reduced=map.pixels;
+    assert(reduced<full);
+    if(playback){
+      map.release();
+      for(let i=0;i<120;i++){
+        map.step(t+=1000/60,i%2===0);
+        assert.equal(map.pixels,reduced,'on-time playback with busy fences is not spare capacity');
+      }
+    }
+    for(let i=0;i<2*hz;i++)map.step(t+=1000/hz);
+    assert.equal(map.pixels,full,'recovery after a burst of missed refreshes at '+hz+' Hz');
+    assert(Math.abs(map.sample().time-(t-10))<51);
+  }
+}
+// Repeated presses and releases must preserve the measured size, even
+// after WebGL recovery, or with a viewport above the usual motion cap.
+for(const options of [{width:391,height:802,dpr:2,compact:true},{}]){
+  const map=createLoop(framePacer,detailFade,options);
+  let t=10;
+  map.ocean();map.release();map.step(t);
+  for(let i=0;i<240;i++)map.step(t+=1000/60);
+  const settled=map.pixels;
+  assert(settled>(options.compact?490000:2900000));
+  for(let i=0;i<240;i++){
+    if(i%24===0)map.drag();
+    if(i%24===12)map.release();
+    map.step(t+=1000/60);
+    assert.equal(map.pixels,settled,'gesture replaced an affordable render target');
+  }
+  for(const hz of [30,60]){
+    map.drag();map.step(t+=1000/hz);
+    for(let i=0;i<12;i++)map.step(t+=1000/60,i%2===0);
+    let previous=map.pixels;
+    assert(previous<settled);
+    for(let i=0;i<5*hz;i++){
+      map.step(t+=1000/hz);
+      assert(map.pixels>=previous,'old pressure reduced resolution on a free frame');
+      previous=map.pixels;
+    }
+    assert.equal(map.pixels,settled,'a drop during flight lowered the ceiling until release');
+    map.release();map.step(t+=1000/hz);
+  }
+}
+// No single 200 ms gesture lasts long enough to calibrate a slow GPU.
+// In particular, lifting a finger must not force a 410 kpx playback
+// floor back on a device which cannot render it in one refresh.
+for(const capacity of [325000,910000,1050000]){
+  const map=createLoop(framePacer,detailFade,{width:1920,height:1080,dpr:1});
+  map.ocean();map.step(10);
+  let wait=Math.ceil(map.pixels/capacity)-1,resizes=0;
+  for(let i=0;i<360;i++){
+    if(i%12===0)map.release();
+    if(i%12===6)map.drag();
+    const before=map.pixels;
+    map.step(10+(i+1)*1000/30,wait>0);
+    if(before!==map.pixels)resizes++;
+    wait=wait?wait-1:Math.ceil(map.pixels/capacity)-1;
+  }
+  assert(resizes<=8&&map.pixels<=capacity,'frequent gestures reset the GPU budget');
+  if(capacity===1050000)assert(resizes<=4,'slow refresh repeatedly retried an unaffordable size');
+  assert(map.sample().frames>=330,'insufficient recovery between short gestures');
+}
+{
+  const map=createLoop(framePacer,detailFade,{width:391,height:802,dpr:1});
+  let t=10;
+  map.ocean();map.pause();map.step(t);
+  const full=map.pixels;
+  for(let i=0;i<8;i++){
+    map.drag();map.step(t+=1000/60);
+    for(let j=0;j<4;j++)map.step(t+=1000/60,j%2===0);
+    map.release();map.step(t+=1000/60);
+    assert(map.pending);
+  }
+  assert(map.pixels<full,'short gestures on pause discarded all pressure samples');
+  map.pending();map.step(t+=180);
+  assert.equal(map.pixels,full,'a paused hive still needs full detail');
+  map.resume();
+  for(let i=0;i<120;i++)map.step(t+=1000/30);
+  assert.equal(map.pixels,full,'a resumed clock stayed blurred at 30 Hz');
+}
+// A late compositor must not cancel the retry delay. A single missed
+// refresh must not inherit the previous resolution's sustained overload.
+{
+  const map=createLoop(framePacer,detailFade);
+  let t=10;
+  map.hive();map.step(t);
+  const initial=map.pixels;
+  for(let i=0;i<16;i++)map.step(t+=1000/60);
+  assert(map.pixels>initial);
+  for(let i=0;i<6;i++)map.step(t+=1000/60,i%2===0);
+  assert.equal(map.pixels,initial);
+  map.step(t+=51);
+  for(let i=0;i<16;i++)map.step(t+=1000/60);
+  assert.equal(map.pixels,initial,'a compositor stall canceled the retry delay');
+
+  const slow=createLoop(framePacer,detailFade);
+  slow.hive();slow.step(t);
+  for(let i=1;i<=9;i++)slow.step(t+=1000/30,i%3!==0);
+  const reduced=slow.pixels;
+  assert(reduced<initial);
+  for(let i=0;i<4;i++)slow.step(t+=1000/30,i===2);
+  assert.equal(slow.pixels,reduced,'one late frame caused another reduction');
+}
+// Model a GPU that needs two refreshes one step above its sustainable
+// size. Count actual buffer changes and check recovery on a lighter view.
+for(const capacity of [420000,510000,910000,960000,1200000]){
+  const map=createLoop(framePacer,detailFade);
+  map.hive();map.step(10);
+  let busy=0,resizes=0;
+  for(let i=1;i<=540;i++){
+    const before=map.pixels;
+    map.step(10+i*1000/60,busy>0);
+    if(map.pixels!==before)resizes++;
+    if(busy)busy--;
+    else busy=Math.ceil(map.pixels/capacity)-1;
+  }
+  assert(resizes<=9,'repeatedly retrying a size that missed the frame');
+  assert(map.sample().frames>=510,'slow retries took too many refreshes');
+  for(let i=541;i<=960;i++)map.step(10+i*1000/60);
+  assert(map.pixels>1360000,'retry delay must expire');
 }
 const run=createLoop(framePacer,detailFade);
 let t=100;

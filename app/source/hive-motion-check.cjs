@@ -7,19 +7,152 @@ const rock=Function('Hive',read('cavern')+';return cavernMesh()')(Hive);
 const count=rock.vertices.length/8;
 assert.equal(count,448*113);
 assert(rock.vertices.every(Number.isFinite));
-// A continuous dry ridge around the entire basin, including the coarse
-// mesh in motion. A view-dependent vertex drop would undo that seal.
+// The same complete mesh must seal the entire basin during camera motion.
+assert.equal(rock.indices.length,448*112*6);
 const waterMax=4.64*.70;
 const stride=448*8;
 assert.equal(rock.bounds.length,64*6);
 for(let i=0;i<448;i++){
   assert(rock.vertices[60*stride+8*i+2]>waterMax,'submerged rim at '+i);
 }
-const shader=read('cavern').split('shader(gl.VERTEX_SHADER,')[1].split('shader(gl.FRAGMENT_SHADER,')[0];
+const [shader,wall]=read('cavern').split('shader(gl.VERTEX_SHADER,')[1].split('shader(gl.FRAGMENT_SHADER,');
 assert.match(shader,/q\.y\*eye\.z-p\.z\*eye\.w/);
 assert.match(shader,/q\.y\*eye\.w\+p\.z\*eye\.z/);
+// Both sides of a pixel quad must use the same angular branch, even
+// when a helper invocation samples just beyond the triangle's edge.
+assert.match(shader,/flat out float wallAxis/);
+assert.match(wall,/flat in float wallAxis/);
+assert.match(wall,/atan\(P\.y\*wallAxis,P\.x\*wallAxis\)/);
+{
+  const u=(x,y,axis)=>Math.atan2(y*axis,x*axis)*1.27323954+2*(1-axis);
+  for(let i=0;i<448;i++){
+    const k=8*(448*24+i),x=rock.vertices[k],y=rock.vertices[k+1],axis=x<0?-1:1;
+    const a=u(x,y,axis),b=u(x,y,1);
+    // Every layer of the stone, ledge and ice repeats over a full turn.
+    for(const scale of [.04,.14,.08,.40,-.22,-.02,.06,1.5/6.25,3/6.25]){
+      const shift=(a-b)*6.25*scale;
+      assert(Math.abs(shift-Math.round(shift))<1e-6);
+    }
+    assert(Math.abs(u(x,y+.05,axis)-u(x,y-.05,axis))<.025,'angular seam chose a distant mip');
+  }
+}
+// Screen filtering can sharpen the mineral grain, but may never move
+// the rock/ice boundary or reassign a snow pocket during a drag.
+{
+  const fixed=wall.slice(wall.indexOf('float cap=textureLod(stone'),wall.indexOf('float resolve='));
+  for(const name of ['cap','drift','seamRock','mass','cliff','block']){
+    assert.match(fixed,new RegExp('\\b'+name+'=textureLod\\('),name+' depends on the framebuffer');
+  }
+  assert.match(fixed,/block=mix\(block,cap,plateau\)/,'the last wall row must match the shelf');
+  const cover=fixed.slice(fixed.indexOf('float chute='),fixed.indexOf('shale*=1.')).replace(/\/\/.*$/gm,'');
+  assert(cover.includes('float pocketSnow=')&&cover.includes('float trickle='));
+  const powder=wall.slice(wall.indexOf('float deposit='),wall.indexOf('vec3 clearIce='));
+  assert(powder.includes('float powder=')&&powder.includes('float thickness='));
+  assert.doesNotMatch(cover+powder,/\b(facets|joint|scree|ice|grit|firn|footprint|fwidth|dFdx|dFdy)\b/);
+}
 const {passage}=Hive;
 assert(passage.clear<Math.min(...Hive.perimeter));
+// The cropped visibility pass may skip empty pixels, never the projected
+// ice. Check off-axis, yawed and partially clipped views on both layouts.
+{
+  const {basinBox,basinVisibility,basinHeights}=Function('Hive',read('basins')+
+    ';return {basinBox,basinVisibility,basinHeights}')(Hive);
+  let views=0;
+  for(const [w,h] of [[391,802],[686,464],[1400,800]]){
+    for(const tilt of [18,33,54,90])for(const r of [7,15,30,42,48,64,80]){
+      for(const pan of [-.47,0,.4]){
+        const a=tilt*Math.PI/180,s=Math.sin(a),c=Math.cos(a);
+        const v={s,c,r,x:w*(.5+pan),y:h*(.5-pan/2)};
+        const L=[w*.5,h*.47,.65/h,pan*6];
+        const box=basinBox(v,w,h,L);
+        if(!box)continue;
+        views++;
+        const {x,y,width,height}=box;
+        assert(!(x%2||y%2)&&width<=1024&&height<=1024);
+        assert(x>=0&&y>=0&&x+width<=w&&y+height<=h);
+        for(let i=0;i<96;i++)for(const z of [-.45,0,1.65]){
+          const X=9.18*Math.cos(Math.PI*i/48),Y=9.18*Math.sin(Math.PI*i/48);
+          const d=1-(c*Y+s*z-L[3])*r*L[2];
+          const px=L[0]+(v.x-L[0]+r*X)/d;
+          const py=h-L[1]-(v.y-L[1]+r*(s*Y-c*z))/d;
+          if(px<0||px>=w||py<0||py>=h)continue;
+          assert(px>=x&&px<x+width&&py>=y&&py<y+height,'cropped basin');
+        }
+      }
+    }
+  }
+  assert(views>100);
+  const near={r:16,c:1,s:0},lens=[160,120,.01,0];
+  assert.deepEqual(basinBox(near,320,240,lens),{x:0,y:0,width:320,height:240});
+  assert(!basinBox(near,1280,720,lens),'oversized near plane crossing');
+  assert.deepEqual(basinBox({...near,r:80},391,802,lens),{x:0,y:0,width:391,height:802});
+  assert(!basinBox({...near,r:81},391,802,lens),'high density direct pass');
+  assert(!basinBox({...near,r:48},768,768,lens),'padded buffer budget');
+  // Allocation, growth, departure, return and a rejected target. A failed
+  // attempt must leave the ocean bound and unit zero ready for the day map.
+  const sizes=[],live=new Set(),target={},box={x:22,y:46,width:319,height:225};
+  let fb,unit,viewport,clip,ok=true;
+  const make=()=>{const item={};live.add(item);return item};
+  const drop=item=>assert(live.delete(item));
+  const noop=()=>{};
+  const gl={TEXTURE0:0,TEXTURE13:13,FRAMEBUFFER_COMPLETE:true,
+    createTexture:make,createFramebuffer:make,createRenderbuffer:make,
+    deleteTexture:drop,deleteFramebuffer:drop,deleteRenderbuffer:drop,
+    activeTexture(u){unit=u},bindFramebuffer(_,f){fb=f},
+    viewport(...a){viewport=a},scissor(...a){clip=a},
+    texStorage3D(t,l,f,w,h){sizes.push([w,h])},checkFramebufferStatus(){return ok},
+    enable:noop,depthMask:noop,clear:noop,clearBufferuiv:noop,bindTexture:noop,
+    framebufferTextureLayer:noop,texParameteri:noop,bindRenderbuffer:noop,
+    renderbufferStorage:noop,framebufferRenderbuffer:noop};
+  const buffer=basinVisibility(gl);
+  for(const width of [319,250,410,222]){
+    box.width=width;
+    assert(buffer.begin(box,target,640,480));
+    assert(live.has(fb)&&live.size===3);
+    assert.deepEqual(viewport,[-22,-46,640,480]);
+    buffer.read(target,640,480,box);
+    assert.equal(fb,target);
+    assert.deepEqual(clip,[22,46,width,225]);
+    assert.deepEqual(viewport,[0,0,640,480]);
+  }
+  assert.deepEqual(sizes,[[384,256],[512,256]]);
+  buffer.release();assert.equal(live.size,0);
+  assert(buffer.begin(box,target,640,480));assert.deepEqual(sizes.at(-1),[256,256]);
+  buffer.release();ok=false;
+  assert(!buffer.begin(box,target,640,480));
+  assert(!live.size&&fb===target&&unit===0);
+  assert(!buffer.begin(box,target,640,480));assert.equal(sizes.length,4);
+  console.log('Basin visibility bounds, reuse and allocation fallback OK',views);
+  // The terrain texture must not be sampled while attached. Both the
+  // offscreen ocean and the default framebuffer can be active on entry.
+  let bound,storage,painting=0;
+  Object.assign(gl,{TEXTURE11:11,TEXTURE_2D_ARRAY:99,R32UI:37,
+    bindTexture(type,tex){assert.equal(unit,11);assert.equal(type,99);bound=tex},
+    texStorage3D(...args){storage=args}});
+  const paint=()=>{
+    assert.deepEqual(storage,[99,1,37,513,513,1]);
+    assert.deepEqual(viewport,[0,0,513,513]);
+    assert(live.has(fb)&&bound===null);
+    painting++;
+  };
+  assert.equal(basinHeights(gl,target,640,480,paint),null);
+  assert(!painting&&!live.size&&fb===target&&unit===0);
+  ok=true;
+  const heights=basinHeights(gl,null,391,802,paint);
+  assert(heights&&heights===bound&&painting===1&&live.size===1);
+  assert.deepEqual(viewport,[0,0,391,802]);
+  assert(fb===null&&unit===0);
+  drop(heights);
+  const warn=console.warn,failure=Error('simulated draw failure');
+  let caught;
+  try{
+    console.warn=(_,error)=>{caught=error};
+    assert.equal(basinHeights(gl,target,640,480,()=>{throw failure}),null);
+  }finally{console.warn=warn}
+  assert(caught===failure&&!live.size&&fb===target&&unit===0);
+  assert.deepEqual(viewport,[0,0,640,480]);
+  console.log('Basin height cache, feedback avoidance and recovery OK');
+}
 // Check the two bounds of the collision envelope against the actual mesh.
 for(let i=0;i<rock.vertices.length;i+=8){
   const [x,y,z]=rock.vertices.subarray(i,i+3);
@@ -92,6 +225,49 @@ o.moving=false;assert(!frame());assert(frame());
 assert(!frame(false));assert(!frame());assert(frame());
 v.zoom=.224;assert(!frame());assert(!frame());
 console.log('Distant mesh, cache hits, invalidation and motion OK');
+// A press is not a new projection. A real displacement, however small,
+// must discard fog history before it is composited over the rock.
+{
+  const live=new Set(),noop=()=>{},steps=[],weights=[];
+  let allocations=0,composites=0,output,input;
+  const make=()=>{const item={};live.add(item);return item};
+  const drop=item=>assert(live.delete(item));
+  const gl={drawingBufferWidth:391,drawingBufferHeight:802,
+    createTexture:make,createFramebuffer:make,deleteTexture:drop,deleteFramebuffer:drop,
+    bindFramebuffer(_,f){output=f},bindTexture(_,t){input=t},
+    framebufferTexture2D(){output.texture=input},texImage2D(){allocations++},
+    getUniformLocation:(_,key)=>key,uniform1i:noop,uniform2f:noop,uniform4fv:noop,
+    uniform3f(k,x,y){if(k==='temporal')weights.push(y)},
+    uniform4f(k,x,y,z,w){if(k==='air')steps.push(w)},
+    texParameteri:noop,useProgram:noop,activeTexture:noop,viewport:noop};
+  const shaders={begin:()=>({shader:noop}),afterLink:f=>f()};
+  const mist=Function('Hive','gl','shaders','THREE','mapEngines','renderMapMesh','renderMapPass','ease01',
+    read('mist')+';return createMist(gl,null,shaders)')(Hive,gl,shaders,{},new Map([[gl,{}]]),
+    ()=>composites++,()=>assert.notEqual(output.texture,input),()=>0);
+  const view={...v,zoom:.067,flight:{R:6,ratio:.27,tx:0,ty:0,x0:195,y0:390,z:0,D:90}};
+  const opts={hiveFade:1,brightness:100,fog:94,fogTime:0,shellHeight:100};
+  function draw(moving,depth=true){opts.moving=moving;mist(view,opts,{},depth)}
+  draw(false);draw(true);draw(false);
+  assert.deepEqual(steps,[8]);assert.equal(composites,3);
+  for(let i=0;i<20;i++){
+    view.x+=.125;draw(true);draw(true);draw(false);
+  }
+  assert.equal(allocations,2);
+  assert.equal(steps.length,41);assert.equal(composites,63);
+  assert(steps.every((n,i)=>n===(i%2?4:8))&&weights.every(x=>x===0));
+  opts.fogTime=.12;draw(true);
+  assert(steps.at(-1)===5&&weights.at(-1)>0);
+  for(const change of [()=>opts.shellHeight++,()=>view.flight.D++,()=>view.a+=.01]){
+    const n=steps.length;change();draw(false);
+    assert(steps.length===n+1&&weights.at(-1)===0);
+  }
+  const withDepth=steps.length;
+  draw(false,false);
+  assert(steps.length===withDepth+1&&weights.at(-1)===0);
+  mist.release();assert.equal(live.size,0);
+  draw(true);assert.equal(steps.at(-1),4);
+  mist.release();assert.equal(live.size,0);
+}
 // A single ray must agree for WebGL depth, 2D chart positions, and input
 // even at fractional render scale, with a non-central target.
 const library=Function(read('scene')+'\n'+read('flight')+`
@@ -317,7 +493,9 @@ async function checkStream(early,startup=false){
   const requests=[],shown=[];
   // Use the surface's actual callback with only the GL targets stubbed.
   const body=surface.slice(surface.indexOf('streamHive(draw,{')).match(/release\(\)\{([^{}]*)\}/)[1];
-  const release=Function('history','mist','ocean','skyPoints',body),target={release(){}};
+  const release=Function('history','mist','ocean','skyPoints','basins',body),target={release(){}};
+  let releases=0;
+  const basins={releaseVisibility(){releases++}};
   let rock;
   const {renderer,state,timers,fire}=streamFixture(key=>{
     requests.push(key);
@@ -326,7 +504,7 @@ async function checkStream(early,startup=false){
   },{
     starting:startup?()=>state.renderer===null:undefined,
     alive:()=>true,preview:image=>shown.push(image),
-    release:early?()=>release(history,target,target,target):undefined,
+    release:early?()=>release(history,target,target,target,basins):undefined,
     prepare:early?async()=>{}:undefined,finish:image=>shown.push(image)
   },startup);
   renderer.prepareHive(false);
@@ -361,6 +539,7 @@ async function checkStream(early,startup=false){
   if(early){
     v.zoom=.067;history.clear();assert(!frame());assert(frame());
     renderer.prepareHive(false,false);fire(2200);renderer.prepareHive(true);
+    assert.equal(releases,1,'release the hidden basin visibility buffer once');
     assert(!frame(),'redraw the world after the hidden tab released its ocean buffer');
     assert(frame());
   }

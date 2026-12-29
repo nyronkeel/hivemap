@@ -28,6 +28,10 @@ function retireMapContext(canvas){
   mapEngines.get(canvas.getContext('webgl2'))?.renderer.dispose();
 }
 
+// Immutable geometry is rebuilt on context recovery. Keep the CPU view
+// until Three actually uploads it, including meshes initially off screen.
+function releaseMapArray(){this.array=null}
+
 // At most one map frame in flight. Query without a driver wait before
 // preparing a new camera pose, uploading tiles or starting any passes.
 function mapFrameQueue(gl,draw){
@@ -99,8 +103,11 @@ function renderMapBatch(gl,geometry,material,offsets,counts,runs){
     mesh._multiDrawStarts=mesh._multiDrawCounts=null;
   }
 }
+function renderMapTriangle(gl,material){
+  renderMapMesh(gl,mapEngines.get(gl).triangle,material);
+}
 function renderMapPass(gl,program,weight=1,depth=false){
-  const {materials,triangle}=mapEngines.get(gl);
+  const {materials}=mapEngines.get(gl);
   const material=materials.get(program);
   material.depthTest=material.depthWrite=depth;
   material.depthFunc=depth?THREE.AlwaysDepth:THREE.LessDepth;
@@ -110,7 +117,7 @@ function renderMapPass(gl,program,weight=1,depth=false){
     material.blendDst=THREE.OneMinusConstantAlphaFactor;
     material.blendAlpha=weight;
   }
-  renderMapMesh(gl,triangle,material);
+  renderMapTriangle(gl,material);
 }
 function releaseMapProgram(gl,program){
   const {materials}=mapEngines.get(gl);

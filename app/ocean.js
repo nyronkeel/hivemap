@@ -28,9 +28,8 @@ const offshoreGLSL=`
 function oceanState(v,o){
   const level=4.64*o.waterLevel*.01;
   const volume=o.ocean?1-ease01((v.zoom-.222)/.192):0;
-  // Neighbouring charts sit on raised beds at 1.98–2.60. Translate the
-  // main tide into depth above each bed, below even the lowest rock lip.
-  const lakeDepth=volume*(.62+.65*(level-2.32));
+  // All openings share the same floor and tide, including the Canvas path.
+  const lakeDepth=volume*level;
   return {level,volume,lakeDepth,film:o.ocean?1-ease01((v.zoom-.128)/.097):0};
 }
 function createOcean(gl,main,batch){
@@ -51,10 +50,17 @@ function createOcean(gl,main,batch){
     ${uniforms}
     ${waterGLSL}
     ${hiveSurfGLSL}
+    ${Hive.lakeGLSL}
     uniform sampler2D scene,ice,grain;
     uniform vec2 daylight;
     uniform highp sampler3D waves;
     out vec4 color;
+    // The camera covers the lower-left viewport of a reusable target.
+    // Clamp displaced reads to its last texel, including both bilinear taps.
+    vec2 sceneUV(vec2 uv){
+      vec2 extent=vec2(textureSize(scene,0));
+      return min(uv*(size/extent),(size-.5)/extent);
+    }
     // Sample one drifting slab per warped cell. Keep a margin around
     // the boundary so neither the optical foot nor the ice is cut there.
     float floeField(vec2 p,float t,float ridge,float vein){
@@ -73,7 +79,7 @@ function createOcean(gl,main,batch){
     }
     void main(){
       vec2 uv=gl_FragCoord.xy/size;
-      vec4 original=textureLod(scene,uv,0.);
+      vec4 original=texelFetch(scene,ivec2(gl_FragCoord.xy),0);
       color=original;
       if(sea.z==0.)return;
       vec2 pixel=vec2(gl_FragCoord.x,size.y-gl_FragCoord.y);
@@ -85,40 +91,50 @@ function createOcean(gl,main,batch){
       float eyeZ=(frame.y-lens.y)*eye.w/frame.z+(lens.w+1./(frame.z*lens.z))*eye.z;
       vec2 wet=hivePlane(pixel,sea.x,frame.xyz,eye.zw);
       float film=sea.y*smoothstep(.0,.44,eyeZ-sea.x);
-      if(film>=1.&&dot(wet,wet)>9.68*9.68)return;
-      float d=textureLod(depthMap,uv,0.).r;
+      float d=texelFetch(depthMap,ivec2(gl_FragCoord.xy),0).r;
       vec3 hit=d<1.?hiveHit(pixel,d,frame.xyz,eye.zw):
                    vec3(hivePlane(pixel,0.,frame.xyz,eye.zw),0.);
+      // Resolve the opening at the point where this ray enters water.
+      // Keep screen projection global, and measure banks from the local axis.
+      bool above=eyeZ>=sea.x;
+      vec2 q=above?wet:hit.xy;
+      mat2 unturn=mat2(eye.x,-eye.y,eye.y,eye.x);
+      vec2 p=unturn*q,origin=vec2(0.);
+      if(dot(q,q)>9.68*9.68){
+        if(d>=1.||dot(q,q)>95.*95.)return;
+        vec2 local=lakeOffset(p);
+        origin=mat2(eye.xy,-eye.y,eye.x)*(p-local);
+        q-=origin;
+        if(dot(q,q)>9.68*9.68)return;
+      }
+      vec2 contact=hit.xy-origin;
       float gap=min(eyeZ,sea.x)-hit.z;
       // Only a narrow strip of exposed cliff receives spray. The solid
       // wall still supplies both the silhouette and all depth occlusion.
-      bool bank=film>0.&&swell.w*swell.y>0.&&gap>-.14&&gap<.44&&length(hit.xy)>7.1;
+      bool bank=film>0.&&swell.w*swell.y>0.&&gap>-.14&&gap<.44&&length(contact)>7.1;
       if(gap<=0.&&!bank)return;
       float path=max(0.,gap)/toEye.z;
       // Keep every wave and ice floe pinned to the water plane until the
       // eye crosses it. Only the strength fades, never the texture position.
-      bool above=eyeZ>=sea.x;
-      vec2 q=above?wet:hit.xy;
       float r=length(q);
-      if(r>9.68)return;
-      vec2 p=mat2(eye.x,-eye.y,eye.y,eye.x)*q;
-      float reach=mix(length(hit.xy),r,smoothstep(.0,.44,eyeZ-sea.x));
+      float reach=mix(length(contact),r,smoothstep(.0,.44,eyeZ-sea.x));
       float amount=sea.z*(1.-smoothstep(8.53,9.68,reach))*smoothstep(.001,.08,toEye.z);
+      amount*=1.-shelfHorizon(length(p));
       vec3 transmission=exp2(-min(3.8,path)*vec3(.38,.151,.072)*amount);
       vec3 scattering=vec3(.009,.186,.265);
       vec3 base=original.rgb;
-      float axial=q.y*eye.w+(above?sea.x:hit.z)*eye.z;
+      float axial=(q.y+origin.y)*eye.w+(above?sea.x:hit.z)*eye.z;
       float pitch=frame.z/max(.04,1.-(axial-lens.w)*frame.z*lens.z);
       float footprint=1./max(4.,pitch*toEye.z);
       float wallFoam=0.;
       if(bank){
         // A high dome is shallow too. Check just beyond the contact
         // for an actual cliff rising out of the water before adding surf.
-        vec2 probe=hit.xy*(1.+.42/length(hit.xy));
+        vec2 probe=hit.xy+.42*normalize(contact);
         vec2 px=frame.xy+frame.z*vec2(probe.x,probe.y*eye.z-sea.x*eye.w);
         vec4 clip=hiveClip(px,probe.y*eye.w+sea.x*eye.z,size,frame.z);
         vec2 st=clamp(.5+.5*clip.xy/max(.04,clip.w),0.,1.);
-        float sampleDepth=textureLod(depthMap,st,0.).r;
+        float sampleDepth=textureLod(depthMap,sceneUV(st),0.).r;
         float z=sampleDepth<1.?hiveHit(vec2(st.x,1.-st.y)*size,sampleDepth,frame.xyz,eye.zw).z:0.;
         // Even a fully inflated shell stays at least .02 below the film.
         float wall=mix(1.,smoothstep(.0,.11,z-sea.x),smoothstep(.0,.02,gap));
@@ -127,7 +143,7 @@ function createOcean(gl,main,batch){
         float grit=textureLod(grain,.60*rock+vec2(.042,.017)*swell.x,grainLod).r;
         float width=.28+.12*min(1.3,swell.y);
         wallFoam=wall*hiveSurf(gap/width,rock*1.35,grit,.21/footprint);
-        wallFoam*=smoothstep(-.14,.0,gap)*smoothstep(7.10,7.31,length(hit.xy));
+        wallFoam*=smoothstep(-.14,.0,gap)*smoothstep(7.10,7.31,length(contact));
         if(gap<=0.){
           color.rgb=mix(base,vec3(.78,.93,.97),wallFoam*film*amount);
           return;
@@ -160,11 +176,12 @@ function createOcean(gl,main,batch){
         vec2 offset=pitch*min(2.,path)*.087*slope/size;
         offset.y*=toEye.z;
         // Reject displacements onto dry rock and soften depth discontinuities.
-        float other=textureLod(depthMap,uv+offset,0.).r;
+        vec2 bentUV=sceneUV(uv+offset);
+        float other=textureLod(depthMap,bentUV,0.).r;
         vec2 displaced=pixel+offset*vec2(size.x,-size.y);
         float otherZ=other<1.?hiveHit(displaced,other,frame.xyz,eye.zw).z:0.;
         float valid=smoothstep(.0,.14,sea.x-otherZ)*(1.-smoothstep(.095,.52,abs(hit.z-otherZ)));
-        vec3 bent=mix(original.rgb,textureLod(scene,uv+offset,0.).rgb,valid)+caustic;
+        vec3 bent=mix(original.rgb,textureLod(scene,bentUV,0.).rgb,valid)+caustic;
         vec3 normal=normalize(vec3(.79*slope,1.));
         float facing=clamp(dot(normal,toEye),0.,1.);
         float graze=1.-facing,g2=graze*graze;
@@ -177,7 +194,7 @@ function createOcean(gl,main,batch){
         vec2 ray=bounce.xy/span;
         float along=dot(q,ray);
         float travel=max(0.,sqrt(max(0.,along*along+9.55*9.55-r*r))-along);
-        vec2 rim=q+ray*travel;
+        vec2 rim=origin+q+ray*travel;
         float z=sea.x+travel*max(0.,bounce.z)/span;
         vec2 rimPx=frame.xy+frame.z*vec2(rim.x,rim.y*eye.z-z*eye.w);
         vec4 clip=hiveClip(rimPx,rim.y*eye.w+z*eye.z,size,frame.z);
@@ -192,14 +209,15 @@ function createOcean(gl,main,batch){
         float beam=max(0.,dot(key,bounce));
         float horizon=1.-smoothstep(.02,.58,abs(bounce.z));
         sky+=vec3(.73,.69,.58)*beam*beam*beam+.15*daylight.x*(1.-horizon);
-        vec3 reflection=mix(sky*daylight.y,textureLod(scene,sampleUV,0.).rgb,reflected);
+        vec3 reflection=mix(sky*daylight.y,textureLod(scene,sceneUV(sampleUV),0.).rgb,reflected);
         reflection=mix(scattering,reflection,smoothstep(-.105,.045,bounce.z));
         // Broaden the microfacet lobe where capillaries are subpixel.
         vec3 halfVector=normalize(key+toEye);
         float nh=clamp(dot(normal,halfVector),0.,1.);
         float rough=.007+.023*smoothstep(.018,.093,footprint);
         float den=1.-nh*nh*(1.-rough);
-        float glint=smoothstep(.0,.32,9.55-length(p+sun.xy*((3.98-sea.x)/sun.z)))*swell.z*(1.-.73*daylight.x)*rough/max(.000001,den*den)*.008;
+        vec2 aperture=unturn*q;
+        float glint=smoothstep(.0,.32,9.55-length(aperture+sun.xy*((3.98-sea.x)/sun.z)))*swell.z*(1.-.73*daylight.x)*rough/max(.000001,den*den)*.008;
         // Apply absorption to the transmitted light only. The reflected
         // cliff and sky stay luminous even over deeper parts of the basin.
         vec3 deep=mix(scattering,bent,transmission);
@@ -230,7 +248,7 @@ function createOcean(gl,main,batch){
           float firn=smoothstep(.13,.96,.78*vein+.39*ridge+.08*chop);
           // Cold, waterlogged perimeter with a granular cap. The
           // rim casts a broad shadow over the up-sun side of the ice.
-          float openSky=1.-smoothstep(6.7,9.3,dot(p,sun.xy)/length(sun.xy));
+          float openSky=1.-smoothstep(6.7,9.3,dot(aperture,sun.xy)/length(sun.xy));
           float crust=smoothstep(-aa,.085+aa,field);
           vec3 frost=mix(vec3(.18,.39,.51),vec3(.80,.89,.92),firn*(.52+.48*crust));
           frost*=mix(vec3(.55,.69,.82),vec3(.98,1.,1.),openSky)*(.73+.63*(ridge-.11));
@@ -277,9 +295,13 @@ function createOcean(gl,main,batch){
   }
   function begin(v,o,day){
     if(unavailable||v.zoom>=.415||(!o.ocean&&!o.fog))return false;
-    if(target&&(width!==gl.drawingBufferWidth||height!==gl.drawingBufferHeight))discardTarget();
+    const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight;
+    // Keep at most 4 MiB of spare RGBA8 + depth during adaptive descent.
+    // Refit on rotation, growth and the first settled frame.
+    if(target&&(width!==w||height!==h)&&
+       (!o.moving||width<w||height<h||width*height-w*h>524288))discardTarget();
     if(target){gl.bindFramebuffer(gl.FRAMEBUFFER,target);return true}
-    width=gl.drawingBufferWidth;height=gl.drawingBufferHeight;
+    width=w;height=h;
     target=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,target);
     colour=attachment(gl.COLOR_ATTACHMENT0,gl.RGBA8,gl.LINEAR);
     depth=attachment(gl.DEPTH_ATTACHMENT,gl.DEPTH_COMPONENT24,gl.NEAREST);
