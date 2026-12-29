@@ -68,6 +68,23 @@ for(const blocks of [[low,high],[high,low]]){
   }
   assert.equal(walls,8);
 }
+// A bucket collision must never turn distinct grid walls into duplicates.
+// Preserve sub-grid cuts and upper floors even at the same XY coordinates.
+{
+  const row=Array.from({length:64},(_,i)=>({height:5,roofShape:'flat',
+    rings:[rect(.125+i/128,.25,1/256)]}));
+  const copies=row.map(b=>({...b,height:9,rings:[b.rings[0].slice().reverse()]}));
+  const cuts=row.map(b=>({...b,rings:[b.rings[0].map(([x,y])=>[x+1/65536,y+1/65536])]}));
+  const raised=row.map(b=>({...b,minHeight:12,height:16}));
+  const data=mesh([...row,...copies,...cuts,...raised],1600);
+  assert.equal(data.length,64*(10+2+10+12)*24);
+  let faces=0;
+  for(let i=0;i<data.length;i+=24)if(data[i+5]>=0&&(data[i+3]||data[i+4])){
+    faces++;
+    if(data[i+7]===5)assert(!Number.isInteger(data[i]*8192));
+  }
+  assert.equal(faces,64*8*3);
+}
 for(const part of [{...box,height:2},{...box,height:14,minHeight:13},
   {...box,rings:[rect(.5,.5,.001)]}]){
   assert(mesh([part],1600)[6]<=-3,'plinths, caps and columns must use unglazed materials');
@@ -114,6 +131,8 @@ function hasCap(parts){
   return mesh(parts,1000).some((v,i)=>i%8===6&&v<-2);
 }
 assert(!hasCap([drum]));
+assert(!hasCap([{...drum,roofShape:'flat'},lamp]),'an explicit flat roof overrides an inferred dome');
+assert(hasCap([drum,{...lamp,roofShape:'flat'}]),'the flat lantern still identifies the supporting dome');
 assert(!hasCap([drum,{...lamp,minHeight:0}]));
 assert(!hasCap([drum,{...lamp,rings:[polygon(8,5,.505)]}]));
 assert(!hasCap([drum,{...lamp,minHeight:45}]));
@@ -213,16 +232,65 @@ for(const reverse of [false,true]){
   assert(Math.abs(roofArea-.00022)<1e-8);
   const antenna={id:82,height:15,minHeight:12,rings:[rect(.303,.304,.002)]};
   assert.equal(mesh([house,antenna],1000)[2],12,'do not lower a supporting roof');
-  for(const tag of [{roof:'flat'},{roofShape:'flat'},{'roof:shape':'flat'}]){
+  assert.equal(mesh([{...house,roofShape:'gabled'},antenna],1000)[2],12);
+  const adjacent={...antenna,rings:[rect(.304,.295,.002)]};
+  assert.equal(mesh([house,adjacent],1000)[2],out[2],'a separate building in the same grid cell must not flatten this roof');
+  assert.equal(mesh([house,{...antenna,rings:[rect(.304,.31,.002)]}],1000)[2],12,'contact at the eave still needs support');
+  const pyramid=mesh([{...house,height:32,roofShape:'pyramidal'}],1000);
+  assert.equal(pyramid.length,12*24);
+  for(let i=0;i<4;i++)assert.equal(pyramid[i*24+18],32);
+  // A 32 m block normally receives a service enclosure. An explicit
+  // pitch must win in both windings, including the two vertical gables.
+  for(const [roofShape,roofMaterial,covering,lo,hi] of [
+    ['gabled','slate',1,.10,.32],['hipped','metal',0,.32,.49],
+    ['gabled','roof_tiles',0,.49,.70],['hipped','roof_tiles',1,.70,.95]
+  ]){
+    const marked=mesh([{...house,height:32,roofShape,roofMaterial,covering}],1000);
+    assert.equal(marked.length,14*24);
+    const gabled=roofShape==='gabled';
+    const faces=gabled?4:6;
+    for(let i=0;i<faces*24;i+=8){
+      const tone=-marked[i+6]-5;
+      assert(tone>=lo&&tone<hi);
+      assert.equal(marked[i+6],marked[6]);
+      if(marked[i+2]===32){
+        assert(Math.abs(marked[i+1]-.305)<1e-6);
+        assert.equal(Math.abs(marked[i]-.311)>.01099,gabled,'only gables reach the end walls');
+      }
+    }
+    if(gabled)for(let i=4*24;i<6*24;i+=8)assert(Math.abs(marked[i+6]+3.5)<.51);
+  }
+  for(const tag of [{roof:'flat'},{roofShape:'flat'},{'roof:shape':'flat'},{roof_shape:'flat'},
+    {roofShape:'mansard',roofMaterial:'slate'},{flatFinish:'gravel'}]){
     const marked=mesh([{...house,...tag}],1000);
     assert.equal(marked.length,10*24);
     assert.equal(marked[2],house.height,'explicit roof records take priority');
+  }
+  // A simplified cap still represents the surveyed roof. Keep its exact
+  // finish on both sides of the courtyard without recolouring the walls.
+  const yard=rect(.308,.302,.005);
+  const court={...house,rings:[ring,yard],roofShape:'gabled',covering:.84};
+  const plain=mesh([court],1000);
+  for(const [roofMaterial,low,high] of [['slate',5.10,5.32],['roof_tiles',5.49,5.95]]){
+    const tag={...court,roofMaterial};
+    const marked=mesh([tag],1000);
+    const pitch=mesh([{...tag,rings:[ring]}],1000);
+    assert(marked[6]>low&&marked[6]<high);
+    assert.equal(marked[6],-pitch[6],'same courses on detailed and simplified roofs');
+    assert.equal(marked.length,24*24);
+    for(let i=0;i<marked.length;i++){
+      if(i<8*24&&i%8===6)assert.equal(marked[i],marked[6]);
+      else assert.equal(marked[i],plain[i],'only the cap material changes');
+    }
+    assert.deepEqual(mesh([{...tag,support:true}],1000),mesh([{...court,support:true}],1000));
   }
   const flat=mesh([{...house,roofShape:'flat'}],1000);
   for(const [finish,band] of [['membrane',2],['gravel',3],['metal',4]]){
     const marked=mesh([{...house,roofShape:'flat',flatFinish:finish}],1000);
     for(let i=6;i<48;i+=8)assert.equal(Math.floor(marked[i]),band);
     assert.deepEqual(marked.subarray(48),flat.subarray(48),'wall materials stay independent');
+    const hip=mesh([{...house,roofShape:'hipped',flatFinish:finish}],1000);
+    for(let i=6;i<6*24;i+=8)assert.equal(Math.floor(-hip[i]),finish==='metal'?5:band+4);
   }
   for(const [height,minHeight] of [[32,0],[57,9.6]]){
     const block=mesh([{...house,parcel:true,height,minHeight}],1000);
@@ -316,6 +384,170 @@ const uShape=[[0,0],[24,0],[24,20],[19,20],[19,6],[5,6],[5,20],[0,20]];
 const indented=mesh([{...box,rings:[uShape.map(([x,y])=>[.5+x*.001,.5+y*.001])]}],1000);
 assert.equal(indented[2],box.height,'do not bridge a notch with a roof fan');
 assert.equal(indented.length,22*24);
+for(const roofShape of ['gabled','hipped','pyramidal']){
+  const tagged=mesh([{...box,roofShape,rings:[uShape.map(([x,y])=>[.5+x*.001,.5+y*.001])]}],1000);
+  assert.equal(tagged[2],box.height,'tags cannot bridge a notch');
+}
+// An off-centre court has different wing widths. Preserve the opening,
+// anchor the eaves and place every continuous ridge between its two walls.
+{
+  const outline=[[0,0],[24,0],[24,15],[0,15]],inside=[[4,3],[16,3],[16,11],[4,11]];
+  const position=([x,y])=>[.5+x/1024,.5+y/1024];
+  for(let turn=0;turn<4;turn++)for(let order=0;order<4;order++){
+    const ring=(points,flip)=>flip?points.map(position).reverse():points.map(position);
+    const home={id:24,height:12,roofMaterial:'roof_tiles',roofShape:'hipped',rings:[
+      ring(outline,order&1),ring(inside.slice(turn).concat(inside.slice(0,turn)),order&2)]};
+    const out=mesh([home],1024);
+    assert.equal(out.length,32*24);
+    const ridge=new Set();
+    let area=0;
+    for(let i=0;i<16*24;i+=24){
+      const xy=j=>[(out[i+j]-.5)*1024,(out[i+j+1]-.5)*1024];
+      const [x,y]=xy(0),[u,v]=xy(8),[r,s]=xy(16);
+      const cross=(u-x)*(s-y)-(v-y)*(r-x);
+      assert(cross>0);area+=cross*.5;
+      assert(Math.max(x,u,r)<=4||Math.min(x,u,r)>=16||
+             Math.max(y,v,s)<=3||Math.min(y,v,s)>=11);
+      for(const j of [0,8,16]){
+        assert(out[i+j+7]<0&&out[i+j+7]===out[7]);
+        assert(out[i+j+5]<64);
+        if(out[i+j+2]===12)ridge.add(xy(j).join(','));
+        else assert(Math.abs(out[i+j+2]-10.905)<.00001);
+      }
+    }
+    assert.equal(area,264);
+    assert.deepEqual([...ridge].sort(),['2,1.5','2,13','20,1.5','20,13']);
+    if(!turn&&!order){
+      // A slight deviation in a surveyed wall must not restart the
+      // seams of a zinc sheet along the diagonal of a single slope.
+      const offset=inside.map(([x,y])=>position([x,y+(x===16&&y===3 ? .08 : 0)]));
+      const zinc=mesh([{...home,rings:[home.rings[0],offset],roofMaterial:'metal'}],1024);
+      assert.equal(zinc.length,out.length);
+      for(let i=0;i<16*24;i+=48){
+        assert.deepEqual(zinc.slice(i+3,i+5),zinc.slice(i+27,i+29));
+        assert.equal(zinc[i+21],zinc[i+45]);
+        assert(zinc[i+21]>0&&zinc[i+21]<64);
+      }
+    }
+    if(!turn&&!order)for(const offset of [-.5,.5-24/1024]){
+      const rings=home.rings.map(r=>r.map(([x,y])=>[x+offset,y]));
+      const edge=mesh([{...home,rings}],1024);
+      assert.equal(edge.length,24*24,'no inferred ridge on either tile boundary');
+      assert.equal(edge[2],home.height);
+      assert(edge[6]>5.49&&edge[6]<5.95);
+    }
+    const flat=mesh([{...home,roofShape:'flat'}],1024);
+    assert.equal(flat.length,24*24);
+    assert.equal(flat[6],-out[6]);
+    assert.equal(mesh([home,{minHeight:12,height:15,rings:[rect(.501,.501,.001)]}],1024)[2],12);
+  }
+}
+// Row buildings may have several wings. The inner and outer walls
+// both stop at the eaves; the shared ridge must not seal the courtyard.
+{
+  const court=rect(.5,.5,40/1024),yard=rect(.5+10/1024,.5+10/1024,20/1024);
+  const next={id:1002,height:14,roofShape:'flat',rings:[rect(.5+40/1024,.5,40/1024)]};
+  for(let direction=0;direction<4;direction++){
+    const home={id:1001,height:15,roofMaterial:'roof_tiles',rings:[
+      direction&1?court.slice().reverse():court,direction&2?yard.slice().reverse():yard]};
+    const out=mesh([home,next],1024);
+    assert.equal(out.length,42*24);
+    const anchor=out[7],ridges=new Set();
+    assert(anchor<0);
+    let area=0;
+    for(let i=0;i<16*24;i+=24){
+      const xy=j=>[(out[i+j]-.5)*1024,(out[i+j+1]-.5)*1024,out[i+j+2]];
+      const [x,y,z]=xy(0),[u,v,h]=xy(8),[r,s,t]=xy(16);
+      const cross=(u-x)*(s-y)-(v-y)*(r-x);
+      assert(cross>0);area+=cross*.5;
+      const nx=(v-y)*(t-z)-(h-z)*(s-y),ny=(h-z)*(r-x)-(u-x)*(t-z);
+      const len=Math.hypot(nx,ny,cross);
+      assert(Math.abs(out[i+3]-nx/len)<1e-5&&Math.abs(out[i+4]-ny/len)<1e-5);
+      assert(out[i+6]<=-5.50&&out[i+6]>-5.95);
+      for(const j of [0,8,16]){
+        const [a,b,height]=xy(j);
+        assert.equal(out[i+j+7],anchor);
+        if(height===15)ridges.add([a,b].join(','));
+        else assert(Math.abs(height-11.35)<.00001);
+      }
+      assert(Math.max(x,u,r)<=10||Math.min(x,u,r)>=30||
+             Math.max(y,v,s)<=10||Math.min(y,v,s)>=30,'no triangle crosses the yard');
+      if(out[i+5]<64)assert.equal(t,15,'last vertex carries ridge elevation');
+    }
+    assert.equal(area,1200);
+    assert.deepEqual([...ridges].sort(),['35,35','35,5','5,35','5,5']);
+    for(let i=16*24;i<32*24;i+=8)if(out[i+2]>0){
+      assert.equal(out[i+7],anchor);
+      assert(Math.abs(out[i+2]-11.35)<.00001);
+    }
+    for(const override of [{roofShape:'flat'},{flatFinish:'membrane'},{flatFinish:'gravel'}]){
+      const flat=mesh([{...home,...override},next],1024);
+      assert.equal(flat.length,34*24);
+      assert(flat[5]<0&&flat[2]===home.height);
+    }
+    const raised={minHeight:15,height:18,rings:[rect(.505,.505,.002)]};
+    assert.equal(mesh([home,next,raised],1024)[2],home.height,'preserve the support of an upper part');
+  }
+  // With only six free triangles the roof alone would displace a
+  // distant building. The two hidden party faces pay for the difference.
+  const row={height:15,id:1001,rings:[court,yard]};
+  const caps=[.481,.49].map(x=>({minHeight:4,height:6,rings:[rect(x,.5,.005).slice(0,3)]}));
+  const all=[row,next,...caps,...Array.from({length:6549},(_,i)=>({height:5,id:i,
+    parcel:true,roofShape:'flat',rings:[rect(.001+(i%90)*.005,.001+.005*Math.floor(i/90),.004)]}))];
+  const visible=[];
+  const busy=mesh(all,1024,{x:.51,y:.51},1024,visible);
+  assert.equal(visible.length,6550);
+  assert(visible.includes(row)&&visible.includes(next));
+  assert.equal(busy.length,65536*24);
+  assert(busy.every(Number.isFinite));
+  let seam=0;
+  for(let i=0;i<busy.length;i+=24)if(busy[i+6]===-3.5&&busy[i]===.5+40/1024){
+    seam++;
+    assert(Math.min(busy[i+2],busy[i+18])>11);
+    assert.equal(Math.max(busy[i+2],busy[i+18]),14);
+    assert(busy[i+7]<0&&busy[i+23]<0&&busy[i+7]!==busy[i+23]);
+  }
+  assert.equal(seam,2,'a single blind wall joins both roof anchors');
+  // The courtyard stays in the foreground as both elevated details
+  // cross the 220 m priority threshold. Match the roof surface itself.
+  const seen=[];
+  const shifted=mesh(all,1024,{x:.712,y:.51},1024,seen);
+  assert(seen.includes(row)&&seen.includes(next)&&shifted.length<=65536*24);
+  function slopes(data){
+    const xyz=[];
+    for(let i=0;i<data.length;i+=8)
+      if(data[i+6]<=-5.50&&data[i+6]>-5.95)xyz.push(data[i],data[i+1],data[i+2]);
+    return xyz;
+  }
+  assert.equal(slopes(busy).length,16*9);
+  assert.deepEqual(slopes(shifted),slopes(busy),'distant trim must not move the eaves');
+  // Twelve triangles remain. The five-sided neighbour costs thirteen:
+  // its footprint still identifies the row even though its walls are culled.
+  const east=.5+40/1024;
+  const neighbour={...next,rings:[[[east,.5],[east,.5+40/1024],[.57,.5+40/1024],
+    [.58,.52],[.57,.5]]]};
+  const nearby=Array.from({length:6550},(_,i)=>({height:5,id:i,
+    parcel:true,roofShape:'flat',rings:[rect(.23+(i%90)*.002,.405+.002*Math.floor(i/90),.0018)]}));
+  const kept=[];
+  const front=mesh([row,neighbour,...nearby],1024,{x:.32,y:.5},1024,kept);
+  assert(kept.includes(row)&&!kept.includes(neighbour));
+  assert.equal(front.length,(65500+32)*24,'ridge survives when adjacent building is culled');
+  // A low but broad canopy still outranks a small distant building.
+  // Leave 16 triangles for the canopy (12) or the building (10).
+  const canopy={minHeight:4,height:6,rings:[rect(.7,.5,150/1024)]};
+  const filler=[...nearby,...nearby.slice(0,2).map((b,i)=>({...b,rings:[rect(.31,.5+.01*i,.005)]}))];
+  const packed=mesh([...filler,canopy,{height:5,rings:[rect(.6,.5,.005)]}],1024,{x:.32,y:.5});
+  assert.equal(packed.length,(65520+12)*24,'preserve broad elevated surfaces');
+}
+// Fill all 2304 detail triangles with possible hips. The smaller tagged
+// house goes last in the input, but must take precedence over inference.
+{
+  const blocks=Array.from({length:576},(_,i)=>({...box,id:i+1,height:12,
+    rings:[rect(.01+.04*(i%24),.01+.04*Math.floor(i/24),.024)]}));
+  const out=mesh([...blocks,{...box,height:12,roofShape:'gabled',rings:[rect(.97,.97,.008)]}],1000);
+  assert.equal(out.length,(577*10+2304)*24);
+  assert(out[out.length-14*24+6]<-5,'recorded roof survives the detail limit');
+}
 const busy=Array(6800).fill(box).concat(small);
 const dense=mesh(busy,1500,{x:.01,y:.01});
 const visible=[];

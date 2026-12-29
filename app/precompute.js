@@ -38,7 +38,7 @@ function precomputeScene(zones,state){
         ${Hive.wall}
         ${Hive.cliff}
         ${Hive.crest}
-        const Hive={cells,sites,slope,perimeter,span,centralRims,lift,wall,cliff,crest,offset};
+        const Hive={cells,sites,slope,perimeter,span,centralRims,lift,wall,cliff,crest,offset,lakes:data.lakes};
         ${shellProfile}
         ${shellShape}
         ${beltRims}
@@ -51,11 +51,10 @@ function precomputeScene(zones,state){
         const regions=basinLevels(data.zones,span,data.regionSize,true);
         const shells=shellMesh(cells),cavern=cavernMesh();
         const buffers=[regions.buffer,shells.data.buffer,shells.indices.buffer,shells.elevation.buffer,shells.bounds.buffer,
-                       cavern.vertices.buffer,cavern.indices.buffer,cavern.glass.buffer];
+                       shells.colony.buffer,cavern.vertices.buffer,cavern.indices.buffer,cavern.glass.buffer];
         for(const batch of shells.batches){
           batch.owner=batch.cell.id;
           delete batch.cell;
-          buffers.push(batch.coarse.buffer);
         }
         self.postMessage({shells,cavern,regions},buffers);
       };`;
@@ -65,7 +64,7 @@ function precomputeScene(zones,state){
     worker.onerror=event=>{event.preventDefault();finish()};
     worker.onmessageerror=()=>finish();
     timer=setTimeout(()=>finish(),6000);
-    worker.postMessage({cells:Hive.cells,sites:Hive.sites,slope:Hive.slope,perimeter:Hive.perimeter,
+    worker.postMessage({cells:Hive.cells,sites:Hive.sites,lakes:Hive.lakes,slope:Hive.slope,perimeter:Hive.perimeter,
                         span:Hive.span,centralRims:Hive.centralRims,zones,regionSize});
   }catch{finish()}
   return state;

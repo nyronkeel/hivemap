@@ -128,7 +128,8 @@ function decodeCity(bytes,z,x,y){
   ]);
   const flatFinishes=new Map([
     ['bitumen','membrane'],['asphalt','membrane'],['tar_paper','membrane'],
-    ['gravel','gravel'],['metal','metal'],['zinc','metal'],['steel','metal']
+    ['membrane','membrane'],['gravel','gravel'],['metal','metal'],['zinc','metal'],
+    ['steel','metal'],['copper','metal'],['metal_sheet','metal'],['tin','metal']
   ]);
   // Keep the worker independent of the current UI language. A street may
   // be searched by its original or any of its localized spellings.
@@ -145,6 +146,7 @@ function decodeCity(bytes,z,x,y){
     'ref','housenumber','brunnel','service','indoor','ramp','oneway','rank',
     'render_height','render_min_height','hide_3d','colour','width_m','source','version','license']);
   const clean=v=>String(v??'').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,120).trim();
+  const roofTag=(raw,alias)=>(typeof raw==='string'&&clean(raw)||typeof alias==='string'&&clean(alias)||'').toLowerCase();
   const yes=v=>v===true||v===1||v==='true'||v==='yes'||v==='1';
   function midpoint(path){
     let total=0;
@@ -205,10 +207,15 @@ function decodeCity(bytes,z,x,y){
       const color=clean(props.colour);
       const hidden=yes(props.hide_3d);
       if(hidden&&(height<30||minHeight>0))return;
+      // Some providers flatten OSM keys. Keep the actual values even when
+      // the mesh has no safe representation for this particular outline.
+      const roofShape=roofTag(props['roof:shape'],props.roof_shape);
+      const roofMaterial=roofTag(props['roof:material'],props.roof_material);
+      const finish=roofMaterial&&flatFinishes.get(roofMaterial);
       polygons(paths,(rings,area)=>{
         const building={id,rings,height,minHeight,color};
-        if((props['roof:shape']||props.roof_shape)==='flat')building.roofShape='flat';
-        const finish=flatFinishes.get(props['roof:material']||props.roof_material);
+        if(roofShape)building.roofShape=roofShape;
+        if(roofMaterial)building.roofMaterial=roofMaterial;
         if(finish)building.flatFinish=finish;
         if(out.survey&&top===0&&!minHeight){
           // A measured outline need not have a measured roof. Estimate a

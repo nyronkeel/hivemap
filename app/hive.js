@@ -278,6 +278,26 @@ const Hive=(()=>{
     const recess=Math.min(1.7,Math.max(0,8.65-wall(i,5)));
     return [foot,Math.max(foot+.29,lip-.74*recess)];
   }
+  // The cut in the rock, its floor and the glass above it use one transform.
+  // Keep the sparse row addresses used by the shelf builder.
+  const lakes=[],spacing=23*Math.sqrt(.75);
+  for(let j=-5;j<=5;j++)for(let i=-6;i<=6;i++){
+    const x=23*(i+.5*j),y=spacing*j;
+    if((!i&&!j)||Math.hypot(x,y)>101)continue;
+    const a=2*i+j,b=j;
+    const u=a*.19151+b*.83453,w=b*.51759+a*.73152;
+    const f=u-Math.floor(u),g=w-Math.floor(w);
+    lakes[13*(j+5)+i+6]={x,y,level:0,angle:Math.PI/3*(Math.floor(6*f)+.5)+.16*(g-.5),
+      mirror:g>.5?-1:1,scale:1.07+.045*f,shoulder:.8*(g-.5)};
+  }
+  const lakeGLSL=`
+    const vec2 spacing=vec2(23.,39.8371686);
+    float shelfHorizon(float r){return smoothstep(41.,93.,r);}
+    vec2 lakeOffset(vec2 p){
+      vec2 a=mod(p+.5*spacing,spacing)-.5*spacing;
+      vec2 b=mod(p,spacing)-.5*spacing;
+      return dot(a,a)<dot(b,b)?a:b;
+    }`;
   // Shared pinhole camera. R is the screen radius of the central map, r
   // the radius of a whole cell. The render buffer can change resolution
   // while CSS coordinates, focal length and the world target stay fixed.
@@ -329,6 +349,6 @@ const Hive=(()=>{
   const storm={x:.625,y:.705,radius:.155,turns:13};
   return {cells,span,sites,nearest,offset,slope,lift,crest,firstRadius,secondRadius,centralRims,chartRadius,
     unbend,perimeter,wall,cliff,passage,storm,ringBlend,
-    lens,lensGLSL,frustum};
+    lakes,lakeGLSL,lens,lensGLSL,frustum};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=Hive;

@@ -200,7 +200,7 @@ async function check(browser,mode){
           gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)>16;
         const passes=[],restore=[];
         for(const m of mapEngines.get(gl).materials.values()){
-          if(!['march','center','rim','detail','resolve'].includes(m.name))continue;
+          if(!['march','center','earth','detail','resolve'].includes(m.name))continue;
           const before=m.onBeforeRender;
           restore.push(()=>{m.onBeforeRender=before});
           m.onBeforeRender=function(...args){passes.push(m.name);return before.apply(this,args)};
@@ -208,7 +208,7 @@ async function check(browser,mode){
         try{render()}finally{for(const reset of restore)reset()}
         return {shared,passes};
       });
-      if(sector.shared)assert.deepEqual(sector.passes,['march','center','rim','resolve']);
+      if(sector.shared)assert.deepEqual(sector.passes,['march','center','earth','resolve']);
       else assert.deepEqual(sector.passes.filter(name=>name!=='resolve'),['detail']);
       await page.evaluate(()=>{
         const [tx,ty]=Carto.xy(45.844,6.89);

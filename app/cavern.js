@@ -32,37 +32,25 @@ function cavernMesh(contours=false){
   }
   // Every neighbouring lake has a fixed floor and a rock lip. The same
   // contour describes the CPU shore and the height field on the GPU mesh.
-  const valleys=[],spacing=23*Math.sqrt(.75);
-  if(contours!==true)for(let j=-5;j<=5;j++)for(let i=-6;i<=6;i++){
-    const x=23*(i+.5*j),y=spacing*j;
-    if((!i&&!j)||Math.hypot(x,y)>101)continue;
-    const a=2*i+j,b=j;
-    const u=a*.19151+b*.83453,w=b*.51759+a*.73152;
-    const f=u-Math.floor(u),g=w-Math.floor(w);
-    const lake={x,y,level:2.60-.62*f,angle:Math.PI/3*(Math.floor(6*f)+.5)+.16*(g-.5),
-      mirror:g>.5?-1:1,scale:1.07+.045*f,shoulder:.8*(g-.5)};
-    valleys[13*(j+5)+i+6]=lake;
-  }
+  const valleys=Hive.lakes,spacing=23*Math.sqrt(.75);
   function bankWidth(lake,foot,lip){
     return Math.max(1.24,lip+lake.shoulder-foot);
   }
-  // The radial grid crosses the bank obliquely. Span the half-width of
-  // the ice seam on both sides so a triangle cannot pinch its corners.
-  const support=contours?null:feet.map((r,i)=>
-    .18+Math.max(r,feet[(i+n-2)%n],feet[(i+2)%n]));
   function shore(lake,x,y){
     // Rotate, then reflect. Interpolate across the closing ray as well.
     const a=Math.atan2(y,x)+lake.angle;
     const u=(lake.mirror<0?Math.PI-a:a)*(n/(2*Math.PI));
     const k=Math.floor(u),i=(k+n)%n,j=(i+1)%n,t=u-k;
-    const foot=support[i]+t*(support[j]-support[i]);
+    // Reserve half the ice seam along this bearing. Widening the foot
+    // with adjacent maxima fills narrow inlets at the shared water level.
+    const foot=feet[i]+t*(feet[j]-feet[i])+.075;
     const lip=lips[i]+t*(lips[j]-lips[i]);
     return (Math.hypot(x,y)*lake.scale-foot)/bankWidth(lake,foot,lip);
   }
   if(contours==='valleys'){
-    for(const lake of valleys)if(lake){
+    return valleys.filter(Boolean).map(lake=>{
       const step=Math.hypot(lake.x,lake.y)<24?2:4;
-      const bank=lake.bank=new Float32Array(n/step*4);
+      const bank=new Float32Array(n/step*4);
       for(let i=0;i<n;i+=step){
         const a=i*2*Math.PI/n;
         const b=(lake.mirror<0?Math.PI-a:a)-lake.angle;
@@ -71,8 +59,8 @@ function cavernMesh(contours=false){
         bank[k]=foot*x;bank[k+1]=foot*y;
         bank[k+2]=width*x;bank[k+3]=width*y;
       }
-    }
-    return valleys.filter(Boolean);
+      return {...lake,bank};
+    });
   }
   // Canvas only needs alternate bearings and the main cross-section
   // rows through the shoulder. Sample the same relief without allocating
@@ -81,7 +69,7 @@ function cavernMesh(contours=false){
   const vertices=contours?null:new Float32Array(n*(layers+1)*stride);
   // The first coordinate describes progress from the foot to the shoulder.
   // Beyond 1 it measures the distance along the shelf. The second is the
-  // fraction of the climb. Both are monotone, even in the decimated mesh.
+  // fraction of the climb. Both are monotone.
   const profile=[[0,0],[.12,.04],[.16,.107],[.194,.194],[.30,.286],[.33,.382],
     [.36,.481],[.51,.572],[.55,.664],[.59,.749],[.75,.824],[.81,.892],
     [1,.945],[1.16,.981],[1.41,.997],[1.83,1],[3.2,1],[5.9,1],[9.1,1],
@@ -115,7 +103,7 @@ function cavernMesh(contours=false){
       const strata=rock(u,across);
       const top=4.24+.062*mass+.032*strata+.012*rock(1.65*u,1.7*across);
       let h=base+(top-base)*climb;
-      // Carve the actual shelf, including the coarse mesh. A ray grazing
+      // Carve the shelf in fixed world coordinates. A ray grazing
       // the front bank must hit rock before it can see the submerged hive.
       if(!contours&&radius>11.5){
         const row=Math.floor(Y/spacing),col=Math.round(X/23-.5*row);
@@ -171,33 +159,29 @@ function cavernMesh(contours=false){
     }
     vertices[offset+7]=1/(1+.32*cover);
   }
-  // A common pair of index buffers, tiled into 4 rings of 16 sectors.
-  // Each sector includes its final row and column for bounds at both LODs.
+  // One fixed grid divided into 4 rings of 16 sectors. A switch of
+  // diagonals would move the coastline and the texture lookup with it.
   const tile=28,bounds=new Float32Array((n/tile)*(layers/tile)*6);
-  const full=n*layers*6,indices=new Uint16Array(full+full/4);
+  const full=n*layers*6,indices=new Uint16Array(full);
   let offset=0,bound=0;
-  for(const step of [1,2])for(let y=0;y<layers;y+=tile)for(let x=0;x<n;x+=tile){
-    if(step===1){
-      let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
-      let low=Infinity,high=-Infinity;
-      for(let j=y;j<=y+tile;j++)for(let i=x;i<=x+tile;i++){
-        const k=(n*j+i%n)*stride,X=vertices[k],Y=vertices[k+1],Z=vertices[k+2];
-        left=Math.min(left,X);right=Math.max(right,X);
-        top=Math.min(top,Y);bottom=Math.max(bottom,Y);
-        low=Math.min(low,Z);high=Math.max(high,Z);
-      }
-      bounds.set([(left+right)/2,(top+bottom)/2,(right-left)/2,(bottom-top)/2,low,high],bound);
-      bound+=6;
+  for(let y=0;y<layers;y+=tile)for(let x=0;x<n;x+=tile){
+    let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+    let low=Infinity,high=-Infinity;
+    for(let j=y;j<=y+tile;j++)for(let i=x;i<=x+tile;i++){
+      const k=(n*j+i%n)*stride,X=vertices[k],Y=vertices[k+1],Z=vertices[k+2];
+      left=Math.min(left,X);right=Math.max(right,X);
+      top=Math.min(top,Y);bottom=Math.max(bottom,Y);
+      low=Math.min(low,Z);high=Math.max(high,Z);
     }
-    for(let j=y;j<y+tile;j+=step)for(let i=x;i<x+tile;i+=step){
-      const a=j*n+i,b=j*n+(i+step)%n,c=a+step*n,d=b+step*n;
+    bounds.set([(left+right)/2,(top+bottom)/2,(right-left)/2,(bottom-top)/2,low,high],bound);
+    bound+=6;
+    for(let j=y;j<y+tile;j++)for(let i=x;i<x+tile;i++){
+      const a=j*n+i,b=j*n+(i+1)%n,c=a+n,d=b+n;
       indices[offset++]=a;indices[offset++]=c;indices[offset++]=b;
       indices[offset++]=b;indices[offset++]=c;indices[offset++]=d;
     }
   }
-  // One reusable impostor for all distant openings. Bake the same glass
-  // normals, shared walls and inner shelves as the detailed geometry.
-  // No lights or colours are baked; reflections follow the eye on flight.
+  // Shared mask for ice contacts, shadows and nested shelves under glass.
   const width=384,scale=width/(2*Hive.span),mid=(width-1)/2;
   const glass=new Uint8Array(width*width*4);
   function imprint(path,channel,half){
@@ -283,6 +267,7 @@ function createCavern(gl,main,preparedScene,shaders){
     uniform vec2 size;
     out vec3 position,normal;
     out vec3 band;
+    flat out float wallAxis;
     void main(){
       vec2 q=mat2(eye.x,eye.y,-eye.y,eye.x)*p.xy;
       // The same fixed crest occludes the basin and terminates the water
@@ -291,26 +276,28 @@ function createCavern(gl,main,preparedScene,shaders){
       vec2 px=frame.xy+frame.z*vec2(q.x,q.y*eye.z-p.z*eye.w);
       gl_Position=hiveClip(px,depth,size,frame.z);
       position=p;normal=norm;
+      wallAxis=p.x<0.?-1.:1.;
       band=vec3(floor(slope.x),slope.y,2.*fract(slope.x));
     }`);
   shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
     ${Hive.lensGLSL}
-    ${cellDayGLSL}
-    ${glacierMaterialGLSL}
+    ${basinBedGLSL()}
     uniform vec4 homes[${skyCount}];
     uniform highp usampler3D levels;
     uniform sampler2D iceMap,stone,alpine,colony,colonyCaps;
-    uniform highp sampler3D waves;
-    uniform vec2 membrane;
+    ${Hive.lakeGLSL}
     uniform vec4 frame,eye;
-    uniform vec4 tide,swell;
+    uniform vec2 tide;
     uniform vec3 cameraCell;
     uniform vec2 size;
-    uniform vec3 optics;
+    uniform vec4 optics;
+    uniform float clouds;
+    ${basinFloorGLSL()}
     ${caveMistGLSL}
     in vec3 position,normal;
     in vec3 band;
+    flat in float wallAxis;
     out vec4 color;
     // Two steep sets of joints and a shallow bedding plane. The absolute
     // folds break their strike into uneven facets. Use world coordinates so
@@ -338,121 +325,48 @@ function createCavern(gl,main,preparedScene,shaders){
       float weight=1.-smoothstep(.037,.20,footprint);
       return vec2(.185*relief-.013*split,contrast)*weight;
     }
-    vec4 farColony(float grain,float snow,float pixelSize,inout float waterline){
+    vec4 farColony(float grain,float snow){
       // These are perspective-correct coordinates of the triangles that
       // write the depth buffer. Never slide a second chart over the bank.
       vec2 P=position.xy;
-      const vec2 spacing=vec2(23.,39.8371686);
-      vec2 a=mod(P+.5*spacing,spacing)-.5*spacing;
-      vec2 b=mod(P,spacing)-.5*spacing;
-      vec2 cell=dot(a,a)<dot(b,b)?a:b;
+      vec2 cell=lakeOffset(P);
       vec2 id=P-cell;
       if(dot(id,id)<1.)return vec4(0.);
       vec2 index=round(id/spacing*2.);
       vec2 f=fract(index*vec2(.19151,.51759)+index.yx*vec2(.83453,.73152));
-      float bed=2.60-.62*f.x;
-      waterline=bed+tide.z;
-      float rise=position.z-bed;
-      float detail=1.-smoothstep(24.,46.,length(id));
+      float rise=position.z;
       if(rise>=1.52)return vec4(0.);
       float ang=1.04719755*(floor(6.*f.x)+.5)+.16*(f.y-.5);
       vec2 axis=vec2(cos(ang),sin(ang));
-      mat2 turn=mat2(axis,-axis.y,axis.x);
-      vec2 mirror=vec2(f.y>.5?-1.:1.,1.);
-      float scale=(1.07+.045*f.x)/(2.*${Hive.span});
-      vec2 uv=.5+mirror*(turn*cell)*scale;
-      float lod=log2(max(.00001,pixelSize*scale));
+      float scale=1.07+.045*f.x;
+      mat2 toChart=mat2(f.y>.5?-scale:scale,0.,0.,scale)*mat2(axis,-axis.y,axis.x);
+      vec2 site=toChart*cell;
+      vec2 uv=coord(site);
+      float pixels=frame.z*gl_FragCoord.w/scale;
+      float chartPixels=chartRadius*gl_FragCoord.w/scale;
+      float density=max(1.,pixels*eye.z);
       // A coarse triangle can bridge a narrow inlet. Recover the actual
       // footprint from the baked glass normals and the ice wall itself.
-      // Outside the cells the reserved normal code is (0,0).
+      // Keep that mask out of the material, including during a resize.
+      float r=length(site);
       vec4 cap=vec4(0.);
-      float level=0.;
-      if(detail>0.||rise>.005){
-        level=max(.0,log2(float(textureSize(colonyCaps,0).x))+lod-.48);
+      if(rise>.005||r<1.006){
+        // A bank is a physical contact, so classify it at native resolution.
+        // Only the two inner rings need a filtered distant footprint.
+        float level=0.;
+        if(r<1.006)level=max(.0,log2(float(textureSize(colonyCaps,0).x)/(2.*span*max(1.,chartPixels*eye.z)))-.48);
         cap=textureLod(colonyCaps,uv,level);
         float inside=max(cap.b,smoothstep(.03,.24,max(cap.r,cap.g)));
         rise*=1.-inside*(1.-smoothstep(.90,1.52,rise));
       }
       float coast=1.-smoothstep(.005,.16,rise);
-      float depth=tide.z-max(0.,rise);
-      if(coast==0.&&depth<=0.)return vec4(0.);
-      float mip=max(.0,log2(float(textureSize(colony,0).x))+lod-.48);
-      // The overview already carries terrain elevation in alpha. Preserve
-      // the islands under glass and let the blue belts show through.
-      vec4 chart=textureLod(colony,uv,mip);
-      float land=smoothstep(128.,134.,255.*chart.a);
-      vec3 sea=chart.rgb*vec3(.92,.97,1.)+vec3(.012,.076,.12)*(1.-land);
-      vec3 view=normalize(cameraCell-position);
-      // The colony texture and light map share the same mirrored local
-      // coordinates. Reuse emitters, never build another terrain mesh.
-      vec2 site=(uv-.5)*(2.*${Hive.span});
-      int zone=int(textureLod(levels,vec3(uv,.5),0.).r);
-      if(zone==0&&length(site)<.52)zone=length(site)<.275?2:1;
-      int k=zone*4;
-      vec4 primary=lamps[k],second=lamps[k+1];
-      vec3 up=vec3(0.,0.,1.);
-      vec2 weights=sunWeights(site,primary,second,homes[zone].xyw);
-      vec3 beam=emitterDirection(primary,site),other=emitterDirection(second,site);
-      if(detail>0.&&coast>0.){
-        // The mineral edge, ice and glass share one footprint. Only the
-        // lighting changes with the viewer, never the material coordinates.
-        vec2 n=2.*cap.rg-1.;
-        vec2 sun=weights.x*beam.xy+weights.y*other.xy;
-        float lit=clamp(.65-dot(n,sun)*.43+.46*(grain+snow-1.),.12,1.);
-        vec3 ice=mix(vec3(.08,.31,.46),vec3(.82,.94,1.),lit);
-        float shade=weights.x*textureLod(colonyCaps,uv+.011*beam.xy,level).b;
-        if(weights.y>0.)shade+=weights.y*textureLod(colonyCaps,uv+.011*other.xy,level).b;
-        sea*=1.-.52*shade*detail*localStrength;
-        sea+=vec3(.36,.63,.77)*(.67*glacierFringe(cap.a,grain,snow-.5)*detail);
-        sea=mix(sea,ice,glacierFringe(cap.b,grain,snow-.5)*detail);
-        if(membrane.x>0.){
-          vec2 slope=n*(1.31+.25*dot(n,n))*membrane.y;
-          vec3 N=normalize(vec3(slope,sqrt(max(.012,1.-dot(slope,slope)))));
-          vec3 V=vec3(mirror*(turn*view.xy),view.z);
-          float grazing=1.-clamp(dot(N,V),0.,1.);
-          vec3 reflection=reflect(-V,N);
-          // A curved cap sees dark rock below the rim and sky above
-          // it. The bright arc follows the eye even over a still lake.
-          float arc=1.-smoothstep(.0,.23+.24*pixelSize,abs(reflection.z-.27));
-          vec3 sky=mix(vec3(.035,.13,.21),vec3(.39,.71,.94),
-                       smoothstep(-.21,.36,reflection.z));
-          float film=.19+.58*grazing*grazing+.34*arc;
-          film*=membrane.x*detail*(1.-smoothstep(.78,1.28,dot(n,n)));
-          sea=mix(sea,mix(sky,vec3(.79,.94,1.),arc),min(.9,film));
-        }
-      }
-      if(depth>0.){
-        // Intersect the actual view ray with the local water plane. Let
-        // the submerged chart stay fixed while the reflected sky moves.
-        float path=depth/max(.001,view.z);
-        float cover=smoothstep(.0,.10,depth);
-        float rim=1.-smoothstep(.0,.30,depth);
-        vec3 blue=mix(vec3(.014,.23,.34),vec3(.08,.51,.60),rim);
-        sea=mix(blue,sea,mix(1.,coast,cover)*exp2(-min(path,4.)*vec3(.56,.28,.16)));
-        if(detail>0.){
-          vec2 water=P+view.xy*path;
-          // One sample from the main ocean's wind volume. Fade the
-          // shorter waves first when viewed at a grazing angle.
-          vec3 wind=textureLod(waves,vec3(water*vec2(.24,.39),swell.x*.014),1.).rgb;
-          vec2 ripple=(wind.gb-.5)*(1.-smoothstep(vec2(.08,.04),vec2(.43,.23),vec2(pixelSize)));
-          vec3 wave=normalize(vec3(ripple*(.48*swell.y),1.));
-          vec3 ray=reflect(-view,wave);
-          float graze=1.-clamp(dot(view,wave),0.,1.);
-          vec3 reflected=vec3(mirror*(turn*ray.xy),ray.z);
-          vec2 shine=max(vec2(0.),vec2(dot(reflected,beam),dot(reflected,other)));
-          float light=.04+.54*graze*graze+.72*dot(weights,pow(shine,vec2(32.)))*swell.z;
-          float spray=rim*swell.w*swell.y*smoothstep(.28,.76,wind.g);
-          float edge=smoothstep(5.5,8.2,length(water-id));
-          float floe=edge*tide.w*smoothstep(.94,1.10,wind.r+.34*wind.b+.22*tide.w);
-          sea=mix(sea,vec3(.73,.92,1.),min(.92,light+spray+floe)*detail*cover*tide.y);
-        }
-        coast=max(coast,cover);
-      }
-      if(localStrength>0.){
-        vec2 flux=localFlux(site,up,homes[zone].xyw,primary,second,lamps[k+2],lamps[k+3],vec2(1.));
-        sea=mix(sea,lightLand(sea,flux),coast*(1.-.28*cap.b));
-      }
-      return vec4(sea*(.76+.24*band.y),coast);
+      if(coast==0.)return vec4(0.);
+      float mip=max(.0,log2(float(textureSize(colony,0).x)/(2.*span*density))-.27);
+      vec3 rgb=textureLod(colony,uv,mip).rgb;
+      // The central chart has two smaller rings, outside the basin mesh.
+      if(r<1.006)rgb+=vec3(.36,.63,.77)*(.67*glacierFringe(cap.a,grain,snow-.5));
+      rgb=basinFloor(stone,rgb,site,uv,r,density,pixels,chartPixels,toChart,clouds,optics.z,true);
+      return vec4(rgb*(.76+.24*band.y),coast);
     }
     void main(){
       vec3 N=normalize(normal);
@@ -466,10 +380,13 @@ function createCavern(gl,main,preparedScene,shaders){
       // Quartz bands and abrasion tracks run along the same axis as the
       // large, glacially rounded granite slabs in the vertex field.
       vec2 shelf=mat2(.71,-.54,.35,1.14)*P+vec2(.21,-.28)*z;
-      float cap=texture(stone,shelf*.046).r;
-      float drift=texture(iceMap,abs(fract(shelf*.061+.009*cap)*2.-1.)).r;
+      // Choose the geological fields at one physical scale (~24 samples
+      // per cell radius). An adaptive buffer resize must not remap the
+      // snow line, the waterline or the channels feeding the glaciers.
+      float cap=textureLod(stone,shelf*.046,0.).r;
+      float drift=textureLod(iceMap,abs(fract(shelf*.061+.009*cap)*2.-1.),3.).r;
       vec2 scar=mat2(.055,-.032,.024,.062)*shelf;
-      float seamRock=texture(alpine,scar+.032*cap).r;
+      float seamRock=textureLod(alpine,scar+.032*cap,1.5).r;
       float bedrock=texture(alpine,mat2(.081,.109,-.13,.094)*P+.019*drift+.047*z).r;
       float mineral=mix(seamRock,bedrock,smoothstep(.15,.83,cap));
       vec3 skyLight=caveMist(stone,P,optics.z,optics.y);
@@ -478,7 +395,7 @@ function createCavern(gl,main,preparedScene,shaders){
       // The final loss of terrain contrast is independent of fog density.
       float haze=(.10*smoothstep(9.,24.,range)+.28*smoothstep(19.,43.,range)+
                   .36*smoothstep(31.,72.,range))*clamp(optics.y,0.,1.35);
-      float horizon=smoothstep(41.,93.,range);
+      float horizon=shelfHorizon(r);
       float veil=mix(haze,1.,horizon);
       if(r>95.){
         color=vec4(skyLight*optics.x,frame.w);
@@ -488,10 +405,8 @@ function createCavern(gl,main,preparedScene,shaders){
       // Interpolate the actual rock position. The ray is independent
       // of framebuffer orientation, multisampling and resolution changes.
       vec3 dx=dFdx(position),dy=dFdy(position);
-      float pixelSize=max(length(dx.xy),length(dy.xy));
-      float waterline=tide.x;
       if(r>11.4&&z<4.08){
-        colonyColor=farColony(cap,drift,pixelSize,waterline);
+        colonyColor=farColony(cap,drift);
         if(colonyColor.a>=1.){
           color=vec4(mix(colonyColor.rgb,skyLight,veil)*optics.x,frame.w);return;
         }
@@ -503,14 +418,17 @@ function createCavern(gl,main,preparedScene,shaders){
       // on the lip blends the two projections without a visible join.
       float face=mineral;
       if(band.x<56.){
-        float u=atan(P.y,P.x)*1.27323954;
+        // Keep atan's cut on the far side of the entire triangle, including
+        // helper pixels used for texture derivatives. A full turn is eight
+        // units and all wall maps repeat over that interval.
+        float u=atan(P.y*wallAxis,P.x*wallAxis)*1.27323954+2.*(1.-wallAxis);
         vec2 plane=vec2(u*6.25,z+.44*r);
-        mass=texture(stone,plane*.04).r;
+        mass=textureLod(stone,plane*.04,0.).r;
         // Separate the joint, block and grain directions. Along the wall
         // plane.x turns through 50, so each map closes at the angle seam.
-        cliff=texture(stone,mat2(.14,.08,-.075,.15)*plane).r;
+        cliff=textureLod(stone,mat2(.14,.08,-.075,.15)*plane,1.75).r;
         grit=texture(stone,mat2(.40,-.22,.21,.41)*plane).r;
-        block=texture(stone,mat2(.08,-.02,.022,.088)*plane+.009*mass).r;
+        block=textureLod(stone,mat2(.08,-.02,.022,.088)*plane+.009*mass,1.).r;
         // Keep the natural ledge grain sharp. A large offset by mass
         // stretches the stone and selects cloudy mip levels on steep faces.
         face=texture(alpine,mat2(.08,.06,-.063,.092)*plane+.005*mass).r;
@@ -519,44 +437,49 @@ function createCavern(gl,main,preparedScene,shaders){
         splinters=texture(iceMap,abs(fract(g*vec2(2.,1.3))*2.-1.)).r;
       }
       if(band.x>43.){
-        cliff=mix(cliff,texture(stone,shelf*vec2(.077,.109)+.015*cap).r,plateau);
+        cliff=mix(cliff,textureLod(stone,shelf*vec2(.077,.109)+.015*cap,1.).r,plateau);
         grit=mix(grit,texture(stone,shelf*vec2(.23,.32)+.006*cliff).r,plateau);
         mass=mix(mass,cap,plateau);
+        block=mix(block,cap,plateau);
         ice=mix(ice,drift,plateau);
         splinters=mix(splinters,.54*drift+.46*grit,plateau);
       }
       float scree=mix(face,mineral,plateau)-.48;
-      vec2 facets=rockFaces(position,cap,cliff,scree,max(length(dx),length(dy)));
-      float bedding=sin(8.*(z+.13*mass+.11*cliff+.058*grit+.095*scree)+.72*P.x-.45*P.y);
+      // Keep high-frequency colour, bump and antialiasing separate from
+      // deposition. Only these broad, world-locked signals place material.
+      float mineralBias=seamRock-.48;
+      vec2 facets=rockFaces(position,cap,cliff,mineralBias,max(length(dx),length(dy)));
+      float bedding=sin(8.*(z+.13*mass+.11*cliff+.058*block+.095*mineralBias)+.72*P.x-.45*P.y);
       float seam=abs(.69*cliff+.31*cap-.424+.024*bedding);
       float joint=(1.-smoothstep(.002,.036+fwidth(seam),seam))*smoothstep(.24,.56,grit-.43*scree);
       vec3 shale=mix(vec3(.211,.238,.266),vec3(.545,.493,.425),
                      clamp(.43*mass+.35*cliff+.11*grit+.095*bedding,0.,1.));
       shale*=max(.53,.86+.18*cliff+.14*grit+.038*bedding-.10*joint+1.16*scree);
       float chute=smoothstep(.34,.8,block+.09*mass+.09*cliff);
-      float snowline=.48*chute+.24*mass+.14*cliff+.15*grit+.08*N.z+.22*cap+.26*scree;
+      float snowline=.48*chute+.24*mass+.14*cliff+.15*block+.08*N.z+.22*cap+.26*mineralBias;
       float frost=smoothstep(.42,.74,snowline-.177*deep);
-      frost=max(frost,1.-smoothstep(.03,.49,deep-.38*(ice-.46)));
+      frost=max(frost,1.-smoothstep(.03,.49,deep-.38*(drift-.46)));
       // Snow survives in high pockets and settles on low-angle shelves.
-      float snow=.55*cap+.14*cliff+.16*drift+.13*N.z+.057*(z-4.6)+.25*scree;
+      float snow=.55*cap+.14*cliff+.16*drift+.13*N.z+.057*(z-4.6)+.25*mineralBias;
       frost=mix(frost,.35*smoothstep(.73,.98,snow),plateau);
       // The mesh carries the wide basins and hanging tongues down the
       // face. Narrow tributaries follow the mineral bedding; the same
       // fields on both sides of the brink join them to the surface ice.
-      float pocket=band.z+.23*(drift-.5)+.26*(cliff-.5)+.24*scree;
+      float pocket=band.z+.23*(drift-.5)+.26*(cliff-.5)+.24*mineralBias;
       float feeder=abs(.56*cliff+.44*block-.43+.074*(mass-.5)+.028*bedding);
       float fork=1.-smoothstep(.012,.095,feeder);
-      float flow=smoothstep(.25,.54,pocket+.119*fork+.16*(ice-.5));
+      float flow=smoothstep(.25,.54,pocket+.119*fork+.16*(drift-.5));
       // Pack snow into sheltered joints and ledges. Read the unperturbed
       // grade so moving the eye never changes which slopes hold powder.
-      float wet=tide.y*(1.-smoothstep(0.,.16,z-waterline+.072*(grit-.5)));
+      float wet=tide.y*(1.-smoothstep(0.,.16,z-tide.x+.072*(block-.5)));
       float ledge=smoothstep(.08,.67,N.z);
-      float lee=clamp(2.*(1.-band.y)-1.85*facets.y+.34*joint,0.,1.);
-      float pocketSnow=ledge*smoothstep(.39,.66,snow+.51*lee+.12*(grit-.53))*(1.-wet);
+      float crevice=(1.-smoothstep(.002,.065,seam))*smoothstep(.24,.56,block-.43*mineralBias);
+      float lee=clamp(2.*(1.-band.y)+.34*crevice,0.,1.);
+      float pocketSnow=ledge*smoothstep(.39,.66,snow+.51*lee+.12*(block-.53))*(1.-wet);
       // Broken threads under the ledges. Keep narrow deposits on the
       // wetted side of the joint, independent of the screen and view ray.
       float trickle=(1.-plateau)*(1.-wet)*smoothstep(.42,.91,
-        .36*fork+.36*lee+.33*ice+.21*band.z-.19*grit);
+        .36*fork+.36*lee+.33*drift+.21*band.z-.19*block);
       frost=max(max(frost,flow),max(pocketSnow,trickle*.78));
       shale*=1.+.20*plateau*(cap-.53)+facets.y;
       // Two sets of finite, offset crevasses. Deep blue cores meet
@@ -567,19 +490,20 @@ function createCavern(gl,main,preparedScene,shaders){
                        .57*shelf.y-.31*shelf.x+1.18*z);
       stress+=vec2(.77*cap+.53*drift,.51*cap-.63*drift)+.24*band.z;
       vec2 fracture=abs(fract(stress+.42*abs(fract(stress.yx*.57)-.5)
-                        +.16*scree+.13*(grit-.5))-.5);
+                        +.16*mineralBias+.13*(block-.5))-.5);
       fracture+=max(vec2(.0),vec2(.46-mass,drift-.57))*.69;
       float distanceToCrack=min(fracture.x,1.31*fracture.y);
       float width=.022+.032*cap+.09*footprint;
       float crack=(1.-smoothstep(.004,width,distanceToCrack))*resolve;
       float crest=(1.-smoothstep(.0,width,abs(distanceToCrack-width*1.52)))*resolve;
-      float dirt=abs(band.z+.25*(cap-.5)+.095*(grit-.5)+.11*scree-.42);
+      float dirt=abs(band.z+.25*(cap-.5)+.095*(block-.5)+.11*mineralBias-.42);
       float moraine=(1.-smoothstep(.008,.045,dirt))*smoothstep(.29,.64,cliff);
       float firn=smoothstep(.15,.96,.46*ice+.33*splinters+.17*N.z+.20*grit+.18*scree);
       // Thin frozen runnels show the underlying stone. As the ice gets
       // thicker the red component attenuates first. Snow diffuses the edge.
-      float powder=max(pocketSnow,ledge*smoothstep(.24,.77,firn+.18*lee)*(1.-wet));
-      float thickness=clamp(.31+.51*flow+.36*ice-.27*grit+.18*trickle,0.,1.);
+      float deposit=smoothstep(.15,.96,.79*drift+.17*N.z+.20*block+.18*mineralBias);
+      float powder=max(pocketSnow,ledge*smoothstep(.24,.77,deposit+.18*lee)*(1.-wet));
+      float thickness=clamp(.31+.51*flow+.36*drift-.27*block+.18*trickle,0.,1.);
       vec3 clearIce=mix(shale*vec3(.52,.89,.98),vec3(.065,.457,.648),thickness);
       vec3 frozen=mix(clearIce,vec3(.948,.975,1.),mix(firn*.69,1.,powder));
       frozen+=crest*vec3(.16,.20,.21)+trickle*vec3(.03,.055,.062);
@@ -611,7 +535,7 @@ function createCavern(gl,main,preparedScene,shaders){
       // shaded faces. Preserve dark breaks and the rock behind thin ice.
       float scatter=frost*band.y*(1.-.79*light)*(.35+.65*sky)*(1.-.66*crack-.32*moraine);
       col+=mix(vec3(.046,.156,.198)*thickness,vec3(.182,.196,.21),powder)*scatter;
-      float glass=frost*(1.-powder)*(1.-.64*firn-.30*moraine);
+      float glass=frost*(1.-powder)*(1.-.64*deposit-.30*moraine);
       float gloss=mix(glass*(.44+.56*resolve),.41,wet);
       float grazing=1.-clamp(dot(N,V),0.,1.);
       float skyFilm=smoothstep(-.36,.44,reflect(-V,N).z);
@@ -697,25 +621,28 @@ function createCavern(gl,main,preparedScene,shaders){
     renderMapPass(gl,sky.program,fade);
     gl.useProgram(main);
   };
-  let eye,size,frame,optics,tide,swell,lens,cameraCell,membrane,lighting;
+  let eye,size,frame,optics,tide,lens,cameraCell,lighting,swell,clouds,chartRadius;
   shaders.afterLink(()=>{
     const loc=n=>gl.getUniformLocation(program,n);
     eye=loc('eye');size=loc('size');frame=loc('frame');optics=loc('optics');tide=loc('tide');
     lens=loc('lens');
-    cameraCell=loc('cameraCell');
-    membrane=loc('membrane');
-    swell=loc('swell');
+    cameraCell=loc('cameraCell');chartRadius=loc('chartRadius');
     gl.useProgram(program);
     gl.uniform1i(loc('alpine'),0);
     gl.uniform1i(loc('colony'),15);
+    swell=loc('swell');clouds=loc('clouds');
+    gl.uniform1i(loc('heightMap'),1);
+    gl.uniform1i(loc('bed'),3);
+    gl.uniform1i(loc('centralCoast'),7);
+    gl.uniform1i(loc('vaporNoise'),12);
     gl.uniform1i(loc('levels'),2);
     lighting=cellDayBinding(gl,program,preparedScene);
-    gl.uniform1i(loc('colonyCaps'),1);
-    gl.uniform1i(loc('waves'),12);
+    gl.uniform1i(loc('colonyCaps'),8);
     gl.uniform1i(loc('iceMap'),6);gl.uniform1i(loc('stone'),14);gl.useProgram(main);
   });
-  let mesh,geometry,counts,offsets,rockMap,dayMap,glassMap;
-  draw.stone=(photo,day)=>{
+  let mesh,geometry,counts,offsets,rockMap,dayMap,glassMap,bedMap;
+  draw.stone=(photo,day,bed)=>{
+    bedMap=bed;
     dayMap=day;
     if(!photo)return;
     gl.activeTexture(gl.TEXTURE0);
@@ -725,12 +652,12 @@ function createCavern(gl,main,preparedScene,shaders){
     gl.generateMipmap(gl.TEXTURE_2D);gl.bindTexture(gl.TEXTURE_2D,day);
   };
   function upload(){
-    mesh??=preparedScene?.cavern??cavernMesh();
-    const {vertices,indices,glass}=mesh;
-    // The Earth elevation sampler uses the array target on unit 1.
-    // Its separate 2D target stays resident until the hive is released.
+    const {vertices,indices,glass,bounds,full}=preparedScene?.cavern??cavernMesh();
+    // Culling only needs sector bounds and the index count.
+    mesh={bounds,full};
+    if(preparedScene)preparedScene.cavern=null;
     const width=Math.sqrt(glass.length/4);
-    gl.activeTexture(gl.TEXTURE1);
+    gl.activeTexture(gl.TEXTURE8);
     glassMap=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,glassMap);
     for(const dir of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,dir,gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
@@ -738,19 +665,18 @@ function createCavern(gl,main,preparedScene,shaders){
     gl.generateMipmap(gl.TEXTURE_2D);
     const tiles=mesh.bounds.length/6;
     counts??=new Int32Array(tiles);offsets??=new Int32Array(tiles);
-    // Both LODs reference the same packed worker vertices and index buffer.
     geometry=new THREE.BufferGeometry();
-    const data=new THREE.InterleavedBuffer(vertices,8);
+    const data=new THREE.InterleavedBuffer(vertices,8).onUpload(releaseMapArray);
     geometry.setAttribute('p',new THREE.InterleavedBufferAttribute(data,3,0));
     geometry.setAttribute('norm',new THREE.InterleavedBufferAttribute(data,3,3));
     geometry.setAttribute('slope',new THREE.InterleavedBufferAttribute(data,2,6));
-    geometry.setIndex(new THREE.BufferAttribute(indices,1));
+    geometry.setIndex(new THREE.BufferAttribute(indices,1).onUpload(releaseMapArray));
   }
   // Project each sector's fixed bounding box. Joining adjacent
   // runs costs no per-frame allocations and never copies triangle indices.
-  function visible(v,w,h,ca,sa,coarse,L){
-    const {bounds:b,full:count}=mesh,unit=count/(b.length/6)/(coarse?4:1);
-    const start=coarse?count:0,c=Math.abs(ca),s=Math.abs(sa);
+  function visible(v,w,h,ca,sa,L){
+    const {bounds:b,full:count}=mesh,unit=count/(b.length/6);
+    const c=Math.abs(ca),s=Math.abs(sa);
     const intersects=Hive.frustum(v,w,h,L);
     let size=0,contiguous=false;
     for(let k=0;k<b.length;k+=6){
@@ -760,7 +686,7 @@ function createCavern(gl,main,preparedScene,shaders){
         contiguous=false;continue;
       }
       if(contiguous)counts[size-1]+=unit;
-      else {offsets[size]=2*(start+unit*(k/6));counts[size++]=unit;contiguous=true}
+      else {offsets[size]=2*unit*(k/6);counts[size++]=unit;contiguous=true}
     }
     return size;
   }
@@ -769,26 +695,31 @@ function createCavern(gl,main,preparedScene,shaders){
     if(!o.hive)return;
     const L=Hive.lens(v);
     if(!geometry)upload();
-    const ca=Math.cos(v.a),sa=Math.sin(v.a),runs=visible(v,w,h,ca,sa,o.moving||v.r<12,L);
+    const ca=Math.cos(v.a),sa=Math.sin(v.a),runs=visible(v,w,h,ca,sa,L);
     if(!runs)return;
+    // Borrow the same two units as the air pass. The caller restores
+    // both map bindings before any subsequent pass can sample them.
+    gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,bedMap);
+    gl.activeTexture(gl.TEXTURE8);gl.bindTexture(gl.TEXTURE_2D,glassMap);
     if(rockMap){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rockMap)}
     gl.useProgram(program);
     lighting(neighbours);
+    gl.uniform1f(clouds,o.clouds*.01);setWater(gl,swell,o);
     gl.uniform2f(size,w,h);gl.uniform4f(eye,ca,sa,v.s,v.c);
     gl.uniform4fv(lens,L);
     const f=v.flight;
+    gl.uniform1f(chartRadius,basinRadius(v));
     gl.uniform3f(cameraCell,f.ex*f.ratio,f.ey*f.ratio,(f.z+f.D*v.s)*f.ratio);
     const water=oceanState(v,o);
-    gl.uniform4f(tide,water.level,water.volume,water.lakeDepth,o.iceCover*.01);
-    setWater(gl,swell,o);
-    gl.uniform2f(membrane,o.shells&&o.shellHeight?o.shellOpacity*.01:0,o.shellHeight*.01);
-    gl.uniform4f(frame,v.x,v.y,v.r,o.hiveFade);gl.uniform3f(optics,o.brightness*.01,o.fog*.01,o.cloudShift);
+    gl.uniform2f(tide,water.level,water.volume);
+    gl.uniform4f(frame,v.x,v.y,v.r,o.hiveFade);gl.uniform4f(optics,o.brightness*.01,o.fog*.01,o.cloudShift,o.terrain*.01);
     renderMapBatch(gl,geometry,material,offsets,counts,runs);
     gl.useProgram(main);
     if(rockMap){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,dayMap)}
   }
   draw.release=()=>{
     lighting.release();
+    bedMap=null; // The basins pass owns this shared texture.
     if(glassMap){gl.deleteTexture(glassMap);glassMap=null}
     if(rockMap){gl.deleteTexture(rockMap);rockMap=null}
     geometry?.dispose();

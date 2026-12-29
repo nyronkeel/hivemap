@@ -113,21 +113,27 @@ for(const z of state.zones){
   }
 }
 
-// Intersect each optical centre with both triangle meshes of its actual shell.
+// Intersect each optical centre with its actual shell.
 const mesh=shellMesh(Hive.cells),chart=shellMesh(Hive.cells,true);
 // A transparent shell must submit identical triangles in identical order
 // on the static multi-draw path and the dynamic single-draw fallback.
 {
-  const {packed,starts,counts,order}=shellIndexPlan(mesh),unit=packed.BYTES_PER_ELEMENT;
-  for(const visible of [mesh.batches,[...mesh.batches].reverse(),mesh.batches.filter(b=>b.serial%3)]){
-    for(const coarse of [true,false]){
-      order(visible,coarse);
-      visible.forEach((b,i)=>{
-        const k=b.offset/unit,first=starts[i]/unit;
-        const expected=coarse?b.coarse:mesh.indices.subarray(k,k+b.count);
-        assert.deepEqual(packed.subarray(first,first+counts[i]),expected);
-      });
-    }
+  const {indices,batches}=mesh,unit=indices.BYTES_PER_ELEMENT;
+  const {starts,counts,order,pack}=shellIndexPlan(mesh);
+  const packet=new indices.constructor(indices.length);
+  for(const visible of [batches,[...batches].reverse(),batches.filter(b=>b.serial%3),[],batches]){
+    assert(order(visible));
+    const size=pack(indices,packet);
+    let offset=0;
+    visible.forEach((b,i)=>{
+      assert.equal(starts[i],b.offset);
+      assert.equal(counts[i],b.count);
+      const k=b.offset/unit;
+      assert.deepEqual(packet.subarray(offset,offset+b.count),indices.subarray(k,k+b.count));
+      offset+=b.count;
+    });
+    assert.equal(size,offset);
+    assert(!order(visible.map(({offset,count})=>({offset,count}))),'unnecessary index upload');
   }
 }
 let gap=Infinity;
@@ -155,17 +161,16 @@ for(const shellHeight of [25,100,160])for(let i=0;i<16;i++){
   let k=0;
   for(const {cell,bodies,stars} of systems){
     const b=mesh.batches[cell.id],start=b.offset/indices.BYTES_PER_ELEMENT;
-    const tris=[b.coarse,indices.subarray(start,start+b.count)];
+    const tri=indices.subarray(start,start+b.count);
     for(let n=0;n<bodies.length+stars.length;n++,k+=8){
       const [x,y,z]=state.points.subarray(k,k+3);
       assert(z>cell.water);
-      for(const tri of tris)check(tri,x,y,z,heights[0],mesh);
+      check(tri,x,y,z,heights[0],mesh);
       const depth=bodies[n]?.zone.depth;
       if(depth){
         const roof=cell.id?mesh:chart,{indices}=roof;
         const inner=cell.id?roof.batches.filter(r=>r.kind===1&&r.cell.id===cell.id).at(-depth):roof.batches[0];
         const start=inner.offset/indices.BYTES_PER_ELEMENT;
-        check(inner.coarse,x,y,z,heights[inner.kind],roof);
         check(indices.subarray(start,start+inner.count),x,y,z,heights[inner.kind],roof);
       }
     }

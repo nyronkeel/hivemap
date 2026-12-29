@@ -3,6 +3,55 @@
 const assert=require('node:assert/strict'), fs=require('node:fs');
 const read=name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8');
 const Carto=require('../projection.js');
+// Entering a drag can halve the backing size without changing the map.
+// Exercise the real atlas gates and count uploads, including a late tile.
+{
+  const events=[];
+  let arrived;
+  const screen={canvas:{addEventListener(){}},setTransform(){},clearRect(){},drawImage(){}};
+  const make=Function('Hive','OUTER_RATIO','navigator','innerWidth','innerHeight','layer','createPyramid',
+    read('arctic')+';return createAtlas')(require('../hive.js'),Carto.OUTER_RATIO,{deviceMemory:8},
+    1280,720,()=>screen,notify=>{
+      arrived=notify;
+      return {clear(){events.push('clear')},draw(){events.push('draw')}};
+    });
+  const atlas=make(()=>{}),renderer={setAtlas(c){events.push(c?'upload':'drop')}};
+  const app=read('app');
+  const draw=Function('atlas','renderer','wide','v','target','d','o','tiled',
+    'const output=null,scene={hive:true},gpu=true,motionAtlas=()=>o.moving;\n'+
+    app.slice(app.indexOf('  const resident='),app.indexOf('  // Promote useful predictions'))+
+    '\nreturn mosaic');
+  function frame(moving,d=1,{r=220,tx=0,expanded=true,enabled=true}={}){
+    const flight={tx,ty:0,scale:r*Carto.OUTER_RATIO/720};
+    return draw(atlas,renderer,{r,flight},{r:r*Carto.OUTER_RATIO,flight},
+      {width:1280*d,height:720*d},d,{outer:true,moving,expanded,borders:false,lost:false},()=>enabled);
+  }
+  assert.equal(frame(true),null);
+  assert.deepEqual(events,[],'no cold requests for a distant preview');
+  const window=frame(false);
+  assert(window);
+  events.length=0;
+  for(const d of [1,.75,.5,.32,1])assert.equal(frame(true,d),window);
+  assert.equal(frame(false),window);
+  assert.deepEqual(events,[],'drag and release should keep all three layers');
+  arrived();
+  assert.equal(frame(true),window);
+  assert.deepEqual(events,[]);
+  frame(false);
+  assert.deepEqual(events,['draw','draw','draw','upload'],'pending tile should survive a gesture');
+  for(const change of [{expanded:false},{enabled:false},{tx:5},{r:118},{r:80}]){
+    frame(false);events.length=0;
+    assert.equal(frame(true,1,change),null);
+    assert.deepEqual(events,['clear','clear','clear','drop'],'retire a mismatched atlas');
+  }
+  frame(false,1,{r:16000});
+  assert.equal(frame(true),null,'do not retain a street window on a return to the hive');
+  const retina=frame(false,2,{r:90});
+  assert(retina);
+  events.length=0;
+  assert.equal(frame(true,.65,{r:90}),retina);
+  assert.deepEqual(events,[],'the gesture must retain the full-DPR chart');
+}
 // The same logical target must resolve to the right HTTP file or embedded
 // key. Reuse identical central tiles and all neighbouring cell imagery.
 for(const portable of [false,true]){

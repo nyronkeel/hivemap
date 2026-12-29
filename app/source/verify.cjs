@@ -196,11 +196,12 @@ const cavernMesh=Function('Hive',read('cavern')+';return cavernMesh')(Hive);
 const cavern=cavernMesh();
 assert(cavern.vertices.every(Number.isFinite));
 assert(cavern.indices.every(i=>i<cavern.vertices.length/8));
-assert.equal(cavern.indices.length,cavern.full*1.25);
+assert.equal(cavern.indices.length,cavern.full);
+assert.equal(cavern.full,448*112*6);
 assert.equal(cavern.full%3,0);
 for(let i=0;i<cavern.vertices.length;i+=8)
   assert(Math.abs(Math.hypot(...cavern.vertices.subarray(i+3,i+6))-1)<1e-5);
-console.log('OK — cavern triangles',cavern.full/3,'still /',cavern.full/12,'in motion');
+console.log('OK — fixed cavern triangles',cavern.full/3);
 // All paired contacts retain identical height in the basin. Undo projection
 // from several directions and check the recovered ground point at the rim.
 assert.equal(Hive.lift(1,0),0);

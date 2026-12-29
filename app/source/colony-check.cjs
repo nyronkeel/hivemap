@@ -36,3 +36,55 @@ for(const step of [1,2]){
   assert(low/countLo>high/countHi+.18,'plateau ice detached from relief');
 }
 console.log('OK — distant colony atlas',width,'px,',joints,'contacts,',belts+2,'nested shelves');
+
+// The cavern and the central basin must link the same material. Exercise
+// both real sampler initializers, including WebGL's 16-unit minimum.
+{
+  const programs={},linked=[];
+  const gl={VERTEX_SHADER:'vert',FRAGMENT_SHADER:'frag',useProgram(){},
+    getUniformBlockIndex(){return 0},uniformBlockBinding(){},
+    getUniformLocation:(program,name)=>({program,name}),
+    uniform1i({program,name},value){program.slots[name]=value}};
+  const batch={afterLink(fn){linked.push(fn)},begin(name){
+    const program=programs[name]={slots:{}};
+    return {program,shader(stage,source){program[stage]=source}};
+  }};
+  const material=Function('Hive','gl','batch','THREE',[
+    ...['scene','glacier','atmosphere','cavern','waves','materials','ocean','basins','cell-sky'].map(read),
+    'createCavern(gl,null,{},batch);createBasins(gl,null,batch,{});return basinFloorGLSL();'
+  ].join('\n'))(Hive,gl,batch,{});
+  for(const init of linked)init();
+  const {basins,cavern}=programs;
+  // Freeze the lens while the drawing buffer changes. Coverage uses the
+  // same logical radius as the relief, including the perspective of a
+  // cached depth hit and each neighbour's chart transform.
+  const radius=Function(read('basins')+';return basinRadius')();
+  for(const ratio of [1,123/448]){
+    const flight={R:140*ratio,ratio};
+    for(const scale of [1,.6,1/3,2]){
+      assert.equal(radius({flight,r:140*scale}),140);
+    }
+  }
+  assert(basins.frag.includes('chartRadius*reciprocal'));
+  assert(cavern.frag.includes('chartRadius*gl_FragCoord.w/scale'));
+  assert(material.includes('float cover=max(1.,chartPixels*eye.z)'));
+  const ice=material.slice(material.indexOf('float driftIce='),material.indexOf('float lead='));
+  const snow=material.slice(material.indexOf('N=basinNormal('),material.indexOf('vec3 rockFace='));
+  const edge=material.slice(material.indexOf('float grain=textureLod(rock,p*.91'),material.indexOf('rgb*=(.73'));
+  assert(ice.includes('packIce=smoothstep')&&snow.includes('float snow=')&&edge.includes('glacierFringe('));
+  assert.doesNotMatch(ice+snow+edge,/\b(density|pixels|frame|gl_FragCoord)\b/);
+  for(const {frag,slots} of [basins,cavern]){
+    assert(frag.includes(material),'basin material missing');
+    assert.equal(frag.split('basinFloor(').length,3,'expected one material call');
+    const units=Object.values(slots);
+    assert(units.every(i=>i>=0&&i<16)&&new Set(units).size===units.length);
+  }
+  for(const key of ['heightMap','levels','centralCoast','vaporNoise']){
+    assert(Number.isInteger(cavern.slots[key]));
+    assert.equal(cavern.slots[key],basins.slots[key]);
+  }
+  assert.equal(cavern.slots.stone,basins.slots.rock);
+  assert.equal(cavern.slots.colony,basins.slots.atlas);
+  assert.equal(cavern.slots.bed,3);
+  assert.equal(cavern.slots.colonyCaps,8);
+}

@@ -129,7 +129,7 @@ function chartBounds(v,width,height){
 }
 
 // Continuous orbit and perspective rays onto the map, surrounding continents and a continuous ice field.
-async function createSurface(canvas, loadingImages, compact=false,starting=null,prepareCity=null) {
+async function createSurface(canvas, base, compact=false,starting=null,prepareCity=null) {
   const gl=mapContext(canvas);
   if (!gl) return null;
   // Query hardware limits before submitting any long-running shader jobs.
@@ -236,7 +236,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     flat in highp vec3 eyeOrigin;
     in highp vec3 eyeRay;
     #ifdef SURVEY_RAY
-    uniform bool useRay;
+    // 0: chart, 1: chart with terrain hits, 2: outer sector before air.
+    uniform int surveyMode;
+    #else
+    const int surveyMode=0;
     #endif
     #if defined(READ_MARCH) || defined(SURVEY_RAY)
     uniform highp sampler2D cameraRay;
@@ -488,7 +491,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     }
     vec2 foldUV(vec2 p){return abs(fract(.5*p)*2.-1.);}
     ${glacierGLSL}
-    #ifndef SURVEY_PASS
+    #if !defined(SURVEY_PASS) || defined(SURVEY_RAY)
     // Trace only the height range intersected by the ray. The cloud integral
     // terminates at the first ground hit, including on the far side of a ridge.
     float hills(vec2 xy){
@@ -496,11 +499,13 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       if(dot(p,p)>.653){
         vec4 shore=textureLod(overview,.5+.25*p,0.);
         float land=smoothstep(.04,.31,shore.r-.37*shore.b);
-        return land*shore.a*frustum.x*(.10+.28*textureLod(ridgeMap,xy*32.,0.).r);
+        return land*shore.a*terrainLens.x*(.10+.28*textureLod(ridgeMap,xy*32.,0.).r);
       }
       float relief=textureLod(realms,.5+.5*p,0.).r;
-      return relief*frustum.x*(.55+.45*textureLod(ridgeMap,xy*32.,0.).r);
+      return relief*terrainLens.x*(.55+.45*textureLod(ridgeMap,xy*32.,0.).r);
     }
+    #endif
+    #ifndef SURVEY_PASS
     float chartHeightAt(vec2 xy){
       float d2=dot(xy,xy);
       if(d2>=.7569){
@@ -727,6 +732,9 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       return mix(vec3(.015,.048,.095),vec3(.14,.265,.391),cloud)*material.z;
     }
     vec3 beyond(vec2 p,vec2 physical,vec2 q,float r,vec3 direction,float footprint){
+      // Only a shared sector needs the flight's actual relief and cloud
+      // blend. A stand-alone survey still uses the flat chart profile.
+      vec4 outerLens=surveyMode==2?terrainLens:frustum;
       float a=eye.z,s=eye.x;
       // The coast replaces the circular source sheet before lighting.
       // Keep terrain detail, cloud sampling and the cyclone at one call
@@ -782,8 +790,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
           coast*=clamp(1.0+edge*(material.w-1.)*.6,.7,1.3);
       #ifdef TRANSIT_PASS
           coast*=1.+.25*frustum.y*(fbm(xy*8300.)-.5);
-      #elif !defined(SURVEY_PASS)
-          if(frustum.y>.001){
+      #elif !defined(SURVEY_PASS) || defined(SURVEY_RAY)
+          if(outerLens.y>.001){
             vec2 dx=vec2(.000043,0.);
             vec4 h=vec4(0.);
             vec2 offsets[4]=vec2[4](-dx,dx,-dx.yx,dx.yx);
@@ -803,7 +811,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
             vec3 land=mix(coast,alpine,max(.89*mountain,steep*.68));
             float shade=clamp(1.+.81*light+.48*grain+.32*scree+.146*grit,.26,1.68);
             vec3 sea=coast*(1.+.11*grain+.11*scree+.07*grit);
-            coast=mix(coast,mix(sea,land*shade,mask.a),frustum.y);
+            coast=mix(coast,mix(sea,land*shade,mask.a),outerLens.y);
           }
       #endif
           col=mix(coast,bay.rgb,apron);
@@ -832,11 +840,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         }
         if(waterTap.w>0.&&dry<1.)
           col+=impactLight(physical,footprint*world.x)*(1.-dry);
-        if(frustum.z<1.&&material.x>0.){
+        if(outerLens.z<1.&&material.x>0.){
           vec2 slope=vec2(sin(eye.z),cos(eye.z))*eye.y/max(.18,eye.x);
-          col=remoteBanks(col,p,slope,vec3(-.65,-.45,.61),air.x,view.z,material.x*(1.-frustum.z));
+          col=remoteBanks(col,p,slope,vec3(-.65,-.45,.61),air.x,view.z,material.x*(1.-outerLens.z));
           float cyclone=vortex(p)*smoothstep(.0,.24,material.x);
-          col=mix(col,vec3(.83,.91,.99),cyclone*(1.-frustum.z));
+          col=mix(col,vec3(.83,.91,.99),cyclone*(1.-outerLens.z));
         }
       }
       if(outer){
@@ -1132,7 +1140,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       #else
       float cap=max(.065,camera.w*9.);
       #ifdef SURVEY_RAY
-      float rayT=useRay?texelFetch(cameraRay,ivec2(gl_FragCoord.xy),0).r:traceHeight(origin,direction,cap);
+      float rayT=surveyMode!=0?texelFetch(cameraRay,ivec2(gl_FragCoord.xy),0).r:traceHeight(origin,direction,cap);
       #elif defined(READ_MARCH)
       float rayT=texelFetch(cameraRay,ivec2(gl_FragCoord.xy),0).r;
       #else
@@ -1162,8 +1170,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       // the same shelf material to tolerate roundoff on either side.
       #ifdef CENTER_PASS
         if(!sky&&r>1.005*world.x)discard;
-      #elif defined(RIM_PASS)
-        if(sky||r<.995*world.x)discard;
+      #elif defined(SURVEY_RAY)
+        if(surveyMode==2&&(sky||r<.995*world.x))discard;
       #endif
       float fadeY=eye.w==1.?1.:world.x<.9?smoothstep(-2.01*s-.13,-1.60*s,q.y)
                             :smoothstep(-1.48*s-.13,-1.03*s+.05,q.y);
@@ -1178,7 +1186,10 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       if(fade<.001){color=vec4(0.,0.,0.,-2.);hitDistance=0.;return;}
       #endif
       #else
-      if(fade<.001)discard;
+      if(fade<.001){
+        if(surveyMode==2){color=vec4(0.,0.,0.,-2.);return;}
+        discard;
+      }
       #endif
       #ifdef SURVEY_PASS
       // Empty pixels beyond the last headland have no chart, shelf,
@@ -1198,10 +1209,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       // inline the entire volume shader at each call during compilation.
       #ifdef CENTER_PASS
         const bool central=true;
-      #elif defined(RIM_PASS)
-        const bool central=false;
       #else
-        bool central=!sky&&r<=world.x;
+        bool central=surveyMode!=2&&!sky&&r<=world.x;
       #endif
       vec3 result=vec3(0.);
       if(!sky){
@@ -1263,7 +1272,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       #elif defined(AIR_SOURCE)
       hitDistance=rayT;
       #else
-      if(eye.w>0.)result=aerial(result,origin,direction,rayT,material.x,sky);
+      if(surveyMode!=2&&eye.w>0.)result=aerial(result,origin,direction,rayT,material.x,sky);
       #endif
       color=vec4(result,sky?eye.w:mix(fade,1.,1.-smoothstep(shelfOuter,shelfEnd,r/world.x)));
       #ifdef AIR_SOURCE
@@ -1280,12 +1289,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     return define?fragment.replace('#version 300 es','#version 300 es\n#define '+define):fragment;
   }
   const surveyRay=sharedMarch&&innerWidth<700;
-  shader(gl.FRAGMENT_SHADER,variant(surveyRay?'SURVEY_PASS\n#define SURVEY_RAY':'SURVEY_PASS'));
+  shader(gl.FRAGMENT_SHADER,variant(sharedMarch?'SURVEY_PASS\n#define SURVEY_RAY':'SURVEY_PASS'));
   const {program}=earthPass;
   function terrainProgram(batch,name,split=false,march=false){
     const job=batch.begin(name);
     job.shader(gl.VERTEX_SHADER,vertex);
-    const flags=[name==='center'?'CENTER_PASS':name==='rim'?'RIM_PASS':'',
+    const flags=[name==='center'?'CENTER_PASS':'',
         name==='ground'?'GROUND_PASS':name==='flight'||name==='inland'?'TRANSIT_PASS':'',
         name==='inland'?'INNER_FLIGHT':'',
         name==='resolve'?'AIR_RESOLVE':split?'AIR_SOURCE':'',
@@ -1348,26 +1357,28 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   const lightsInCell=createCellLights(gl,program,shaders);
   const updateSea=seaBands(gl);
   const districts=createDistricts(gl,program,()=>fleet,updateSea);
-  let local,fleet,transit,detail,center,rim,close,lastAtlas;
+  let local,fleet,transit,detail,center,close,lastAtlas;
   const history=hiveHistory(),started=new Set(),failedPasses=new Set();
-  // Drivers may serialize draws behind a link even with KHR. Queue the
-  // travel programs alongside the initial upload, before the first drag.
-  // With shared rays the narrow view only needs the lighter inland
-  // program on descent. A direct street link and a reduced-motion jump
-  // can both skip the regional pass. Keep those narrow launches light.
-  const parallel=!compact&&navigator.hardwareConcurrency>=4&&
-    !!gl.getExtension('KHR_parallel_shader_compile');
-  const prepareTravel=parallel&&(!small||surveyRay&&!prepareCity&&!reduced);
-  let cityStarted=prepareTravel||!!prepareCity;
-  let dayTexture,urbanTexture,realmsTexture,catalogTexture,catalogRevision,catalogWidth,catalogHeight,stopped=false;
+  // Drivers can serialize draws behind a link even with KHR. With shared
+  // hits the survey already covers the rim, so the same central program
+  // serves travel and rest. Avoid a second link on the first stop.
+  const canQueue=!compact&&!!gl.getExtension('KHR_parallel_shader_compile');
+  const parallel=canQueue&&navigator.hardwareConcurrency>=4;
+  // Use one warmup for the entire descent. On a serial driver a late
+  // ground or district link can hold the next frame fence for seconds.
+  // Shared hits already require float targets, spare samplers and >4 GiB.
+  const prepareTravel=parallel&&!small||canQueue&&sharedMarch&&!prepareCity&&!reduced;
+  // A direct hive link can finish its rock upload before the day map
+  // decodes. Give both passes the same unit-zero binding from the start.
+  const dayTexture=gl.createTexture();
+  let urbanTexture,realmsTexture,catalogTexture,catalogRevision,catalogWidth,catalogHeight,stopped=false;
   const uniform = key => gl.getUniformLocation(program, key);
-  const keys = ['day','elevation','lights','urban','land','realms','ice'];
+  const keys = ['day','elevation','lights','urban','land','realms','ice','overview'];
   const names = ['dayMap','heightMap','lightMap','urbanMap','landMap','realms','iceMap'];
   function uploadImage(images,key,i){
     const mono = i !== 0 && i!==5;
     const fmt = mono ? gl.RED : i===5 ? gl.RGBA : gl.RGB;
-    const texture=gl.createTexture();
-    if(!i)dayTexture=texture;
+    const texture=i?gl.createTexture():dayTexture;
     if(i===3)urbanTexture=texture;
     if(key==='realms')realmsTexture=texture;
     gl.activeTexture(gl.TEXTURE0+i);
@@ -1386,8 +1397,13 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       return;
     }
     gl.bindTexture(gl.TEXTURE_2D,texture);
-    if(i===5)gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    if(i===5||key==='overview')gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    if(key==='overview'){
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,images.overview);
+      return;
+    }
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
@@ -1396,44 +1412,59 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     else gl.texImage2D(gl.TEXTURE_2D,0,mono?gl.R8:fmt,fmt,gl.UNSIGNED_BYTE,images[key]);
     gl.generateMipmap(gl.TEXTURE_2D);
   }
-  // Texture uploads need no linked program. Queue the first images while
-  // shaders and relief are in progress. Hand the browser an opportunity to
-  // process input and paint between expensive driver calls.
-  async function uploadBase(images){
-    let slice=performance.now();
-    for(let i=0;i<keys.length;i++){
+  // Registered synchronously, before the first decode can finish. Each
+  // independent bitmap can go straight to its fixed sampler in any order.
+  async function uploadBase(base){
+    let failed;
+    base.uploadMs=0;
+    function check(){
       if(stopped||gl.isContextLost())throw Error('WebGL texture upload interrupted');
-      uploadImage(images,keys[i],i);
-      // Only elevation and the ring relief are read back on the CPU.
-      // Release decoded bitmap copies before the much larger cave upload.
-      const discard=i===1?'materials':keys[i];
-      if(i===1){
-        images.pack.close?.();
-        delete images.pack;
-      }
-      if(discard!=='realms'&&images[discard]){
-        images[discard].close?.();
-        delete images[discard];
-      }
-      if(i+1<keys.length&&performance.now()-slice>=6){
-        await yieldToInput();
-        slice=performance.now();
-      }
     }
+    function discard(images,key){
+      base.partial=true;
+      images[key].close?.();
+      delete images[key];
+    }
+    base.upload=(images,key)=>{
+      if(key==='elevation'||key==='pack')return;
+      const start=performance.now();
+      try{
+        check();
+        uploadImage(images,key,keys.indexOf(key));
+        if(key!=='realms')discard(images,key);
+      }catch(error){
+        // A driver failure still needs a successful decode for Canvas.
+        failed=error;base.upload=null;
+      }
+      base.uploadMs+=performance.now()-start;
+    };
+    let images;
+    try{images=await base.ready}finally{base.upload=null}
+    if(failed)throw failed;
+    check();
+    // Array depth depends on the optional materials decode. Keep elevation
+    // and realms available for readElevation after the driver has linked.
+    uploadImage(images,'elevation',1);
+    discard(images,'pack');
+    if(images.materials)discard(images,'materials');
+    uploadImage(images,'urban',3);
     return images;
   }
   draw.terrainLinks=0;
   // Never gate the base map on optional programs. A driver can leave
   // their completion status pending even after the survey pass is ready.
-  if(prepareTravel)requestPass(surveyRay?'inland':'flight');
+  if(prepareTravel)requestPass(sharedMarch?'center':'flight');
   else if(parallel&&!starting&&navigator.deviceMemory>4)prepareAir();
   // Direct city links always draw a ground pass, even on a small screen.
   // Queue that link before the first frame competes with the mesh uploads.
-  if(cityStarted){
+  if(prepareTravel||prepareCity){
     requestPass('ground');
     districts.warm();
     prepareCity?.(districts);
   }
+  // Linking on the first frame below 218 m can stall the entire driver
+  // queue while the district is fading in. Use the existing warmup window.
+  const meadow=createMeadow(gl,program,prepareTravel&&sharedMarch&&!prepareCity&&!reduced);
   // Start the requested destination alongside the base upload. The
   // survey remains independent of the worker, the rock and shader links.
   let loaded=false,plateReady=false,hiveTexture=null;
@@ -1441,15 +1472,15 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     compact:small,starting,alive:()=>!stopped&&!gl.isContextLost(),preview:overview,
     prepare:prepareHiveScene,
     finish(rock,bed){
-      basins.upload(bed,dayTexture,neighbours);
-      cavern.stone(rock,dayTexture);
+      const relief=basins.upload(bed,dayTexture,neighbours);
+      cavern.stone(rock,dayTexture,relief);
       history.clear();loaded=true;
     },
-    release(){history.clear();mist.release();ocean.release();skyPoints.release()}
+    release(){history.clear();basins.releaseVisibility();mist.release();ocean.release();skyPoints.release()}
   });
   if(starting)draw.prepareHive(true);
   const [images,{noise:noiseField,offsets,encoded}]=await Promise.all([
-    Promise.resolve(loadingImages).then(uploadBase),prepareFields(linearGrid),
+    uploadBase(base),prepareFields(linearGrid),
     shaders.ready()
   ]).catch(error=>{stopped=true;throw error});
   gl.useProgram(program);
@@ -1465,8 +1496,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
   }
   const mainUniforms=viewUniforms(program),demWindow=new Float32Array(4),shift=new Float32Array(2),axes=new Float32Array(8);
   const blockGrid=new Float32Array(20);
-  const surveyLocation=uniform('useRay');
-  if(surveyRay)gl.uniform1i(uniform('cameraRay'),16);
+  const surveyLocation=uniform('surveyMode');
+  if(sharedMarch)gl.uniform1i(uniform('cameraRay'),16);
   function setup(p){
     gl.useProgram(p);
     const samplers=[...names,'overview','mosaic','projectionMap','profileMap','windMap',
@@ -1495,7 +1526,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       if(gl.isContextLost())return;
       // On a device without a shared ray buffer an outer view can
       // request full detail while the central program is still linking.
-      if((name==='inland'&&transit)||(detail&&(name==='center'||name==='rim'))){
+      if((name==='inland'&&transit)||(detail&&name==='center')){
         releaseMapProgram(gl,p);
         started.delete(name);
         return;
@@ -1504,7 +1535,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         releaseMapProgram(gl,p);
         splitAir=false;started.delete(name);
         dirty=true;
-        return requestPass(name==='rim'?'detail':name);
+        return requestPass(name);
       }
       try{
         const pass=setup(p);
@@ -1523,15 +1554,12 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
           pass.inland=name==='inland';
           transit=pass;
         }else if(name==='center')center=pass;
-        else if(name==='rim')rim=pass;
         else{
           detail=pass;
-          // The integrated program covers both sectors. Keep the old
-          // programs until it links, then release the superseded pair.
+          // Keep the central program until full coverage is ready.
           if(center)releaseMapProgram(gl,center.p);
-          if(rim)releaseMapProgram(gl,rim.p);
-          center=rim=null;
-          started.delete('center');started.delete('rim');
+          center=null;
+          started.delete('center');
         }
         history.clear();
         dirty=true;
@@ -1544,7 +1572,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       }
       if(split){
         // A failed sector must never leave the other half on screen.
-        if(name==='rim'||name==='center'){
+        if(name==='center'){
           failedPasses.add(name);
           return requestPass('detail');
         }
@@ -1557,9 +1585,11 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       dirty=true;
     }finally{draw.terrainLinks--}
   }
-  draw.warmFlight=()=>requestPass('flight');
+  draw.warmFlight=()=>{
+    if(detail||transit&&!transit.inland)return;
+    return requestPass(sharedMarch&&splitAir&&!failedPasses.has('center')?'center':'flight');
+  };
   const fieldCache=groundCache(gl,()=>{dirty=true});
-  const meadow=createMeadow(gl,program);
   const antialias=createAntialias(gl,program,()=>{dirty=true});
   draw.districts=districts;
   let oceanTraffic=false,foliageIdle=0,canopy;
@@ -1573,14 +1603,6 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     return stats;
   };
   const patchLoc=uniform('patchInfo'),patch=new Float32Array(4);
-  gl.activeTexture(gl.TEXTURE7);
-  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
-  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,images.overview);
-  images.overview.close?.();
-  delete images.overview;
   gl.uniform1i(uniform('overview'),7);
   const atlas=gl.createTexture();
   gl.activeTexture(gl.TEXTURE8);
@@ -1708,14 +1730,18 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     const batch=createShaderBatch(gl);
     // Some drivers queue even texture uploads behind pending links.
     // Yield a paint between groups on a live approach. Direct hive URLs
-    // submit all six programs together during the initial upload.
+    // submit all programs together during the initial upload.
     async function checkpoint(){
       await batch.checkpoint();
       if(!document.hidden)await new Promise(requestAnimationFrame);
     }
     cavern=createCavern(gl,program,prepared,batch);
     if(!starting)await checkpoint();
-    basins=createBasins(gl,program,batch,prepared);
+    // A driver rejecting the optional integer hit buffer program must
+    // still load the original direct terrain pass and the rest of the hive.
+    const visibility=createShaderBatch(gl);
+    basins=createBasins(gl,program,batch,prepared,visibility);
+    void visibility.ready().catch(error=>console.warn('Basin visibility unavailable',error));
     if(!starting)await checkpoint();
     ocean=createOcean(gl,program,batch);
     mist=createMist(gl,program,batch);
@@ -1761,9 +1787,15 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     const scale=o.atlas?v.flight.scale:0;
     // The district and meadow share one atlas, including during a switch
     // of ground materials. Leaving the hive is not a reason to evict it.
-    if(o.woods&&(o.streetOnly||scale>512)){
+    // Let a known low destination cover the decode and the eight uploads.
+    // Panning above the clouds alone must not allocate a woodland atlas.
+    const landing=o.moving&&o.approach?.alt*20000000<1500;
+    if(landing&&o.waves&&Math.hypot(o.approach.tx,o.approach.ty)<.87)
+      updateSea.prepare(o.wavePaused?o.waveTime:undefined);
+    const descending=scale>=32&&landing;
+    if(o.woods&&(o.streetOnly||scale>512||descending)){
       if(foliageIdle){clearTimeout(foliageIdle);foliageIdle=0}
-      if(v.flight.alt*20000000<1500)prepareFoliage(gl);
+      if(descending||v.flight.alt*20000000<1500)prepareFoliage(gl);
     }else if(!foliageIdle&&foliageCache.has(gl)){
       const entry=foliageCache.get(gl);
       foliageIdle=setTimeout(()=>{
@@ -1772,12 +1804,9 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       },4500);
     }
     if(o.streetOnly||v.flight.scale<=4)buffer.idle();
-    if(scale>512){
-      requestPass('ground');
-      // When the survey can reuse the ray buffer, let the district window
-      // start its own link from coverage or a known destination.
-      if(!surveyRay&&o.districts&&!cityStarted){cityStarted=true;districts.warm()}
-    }
+    // The district window already starts its own programs on approach.
+    // A shallow cloud pass can cross 512 without ever needing either.
+    if(fieldCache.needsProgram(scale,o.approach))requestPass('ground');
     if(o.streetOnly){
       draw.regionalWater=false;
       history.clear();
@@ -1808,8 +1837,8 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     probe?.end();
     submit();
   }
-  function insertCanopy(anchor,tiles,fade){
-    canopy(anchor,tiles,fade);
+  function insertCanopy(anchor,pages,fade){
+    canopy(anchor,pages,fade);
     canopy=null;
   }
   function drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe){
@@ -1837,20 +1866,19 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     // opening the chart or entering the hive pay for a terrain flight.
     if(!marchReady&&lens>1&&(surveyRay||parallel&&lens<=2))prepareMarch();
     const raySurvey=surveyRay&&surveyHit&&splitAir&&lens>4;
-    if(lens>4&&(raySurvey||transit?.uniforms.resolve||detail?.uniforms.resolve||center?.uniforms.resolve||rim?.uniforms.resolve||local?.uniforms.resolve)&&
+    if(lens>4&&(raySurvey||transit?.uniforms.resolve||detail?.uniforms.resolve||center?.uniforms.resolve||local?.uniforms.resolve)&&
        !buffer.prepare(urbanTexture,reflect?ocean.framebuffer:null)){
       // Recovery stays on the same renderer. Keep the survey available
       // while rebuilding just the programs that used floating targets.
       splitAir=false;
-      for(const [name,pass] of [['flight',transit],['ground',local],['detail',detail],['center',center],['rim',rim]]){
+      for(const [name,pass] of [['flight',transit],['ground',local],['detail',detail],['center',center]]){
         if(!pass?.uniforms.resolve)continue;
         releaseMapProgram(gl,pass.p);started.delete(pass.inland?'inland':name);
         if(name==='ground')local=close=null;
         else if(name==='flight')transit=null;
         else if(name==='center')center=null;
-        else if(name==='rim')rim=null;
         else detail=null;
-        if(name!=='rim')requestPass(name);
+        requestPass(name);
       }
     }
     const mix=fieldCache.blend(scale,!!local);
@@ -1863,21 +1891,24 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
     const inner=lens>4&&(transit?.inland||reuse&&!transit&&transitPass&&lens>8)&&
       (inside||innerFlight(v,canvas));
     const movingPass=transit?.inland&&!inner?null:transit;
-    const sectors=splitAir&&sharedMarch&&!failedPasses.has('rim');
-    // Never present half a plate. A camera outside the safe radius
-    // stays on the complete flight shader until both programs are ready.
-    const regional=detail||(inside||sectors&&rim?center:null);
-    // A deep link can skip the middle distance entirely. Only prepare
-    // terrain there if the local texture or its shader cannot be used.
-    if(mix<1&&lens>threshold&&(scale<3000||failedPasses.has('ground')||!fields[0].texture&&Number.isFinite(fields[0].failed))){
+    // The survey can shade the outer sector only when both passes
+    // read the same first-hit texture and share one atmosphere resolve.
+    const sectors=splitAir&&sharedMarch;
+    const regional=detail||(inside||sectors?center:null);
+    // A settled camera can reach regional detail before its first drag.
+    // Linking a redundant flight program then stalls even queued draws
+    // on some drivers. Reuse the complete plate while it covers the view.
+    if(!regional&&mix<1&&lens>threshold&&(scale<3000||failedPasses.has('ground')||!fields[0].texture&&Number.isFinite(fields[0].failed))){
       if((lens<=4||transitPass)&&!failedPasses.has('flight')){
-        if(!movingPass&&!started.has('flight')){
+        // A drag may arrive before KHR reports the queued center ready.
+        // The survey covers the wait. Allow a fallback after a failed link.
+        const pendingCenter=sectors&&started.has('center')&&!failedPasses.has('center');
+        if(!movingPass&&!pendingCenter&&!started.has('flight')){
           requestPass(reuse&&inner&&!failedPasses.has('inland')?'inland':'flight');
         }
-      }else if(!regional){
+      }else{
         if(!failedPasses.has('center')&&(inside||sectors)){
           requestPass('center');
-          if(!inside&&center)requestPass('rim');
         }else requestPass(failedPasses.has('detail')?'flight':'detail');
       }
     }
@@ -1939,7 +1970,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       if(cityMask[3]>0)gl.uniform4fv(blocks,blockGrid);
       renderMapPass(gl,p,weight,depth);
     }
-    function renderSurface(u,weight=1,depth=false,edge=null){
+    function renderSurface(u,weight=1,depth=false,edge=false){
       const {p,resolve}=u;
       if(u.ray&&!marched){
         marched=true;
@@ -1952,7 +1983,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
         buffer.sample();
         gl.useProgram(p);
       }
-      if(surveyRay&&p===program){
+      if(sharedMarch&&p===program){
         gl.uniform1i(surveyLocation,Number(!!u.ray));
         if(u.ray)gl.bindFramebuffer(gl.FRAMEBUFFER,reflect?ocean.framebuffer:null);
       }
@@ -1962,12 +1993,15 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       buffer.begin();
       shade(u);
       if(edge){
-        use(edge);
-        shade(edge.uniforms);
+        gl.useProgram(program);
+        gl.uniform1i(surveyLocation,2);
+        buffer.colorOnly();
+        shade(mainUniforms);
       }
-      buffer.read(reflect?ocean.framebuffer:null);
+      buffer.read(reflect?ocean.framebuffer:null,edge);
       gl.useProgram(resolve.p);
-      setView(resolve.uniforms,p===close?1:p===transit?.p?-1:0);
+      // The cost of the air pass follows motion even on a reused plate.
+      setView(resolve.uniforms,p===close?1:transitPass||p===transit?.p?-1:0);
       renderMapPass(gl,resolve.p,weight,depth);
       buffer.end(urbanTexture,atlas);
     }
@@ -1987,7 +2021,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       const useSurvey=raySurvey&&splitAir&&transitPass&&lens<=8;
       const pass=lens>4&&!useSurvey&&(transitPass?movingPass||regional:regional||movingPass);
       if(pass){
-        use(pass);renderSurface(pass.uniforms,1,false,pass===center&&!inside?rim:null);gl.useProgram(program);
+        use(pass);renderSurface(pass.uniforms,1,false,pass===center&&!inside);gl.useProgram(program);
       }else{
         mainUniforms.ray=raySurvey&&splitAir?surveyHit:null;
         renderSurface(mainUniforms);
@@ -2014,9 +2048,18 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
       if(probe?.skip!=='cavern'){
         probe?.begin('rim-sky');cavern.sky(v,o);probe?.end();
       }
-      if(probe?.skip!=='basins'){probe?.begin('basins');basins(v,o,dayTexture,patch,neighbours);probe?.end()}
+      if(probe?.skip!=='basins'){
+        probe?.begin('basins');
+        basins(v,o,dayTexture,patch,neighbours,reflect?ocean.framebuffer:null);
+        probe?.end();
+      }
       // The fixed rock writes depth before the glass and the ocean pass.
-      if(probe?.skip!=='cavern'){probe?.begin('cavern');cavern(v,o,neighbours);probe?.end()}
+      if(probe?.skip!=='cavern'){
+        probe?.begin('cavern');
+        cavern(v,o,neighbours);
+        buffer.end(urbanTexture,atlas);
+        probe?.end();
+      }
     }
     if(probe?.skip!=='domes'){
       probe?.begin('domes');
@@ -2052,6 +2095,7 @@ async function createSurface(canvas, loadingImages, compact=false,starting=null,
 // This keeps the cloud loop out of the largest terrain shader on that path.
 function airTarget(gl,march=false,floatAir=true){
   let fb,color,path,hit,ray,w=0,h=0,timer;
+  const colorOnly=[gl.COLOR_ATTACHMENT0],both=[gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1];
   const bind=(unit,texture)=>{gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,texture)};
   function attach(at,format){
     const tex=gl.createTexture();
@@ -2081,7 +2125,7 @@ function airTarget(gl,march=false,floatAir=true){
     gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
     color=attach(gl.COLOR_ATTACHMENT0,floatAir?gl.RGBA16F:gl.RGBA8);
     path=attach(gl.COLOR_ATTACHMENT1,floatAir?gl.R32F:gl.R32UI);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);
+    gl.drawBuffers(both);
     let ok=color&&path&&gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;
     if(ok&&march){
       hit=gl.createFramebuffer();
@@ -2096,14 +2140,18 @@ function airTarget(gl,march=false,floatAir=true){
     if(!ok)release();
     return ok;
   }
-  function read(target){
+  function read(target,shared=false){
+    // Both sectors use the unmodified march distance. Restore the second
+    // attachment for subsequent passes, including displaced coastal water.
+    if(shared)gl.drawBuffers(both);
     gl.bindFramebuffer(gl.FRAMEBUFFER,target);
-    bind(3,color);bind(8,path);
+    bind(3,color);bind(8,shared?ray:path);
   }
   return {prepare,read,
     trace(){gl.bindFramebuffer(gl.FRAMEBUFFER,hit)},
     sample(){bind(16,ray)},
     begin(){gl.bindFramebuffer(gl.FRAMEBUFFER,fb)},
+    colorOnly(){gl.drawBuffers(colorOnly)},
     end(urban,atlas){bind(3,urban);bind(8,atlas)},
     idle(){if(fb&&!timer)timer=setTimeout(release,1800)},
     get bytes(){return fb?w*h*(march?16:floatAir?12:8):0}};

@@ -94,6 +94,17 @@ def path(points, polygon, hole):
     return line
 
 
+def roof_tags(p):
+    tags = {}
+    for key in ('roof:shape', 'roof:material'):
+        for name in (key, key.replace(':', '_')):
+            value = p.get(name)
+            if isinstance(value, str) and value.strip():
+                tags[key] = value.strip()[:120]
+                break
+    return tags
+
+
 def fields(feature, road, nyc):
     p = feature.get('properties') or {}
     if nyc:
@@ -105,7 +116,7 @@ def fields(feature, road, nyc):
                     'name': p.get('full_street_name') or '', 'width_m': width}
         if str(p.get('feature_code')) not in ('2100', '5110'):
             return None
-        return {'render_height': float(p.get('height_roof') or 0) * .3048}
+        return {'render_height': float(p.get('height_roof') or 0) * .3048, **roof_tags(p)}
     if road:
         kind = p.get('class') or 'minor'
         if kind not in 'motorway trunk primary secondary tertiary minor service track path rail transit raceway busway'.split():
@@ -118,7 +129,7 @@ def fields(feature, road, nyc):
     if not height and p.get('num_floors'):
         height = float(p['num_floors']) * 3.2
     return {'render_height': height,
-            'render_min_height': float(p.get('min_height') or 0)}
+            'render_min_height': float(p.get('min_height') or 0), **roof_tags(p)}
 
 
 def identifier(feature, road, nyc):

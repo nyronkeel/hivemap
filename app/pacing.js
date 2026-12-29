@@ -5,9 +5,21 @@
 function framePacer(){
   const pixels=[4000000,3200000,2600000,2100000,1700000,1370000,1130000,950000,770000,620000,500000,400000,320000,255000,202000,161000,128000,102000];
   const initial=pixels.indexOf(950000),slowStart=pixels.indexOf(320000),lowest=pixels.indexOf(202000);
+  const trialDuration=600,maxRetry=4800;
   let terrainLevel,maximum=pixels[0];
+  let freeMs=0,trialMs=0,retryMs=0,holdMs=0;
   let debt=0,previous=0,older=0,period=0,clockRate=0;
   let level=initial,cost=30,count=0,msSince=0,pressure=0,late=0,first=0,last=pixels.length-1;
+  function resetSamples(){
+    freeMs=count=msSince=pressure=late=0;cost=30;
+  }
+  function advanceTrial(ms){
+    if(holdMs>0)holdMs-=ms;
+    else if(trialMs>0){
+      trialMs-=ms;
+      if(trialMs<=0)retryMs=0;
+    }
+  }
   return {
     get pixels(){return pixels[level]},
     // At 3600× a one-second GPU stall would move the Sun by 15 degrees.
@@ -54,24 +66,37 @@ function framePacer(){
       terrainLevel=undefined;
       if(saved===undefined||level>=saved)return false;
       level=Math.min(last,saved);
-      count=msSince=pressure=late=0;cost=30;
+      resetSamples();
       return true;
     },
     begin(slow=false){
-      count=msSince=pressure=late=0;cost=30;
+      resetSamples();
+      trialMs=retryMs=holdMs=0;
       if(slow)level=Math.min(last,Math.max(slowStart,level));
     },
-    update(ms,backlog=ms>43,budget=1000/30){
+    stalled(ms){
+      resetSamples();
+      advanceTrial(ms);
+    },
+    update(ms,backlog=ms>43,budget=1000/30,requireBacklog=false,waited=backlog){
       if(!(ms>0))return false;
       // Repeated stalls are the strongest signal on slow devices. Limit
       // their weight so a single interruption cannot dominate a flight.
+      if(!requireBacklog)trialMs=retryMs=holdMs=0;
+      else advanceTrial(ms);
       ms=Math.min(ms,360);
       msSince+=ms;
+      // A free 24–40 Hz display never reaches the fast-frame threshold.
+      // Probe one step after a clean interval. A fence that cleared just
+      // in time for playback still means we had no spare refresh.
+      freeMs=requireBacklog&&!waited?freeMs+ms:0;
       cost=.8*cost+.2*Math.min(ms*(1000/30)/budget,112);
       count++;
       if(backlog)pressure++;
       if(ms>budget*1.015)late++;
-      const busy=pressure*3>=count;
+      // Old misses can still dominate the average for several refreshes
+      // after the queue clears. Do not downshift again on a free frame.
+      const busy=pressure*3>=count&&(!requireBacklog||backlog&&pressure>=2);
       // When opaque city geometry has replaced the terrain, a low budget
       // inherited from the descent can leave street details blurred for
       // seconds. Recover only on a run of fast, unblocked submissions.
@@ -80,10 +105,18 @@ function framePacer(){
       // React early to sustained misses, while allowing a lone missed
       // refresh at 30 Hz to recover without reallocating the targets.
       const sustained=count>=6&&busy&&late>=2&&msSince>count*budget*.94&&cost>31;
-      const change=cost>60&&count>=3&&busy?2:
+      // A low display refresh rate can look like sustained GPU load.
+      // In the hive the fence tells us when a frame actually had to wait.
+      const failedTrial=trialMs>0&&count>=2&&pressure===count&&late===count;
+      // On a slow display a free queue alone is weak evidence. After a
+      // rollback wait for a longer clean run, unless fast frames return.
+      const headroom=cost<24||freeMs>=(retryMs?maxRetry:trialDuration);
+      const recover=holdMs<=0&&headroom&&count>=16&&msSince>=260&&pressure*6<count;
+      const change=failedTrial?1:
+        cost>60&&count>=3&&busy?2:
         sustained?(cost>44?2:1):
-        cost>39&&count>=5&&msSince>=260&&(busy||level<lowest)?1:
-        streetRecovery||cost<24&&count>=16&&msSince>=260&&pressure*6<count?-1:0;
+        cost>39&&count>=5&&msSince>=260&&(busy||!requireBacklog&&level<lowest)?1:
+        streetRecovery||recover?-1:0;
       if(!change){
         if(count>30){
           msSince*=.5;pressure>>=1;late>>=1;count>>=1;
@@ -95,8 +128,18 @@ function framePacer(){
       // reduction removes 3.5% of the pixels but recreates every target.
       if(change>0&&level===first&&next<last&&pixels[first+1]>.90*maximum)next++;
       if(change<0&&next===first+1&&pixels[next]>.90*maximum)next=first;
-      count=msSince=pressure=late=0;
+      freeMs=count=msSince=pressure=late=0;
       if(next===level)return false;
+      // When one size fits within a refresh and the next one misses it,
+      // avoid reallocating the same two targets every few frames. Only
+      // delay another increase. Input, simulation and reductions continue.
+      if(requireBacklog&&change<0){
+        if(trialMs>0)retryMs=0;
+        trialMs=trialDuration;
+      }else if(trialMs>0){
+        trialMs=0;
+        holdMs=retryMs=Math.min(maxRetry,retryMs?retryMs*2:1200);
+      }
       level=next;
       return true;
     }

@@ -50,7 +50,7 @@ function meadowProgram(gl,batch){
     uniform highp sampler2DArray landUse;
     uniform vec4 district;
     uniform vec2 tileEye;
-    uniform vec2 pages[9];
+    uniform vec2 pages[25];
     out vec3 tint;
     out vec3 crown;
     out vec2 crownTop;
@@ -66,6 +66,13 @@ function meadowProgram(gl,batch){
       vec2(.5,-.866025),vec2(.16,-.277128));
     ${groundHeightGLSL}
     ${coastGLSL}
+    ${districtEdgeGLSL}
+    float mappedCover(int i,vec2 root,float fade){
+      int dx=root.x<.5?-1:1,dy=root.y<.5?-5:5;
+      vec2 edge=min(vec2(fade),vec2(pages[i+dx].y,pages[i+dy].y));
+      float corner=min(min(edge.x,edge.y),pages[i+dx+dy].y);
+      return districtEdgeAlpha(root,fade,edge,corner);
+    }
     vec3 hash3(vec2 p){
       vec3 a=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
       a+=dot(a,a.yzx+33.33);
@@ -123,12 +130,14 @@ function meadowProgram(gl,batch){
         if(district.x!=0.||district.y!=0.){
           vec2 uv=tileEye+mat2(district.xy,district.zw)*at;
           if(all(greaterThanEqual(uv,vec2(0.)))&&all(lessThan(uv,vec2(3.)))){
-            vec2 page=pages[int(uv.x)+3*int(uv.y)];
+            int i=6+int(uv.x)+5*int(uv.y);
+            vec2 page=pages[i];
             if(page.y>0.){
-              float cover=textureLod(landUse,vec3(fract(uv),page.x),0.).a;
+              vec2 root=fract(uv);
+              float cover=textureLod(landUse,vec3(root,page.x),0.).a;
               // Retire individual roots over the same fade as the new tile.
               float keep=cover>.10?0.:(cover>.052?.08:1.);
-              if(fract(cell.x*17.+cell.y*13.)>=mix(1.,keep,page.y))return;
+              if(keep<1.&&fract(cell.x*17.+cell.y*13.)>=mix(1.,keep,mappedCover(i,root,page.y)))return;
             }
           }
         }
@@ -259,7 +268,7 @@ function meadowProgram(gl,batch){
     in vec3 tint,crown;
     in vec2 crownTop;
     in float clearance;
-    uniform vec3 light;
+    uniform vec4 light;
     uniform highp sampler2D ridgeMap;
     uniform vec4 basis;
     ${foliageGLSL}
@@ -282,7 +291,7 @@ function meadowProgram(gl,batch){
         if(leaf.a<mix(.48,.16,smoothstep(.005,.062,footprint)))discard;
         rgb*=leaf.rgb;
       }else if(kind== -2.){
-        color=vec4(0.,0.,0.,tint.r*(1.-smoothstep(.02,1.,dot(crown.xy,crown.xy))));
+        color=vec4(0.,0.,0.,light.a*tint.r*(1.-smoothstep(.02,1.,dot(crown.xy,crown.xy))));
         return;
       }else if(kind== -3.){
         vec2 bark=vec2(crown.x,.41*crown.y);
@@ -290,35 +299,39 @@ function meadowProgram(gl,batch){
         float grain=texture(ridgeMap,bark+groove*.02).r;
         rgb*=.53+.60*groove+.42*grain;
       }
-      color=vec4(rgb*light,1.);
+      color=vec4(rgb*light.rgb,kind== -1.?1.:light.a);
     }`);
   return job.program;
 }
-function createMeadow(gl,main){
+function createMeadow(gl,main,preload=false){
   const tiles=new Float32Array(101*4);
-  const pages=new Float32Array(18);
   let pending=false,program=null,u,geometry,release=0;
-  async function prepare(){
+  async function prepare(warming=false){
     pending=true;
     try{
       const batch=createShaderBatch(gl),p=meadowProgram(gl,batch);
       await batch.ready();
       if(gl.isContextLost())return;
       program=p;
-      // The vertex shader generates six triangles per clump from the IDs.
-      geometry=new THREE.InstancedBufferGeometry();
-      geometry.setDrawRange(0,18);
       u=Object.fromEntries(['ridgeMap','mosaic','closeHeight','coastAxes','patchUV','tiles[0]','groundFrame','groundDetail','lens','basis','weather','light','grove','sun','foliage','landUse','tileEye','district','pages[0]']
         .map(k=>[k,gl.getUniformLocation(program,k)]));
       dirty=true;
-    }catch(error){console.warn(error)}
+    }catch(error){
+      // One demand attempt after a failed optional warm-up, never a retry
+      // loop on every frame if the device cannot compile this program.
+      if(warming){pending=false;dirty=true}
+      console.warn(error);
+    }
   }
+  // Keep the prelinked pass across repeated descents, like the ground
+  // program. The vertex shader needs no vertex buffers for the clumps.
+  if(preload)prepare(true);
   function visible(f,fields,woods){
     const elevation=f.gain>0?f.floor/f.gain:0;
     const show=f.blend>.99&&f.alt*20000000<(woods?218:21)&&fields[0].texture&&elevation>1e-6&&elevation<.121;
     if(!show){
-      if(program&&!release)release=setTimeout(()=>{
-        geometry.dispose();geometry=null;
+      if(program&&!preload&&!release)release=setTimeout(()=>{
+        geometry?.dispose();geometry=null;
         releaseMapProgram(gl,program);program=null;pending=false;release=0;
       },4500);
       return false;
@@ -328,6 +341,7 @@ function createMeadow(gl,main){
     return !!program;
   }
   function draw(v,o,sky,patch,fields,axes){
+    geometry??=new THREE.InstancedBufferGeometry();
     const f=v.flight;
     gl.useProgram(program);
     gl.uniform1i(u.landUse,2);
@@ -346,7 +360,8 @@ function createMeadow(gl,main){
     const {east,south,alt}=districtLight(sky.sun,lat*RAD,lon);
     const day=o.shading?ease01((alt+.19)/.44):1;
     const b=o.brightness*.01;
-    gl.uniform3f(u.light,b*(.115+.885*day),b*(.19+.81*day),b*(.30+.7*day));
+    const reveal=o.woods?bindFoliage(gl,u.foliage,12):0;
+    gl.uniform4f(u.light,b*(.115+.885*day),b*(.19+.81*day),b*(.30+.7*day),reveal);
     groundFrame(gl,u.groundFrame,u.groundDetail,fields,f);
     const material=mapEngines.get(gl).materials.get(program);
     const pass=(id,vertices,roots)=>{
@@ -362,24 +377,16 @@ function createMeadow(gl,main){
       gl.uniform4fv(u['tiles[0]'],tiles,0,count);
       pass(0,18,count/4*196);
     }
-    const ready=o.woods&&bindFoliage(gl,u.foliage,12);
     gl.useProgram(main);
-    if(!ready)return;
+    if(!reveal)return;
     // The district starts a new depth buffer. Insert the canopy there
     // when present so distant traffic cannot be painted over a near trunk.
     // With no district, draw against the existing ray-marched depth.
-    return function canopy(anchor,stream,skyFade){
+    return function canopy(anchor,pages,skyFade){
       if(skyFade===1)return;
       gl.useProgram(program);
       if(anchor){
-        const {m:[a,b,c,d],ox,oy,left,top}=anchor,det=a*d-b*c;
-        pages.fill(0);
-        for(const [t,opacity] of stream){
-          const x=t.x-left,y=t.y-top;
-          if(x<0||y<0||x>=3||y>=3)continue;
-          const i=2*(x+3*y);
-          pages[i]=t.slot;pages[i+1]=opacity;
-        }
+        const {m:[a,b,c,d],ox,oy}=anchor,det=a*d-b*c;
         gl.uniform2fv(u['pages[0]'],pages);
         gl.uniform4f(u.district,d/det,-b/det,-c/det,a/det);
         gl.uniform2f(u.tileEye,ox,oy);
@@ -390,13 +397,19 @@ function createMeadow(gl,main){
       else gl.uniform4f(u.sun,-.69,-.47,.66,focal);
       const groves=groveTiles(tiles,rx,ry,v.s,v.c,h,n<112);
       gl.uniform4fv(u['tiles[0]'],tiles,0,groves);
-      if(h<106&&(!o.shading||alt>-.05)){
+      const shadow=h<106&&(!o.shading||alt>-.05);
+      if(shadow){
         material.depthWrite=false;material.blending=THREE.NormalBlending;material.transparent=true;
         pass(3,24,9*196);
-        material.depthWrite=true;material.blending=THREE.NoBlending;material.transparent=false;
+        material.depthWrite=true;
+      }
+      if(shadow||reveal<1){
+        material.blending=reveal<1?THREE.NormalBlending:THREE.NoBlending;
+        material.transparent=reveal<1;
       }
       pass(1,6,groves/4*196);
       if(h<32)pass(2,180,196);
+      if(reveal<1){material.blending=THREE.NoBlending;material.transparent=false}
       gl.useProgram(main);
     };
   }

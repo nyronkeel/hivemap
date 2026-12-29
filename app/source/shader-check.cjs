@@ -3,7 +3,7 @@
 const fs=require('node:fs'),{spawnSync}=require('node:child_process');
 const read=f=>fs.readFileSync(__dirname+'/../'+f+'.js','utf8');
 const Hive=require('../hive.js');
-const terrainRanges=['flight','inland','detail','center','rim','ground'];
+const terrainRanges=['flight','inland','detail','center','ground'];
 const surveys=new Set();
 const check={
   begin(name){
@@ -17,11 +17,8 @@ const check={
           throw Error('Wrong flight shader for '+name);
       }
       // A missing sector define would silently validate the full detail pass twice.
-      if(stage==='frag'&&(name==='center'||name==='rim')){
-        const flags=input.match(/^#define (?:CENTER|RIM)_PASS$/gm);
-        if(flags?.length!==1||flags[0]!=='#define '+name.toUpperCase()+'_PASS')
-          throw Error('Wrong terrain sector for '+name);
-      }
+      if(stage==='frag'&&name==='center'&&!/^#define CENTER_PASS$/m.test(input))
+        throw Error('Missing central terrain sector');
       // Exercise both WebGL 2 distance attachments, including the fallback
       // used without EXT_color_buffer_float. Validate both grid variants.
       const variants=[input];

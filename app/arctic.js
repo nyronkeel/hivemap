@@ -99,7 +99,7 @@ function createAtlas(invalidate){
     destination=key=inkKey='';ink=null;visible=ringVisible=hiveVisible=false;
     changes=null;changed=true;anchor=null;
   }
-  function update(v,enabled,earth,renderer,extraIslands,ringView,borders,gpu,neighbors,moving=false){
+  function update(v,enabled,earth,renderer,extraIslands,ringView,borders,gpu,neighbors,moving=false,resident=false){
     // A tile is located in the map plane, independently of camera rotation.
     // Quantise the origin so small pans never re-upload a full texture.
     const size=navigator.deviceMemory<=4||innerWidth<700?1280:1792;
@@ -110,18 +110,33 @@ function createAtlas(invalidate){
     const span=gpu&&moving?Math.max(768,Math.hypot(earth.width,earth.height)*1.12):size;
     const target=Math.ceil(Math.min(size*density,span)/64)*64;
     let width=gpu?target:earth.width,height=gpu?target:earth.height;
-    const distance=Math.hypot(v.flight.tx,v.flight.ty)*OUTER_RATIO;
+    const f=v.flight,distance=Math.hypot(f.tx,f.ty)*OUTER_RATIO;
+    const islands=extraIslands&&distance<1.1;
     const showBorders=gpu&&borders&&distance<.65&&v.flight.scale<150;
     const borderRadius=1060;
     let contour=showBorders&&v.r>borderRadius;
+    // Centre the tile window on the same inverse lookup as the shader.
+    // The guard band is in texture coordinates, independent of render scale.
+    const sample=gpu&&enabled&&distance>.835*OUTER_RATIO&&distance<1?
+      Hive.chartRadius(f.tx,f.ty,distance,true)/distance:1;
+    if(!moving||!gpu||!enabled)anchor=null;
+    const inside=anchor&&Math.max(Math.abs(anchor.dx-f.tx*sample*anchor.r),
+      Math.abs(anchor.dy-f.ty*sample*anchor.r))<(resident?Math.min(target,anchor.width):target)*.14;
+    if(resident){
+      // Reuse a matching window during gestures without fetching tiles.
+      // Leave pending tile notifications intact for the settled frame.
+      if(inside&&visible&&neighbors&&ringVisible===!!ringView&&
+        hiveVisible===(v.r/OUTER_RATIO>140)&&anchor.islands===islands&&
+        !anchor.contour&&!contour&&v.r/anchor.radius>.61&&v.r/anchor.radius<1.53)
+        return buffer.canvas;
+      enabled=false;anchor=null;
+    }
     // Below a quarter of a cell per viewport the resident overview already
     // exceeds screen resolution. Do not fetch or retain distant tiles.
     const useHive=enabled&&neighbors&&v.r*density/OUTER_RATIO>140;
     if(hiveVisible&&!useHive)hive.clear();
     hiveVisible=useHive;
-    if(!moving||!gpu||!enabled)anchor=null;
     if(gpu&&enabled){
-      const f=v.flight;
       const limit=neighbors&&distance>1.3?512:Math.hypot(f.tx,f.ty)<.14?32768:8192;
       const divisions=moving?1:3;
       const minimum=neighbors?(useHive?64:48):ringView?160:256;
@@ -133,15 +148,8 @@ function createAtlas(invalidate){
       if(anchor?.limit===limit&&anchor.minimum===minimum&&v.r/anchor.full>.61&&v.r/anchor.full<1.53)full=anchor.full;
       const ratio=Math.min(1,Math.ceil(size*density/64)*64/size);
       let r=full*ratio;
-      // Centre the tile window on the same inverse lookup as the shader.
-      // In the outer belts a few percent of a radius can exceed a whole
-      // screen at high zoom. Keep quantization in the original tile frame.
-      const sample=distance>.835*OUTER_RATIO&&distance<1?
-        Hive.chartRadius(f.tx,f.ty,distance,true)/distance:1;
       // Reuse the settled texture on a new drag. Keep the same guard band
       // as a moving window and never reuse a coarser level than requested.
-      const inside=anchor&&Math.max(Math.abs(anchor.dx-f.tx*sample*anchor.r),
-        Math.abs(anchor.dy-f.ty*sample*anchor.r))<target*.14;
       const keep=inside&&anchor.settled&&anchor.width>=target&&anchor.full>=minimum&&
         anchor.full<=limit&&anchor.r>=r&&anchor.r<=r*2.35;
       if(keep){width=height=anchor.width;r=full=anchor.r}
@@ -160,7 +168,7 @@ function createAtlas(invalidate){
       // Retain existing ink only on an unchanged window, never on release
       // or after an explicit toggle, and for at most a 20% zoom-out.
       if(showBorders&&moving&&pinned&&anchor.contour&&anchor.width===width&&v.r>borderRadius*.8)contour=true;
-      anchor={r,dx,dy,limit,minimum,full,width,contour,settled:!moving||keep};
+      anchor={r,dx,dy,limit,minimum,full,width,contour,islands,radius:v.r,settled:!moving||keep};
       const x=width/2-dx,y=height/2-dy;
       v={x,y,r,a:0,s:1,c:0,adjusted:true};
       if(ringView)ringView={...v,r:r/OUTER_RATIO};
@@ -177,7 +185,6 @@ function createAtlas(invalidate){
       return null;
     }
     visible=true;
-    const islands=extraIslands&&distance<1.1;
     const id=[contour,contour&&countryLines.version,islands,v.x,v.y,v.r,v.a,v.s,ringVisible,hiveVisible,
       ringView?.x,ringView?.y,ringView?.r,ringView?.a,ringView?.s,
       width,height,gpu?0:innerWidth,gpu?0:innerHeight].join('/');

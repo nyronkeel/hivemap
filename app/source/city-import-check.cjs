@@ -21,7 +21,8 @@ try{
   const file=path.join(tmp,'footprints.geojsonl');
   const box=d=>[[-d,-d],[-d,d],[d,d],[d,-d],[-d,-d]];
   fs.writeFileSync(file,JSON.stringify({type:'Feature',id:9000000001,
-    properties:{height:17.3,min_height:3.1},geometry:{type:'Polygon',coordinates:[box(.0002),box(.0001)]}})+'\n');
+    properties:{height:17.3,min_height:3.1,'roof:shape':'flat','roof:material':' ',roof_material:'bitumen'},
+    geometry:{type:'Polygon',coordinates:[box(.0002),box(.0001)]}})+'\n');
   const pack=(...extra)=>spawnSync('python3',['-B',path.join(__dirname,'city-import.py'),file,
     '--source','Fixture','--version','1','--license','CC0-1.0','--output',tmp,...extra],{encoding:'utf8',timeout:5000});
   const result=pack();assert.equal(result.status,0,result.stderr);
@@ -33,6 +34,8 @@ try{
     assert.equal(data.buildings.length,1);
     const [b]=data.buildings;
     assert.equal(b.id,9000000001);assert.equal(b.height,17.3);assert.equal(b.minHeight,3.1);
+    assert.equal(b.roofShape,'flat');assert.equal(b.roofMaterial,'bitumen');
+    assert.equal(b.flatFinish,'membrane');
     assert.equal(b.rings.length,2);assert(area(b.rings[0])>0&&area(b.rings[1])<0);
     const rings=b.rings.map(r=>r.map(([u,v])=>[x+u,y+v]));
     expected??=rings;assert.deepEqual(rings,expected);
@@ -192,10 +195,11 @@ class Canvas{
   save(){} restore(){} translate(){} scale(){}
   getImageData(x,y,w,h){return {data:new Uint8ClampedArray(w*h*4)}}
 }
-let message;
+let message,decodes=0;
+function countDecode(...args){decodes++;return decodeCity(...args)}
 const self={postMessage:m=>message=m};
 Function('self','Path2D','OffscreenCanvas','decodeCity','cityMesh',source('city-worker')+
-  ';cityWorker()')(self,Path,Canvas,decodeCity,cityMesh);
+  ';cityWorker()')(self,Path,Canvas,countDecode,cityMesh);
 (async()=>{
   await self.onmessage({data:{z:14,x,y,span,southSpan:span,size:512,bytes,focus,infill,dry}});
   assert(!message.error,message.error);
@@ -208,16 +212,22 @@ Function('self','Path2D','OffscreenCanvas','decodeCity','cityMesh',source('city-
   // Compare only the shared central junction in metres. The larger
   // street inset may contain additional intersections at its edges.
   const [ax,ay]=geo.tile(40.7242430,-73.9977865);
-  async function corner(width){
+  async function corner(width,source='original'){
     crossings=[];
     await self.onmessage({data:{z:14,x,y,span,southSpan:span,size:512,bytes,infill,dry,
-      focus:{x:ax-x,y:ay-y},patch:true,width}});
+      focus:{x:ax-x,y:ay-y},patch:true,width,source}});
     assert(!message.error,message.error);
     return crossings.map(p=>p.map(c=>Math.round((c/1024-.5)*width*100)))
       .filter(([x,y])=>Math.hypot(x,y)<1700).sort();
   }
+  const before=decodes;
   const prince=await corner(88);
   assert(prince.length>=8,'missing Broadway crossing');
   assert.deepEqual(await corner(194),prince,'crossings moved when the street inset changed');
+  assert.equal(decodes,before+1,'repeated patches only decode once');
+  assert.deepEqual(await corner(88,'updated'),prince);
+  assert.equal(decodes,before+2,'new source at same tile must decode again');
+  assert.deepEqual(await corner(88),prince);
+  assert.equal(decodes,before+3,'retain at most one prepared street source');
   console.log('OK — NYC survey, mixed worker, courtyard, four seams, protected originals,',counts.buildings,'buildings');
 })().catch(err=>{console.error(err);process.exitCode=1});

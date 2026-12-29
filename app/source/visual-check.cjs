@@ -83,6 +83,60 @@ async function cacheTest(){
   await assert.rejects(missing('ledge',512),/HTTP 404/)
   console.log('Map annotation horizon, failed image retry and offline hive re-entry OK')
 }
+async function surfaceStreamTest(){
+  const code=read('surface');
+  const start=code.indexOf('  const dayTexture='),end=code.indexOf('  draw.terrainLinks=0;',start);
+  const setup=Function('gl',code.slice(start,end)+';return {uploadBase,dayTexture}');
+  const init=Function('window','location','fetch','createImageBitmap',
+    'let moon;const makeMoon=x=>x;\n'+read('resources')+'\nreturn loadSurfaceImages');
+  for(const fail of [false,true]){
+    let resume,offline=false,bytes=0,peak=0,requests=0;
+    const day=new Promise(resolve=>{resume=resolve});
+    const load=init({},{protocol:'http:'},async src=>{
+      requests++;assert(!offline);return {ok:true,blob:async()=>src};
+    },async (src,{resizeWidth:width,resizeHeight:height})=>{
+      // The first independent upload can succeed while day is still pending.
+      if(src.endsWith('day.jpg'))await day;
+      if(src.endsWith('land.png'))resume();
+      bytes+=width*height*4;peak=Math.max(peak,bytes);
+      return {src,width,height,close(){
+        assert(this.width);this.width=0;bytes-=width*height*4;
+      }};
+    });
+    const bound=[],slices=[];
+    let slot;
+    const {uploadBase,dayTexture}=setup(new Proxy({
+      TEXTURE0:0,createTexture:()=>({}),activeTexture:i=>{slot=i},
+      bindTexture:(_,tex)=>{bound[slot]=tex},
+      texSubImage3D:(...a)=>slices.push(a.at(-1).src),
+      texImage2D(){
+        if(fail&&slot===2)throw Error('lost before day');
+      }
+    },{get:(o,k)=>o[k]??(()=>{})}));
+    const base={};
+    base.ready=load(false,true,base);
+    if(fail){
+      await assert.rejects(uploadBase(base),/lost before day/);
+      const partial=await base.ready;
+      assert(base.partial&&partial.day&&!partial.ice);
+      for(const img of Object.values(partial))img.close();
+      offline=true;
+      const recovered=await load(true,false);
+      assert.deepEqual(Object.keys(recovered).sort(),['day','elevation','ice','land','lights','overview','pack']);
+      for(const img of Object.values(recovered))img.close();
+    }else{
+      const images=await uploadBase(base);
+      assert.deepEqual(Object.keys(images).sort(),['elevation','realms']);
+      assert.equal(bound[0],dayTexture);
+      assert.equal(bound.filter(Boolean).length,8);
+      assert.deepEqual(slices.map(s=>s.split('/').pop()),['elevation-gpu.png','pack.png','materials.jpg']);
+      assert(peak<=64*1024*1024,'decoded maps accumulated before upload');
+      for(const img of Object.values(images))img.close();
+    }
+    assert.equal(requests,10);assert.equal(bytes,0);assert.equal(base.upload,null);
+  }
+  console.log('Out-of-order texture upload and offline Canvas recovery OK');
+}
 async function surfaceTest(){
   const init=Function('window','location','fetch','createImageBitmap',
     'let moon;const makeMoon=x=>x;\n'+read('resources')+'\nreturn loadSurfaceImages');
@@ -141,4 +195,4 @@ async function surfaceTest(){
   }
   console.log('Canvas and WebGL load the same chart at both resolutions, including the first frame');
 }
-Promise.all([cacheTest(),surfaceTest()]).catch(e=>{console.error(e);process.exitCode=1})
+Promise.all([cacheTest(),surfaceTest(),surfaceStreamTest()]).catch(e=>{console.error(e);process.exitCode=1})

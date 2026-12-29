@@ -215,7 +215,7 @@ function cityReliefSource(){
   // Rebuild those placeholders when even the coarse map becomes available.
   return typeof dem==='undefined'||!dem?null:dem.reliefSource?.()??'';
 }
-function cityStream(accept,discard,heights,detail){
+function cityStream(accept,discard,heights,detail,hidden){
   const tiles=new Map(),dem=new Map();
   // Five open requests in total. Overlap the worker's current job with
   // a bounded window of downloads; never enqueue several meshes in JS.
@@ -224,7 +224,17 @@ function cityStream(accept,discard,heights,detail){
   const pendingHeights=[];
   let reliefSource='';
   let grid='',worker,active,anchor,queue=[],serial=0,demReady=false;
-  let closeRequest,workerTimeout,cacheBytes=0,stitchPending=false;
+  // Tile inputs are immutable snapshots. Identify their original objects
+  // before making the worker transfer copy. Never pin evicted buffers.
+  const sourceIds=new WeakMap();
+  let nextSource=0;
+  function revision(value){
+    if(!value)return 0;
+    let id=sourceIds.get(value);
+    if(!id)sourceIds.set(value,id=++nextSource);
+    return id;
+  }
+  let closeRequest,workerTimeout,cacheBytes=0,stitchPending,partialAt;
   const cooldown=new Map();
   let template,discover,refreshAt=0;
   function forget(key){
@@ -375,6 +385,11 @@ function cityStream(accept,discard,heights,detail){
     if(data.byteLength>limit)fail('decode');
     return data;
   }
+  function startWorker(){
+    const src=[decodeCity,cityMesh,cityWorker].map(fn=>fn.toString()).join('\n')+'\ncityWorker();';
+    const url=URL.createObjectURL(new Blob([src],{type:'text/javascript'}));
+    try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
+  }
   function releaseWorker(){
     clearTimeout(workerTimeout);worker?.terminate();worker=null;active=null;
   }
@@ -388,6 +403,7 @@ function cityStream(accept,discard,heights,detail){
   }
   function reset(){
     grid='';queue.length=pendingHeights.length=0;closeRequest=null;
+    stitchPending=partialAt=undefined;
     discover?.ctrl.abort();discover=null;
     for(const entry of tiles.values()){entry.ctrl?.abort();discard(entry)}
     for(const t of dem.values())t.ctrl?.abort();
@@ -420,11 +436,7 @@ function cityStream(accept,discard,heights,detail){
       pump();
     };
     try{
-      if(!worker){
-        const src=[decodeCity,cityMesh,cityWorker].map(fn=>fn.toString()).join('\n')+'\ncityWorker();';
-        const url=URL.createObjectURL(new Blob([src],{type:'text/javascript'}));
-        try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
-      }
+      if(!worker)startWorker();
       worker.onmessage=e=>{if(e.data.id===id)finish(e.data)};
       worker.onerror=worker.onmessageerror=()=>{
         if(id!==serial||active!==t)return;
@@ -453,7 +465,11 @@ function cityStream(accept,discard,heights,detail){
       // Reuse the same catalogue snapshot for the street inset, even if
       // more districts have become available while walking this tile.
       if(CityGeo.extensions.has(t.key))t.infill??=CityGeo.regions(x,y);
-      worker.postMessage({id,bytes:buffer,z:14,x,y,focus,size:anchor.size,span,southSpan:t.southSpan,
+      // A late coastline, a newly merged provider or a refreshed tile
+      // invalidates the prepared street geometry even at the same XYZ.
+      const source=close?[t.key,revision(t.districts||t.buffer),revision(t.infill),
+        revision(t.dry),...(t.layers||[]).map(revision)].join(':'):undefined;
+      worker.postMessage({id,source,bytes:buffer,z:14,x,y,focus,size:anchor.size,span,southSpan:t.southSpan,
         layers:t.layers,canFill:t.canFill&&!close,census:close?undefined:t.census,
         districts:t.districts,infill:t.infill,dry:t.dry,patch:!!close,width:close?.width,bands:close?.bands,refine},[buffer]);
     }catch{finish()}
@@ -475,10 +491,13 @@ function cityStream(accept,discard,heights,detail){
       if(t.ctrl)busy++;
       if(t.ctrl||t.buffer)ahead++;
     }
+    // Reserve room for up to three vectors online. Count only outstanding
+    // elevation requests against the other two slots, even on approach.
+    const reserve=anchor.online&&queue.some(v=>!v.ctrl&&!v.buffer&&v!==active)
+      ?Math.max(0,maxAhead-busy):0;
     for(const t of dem.values())if(t.ctrl)busy++;
-    const limit=anchor.online&&queue.some(v=>!v.ctrl&&!v.buffer&&v!==active)?2:maxRequests;
     for(const t of dem.values()){
-      if(busy>=limit)break;
+      if(busy>=maxRequests-reserve)break;
       if(!t.ctrl&&!t.error&&!t.pixels){busy++;load(t,false)}
     }
     for(const t of closeRequest?[closeRequest.t,...queue]:queue){
@@ -581,17 +600,25 @@ function cityStream(accept,discard,heights,detail){
       out[i]=z>>16;out[i+1]=z>>8;out[i+2]=z;
     }
   }
-  function stitch(carried=false){
-    stitchPending=false;
+  function stitch(carried=false,canWait=false){
+    stitchPending=undefined;
     if(!grid)return;
-    // A prefetched grid can span multiple frames. Reconcile all fallback
-    // tiles before publishing it, leaving measured parents untouched.
-    reliefSource=cityReliefSource();
-    for(const t of tiles.values())if(t.relief&&t.reliefSource!==reliefSource)relief(t);
     const center=[...tiles.values()].find(t=>t.x===anchor.left+1&&t.y===anchor.top+1);
     if(!center||!carried&&!demReady&&!center.relief&&!dem.get(center.parent)?.pixels)return;
     const available=[...tiles.values()].filter(t=>t.relief||dem.get(t.parent)?.pixels);
     if(!available.length)return;
+    // While flying to a hidden district, keep the parent tiles themselves
+    // until the last arrives or the next draw consumes the partial grid.
+    // Keep the first ready time so the flight doesn't restart the fade.
+    if(canWait&&available.length<tiles.size&&hidden?.()){
+      partialAt??=performance.now();
+      dirty=true;
+      return;
+    }
+    // A prefetched grid can span multiple frames. Reconcile all fallback
+    // tiles before publishing it, leaving measured parents untouched.
+    reliefSource=cityReliefSource();
+    for(const t of tiles.values())if(t.relief&&t.reliefSource!==reliefSource)relief(t);
     const out=new Uint8Array(192*192*4);
     const words=new Uint32Array(out.buffer);
     for(const t of available){
@@ -644,12 +671,20 @@ function cityStream(accept,discard,heights,detail){
         else words.fill(edge[side?j:0],dst,dst+64);
       }
     }
-    demReady=true;heights(out);dirty=true;
+    const readyAt=partialAt;
+    partialAt=undefined;
+    demReady=true;heights(out,readyAt);dirty=true;
+  }
+  function flush(){
+    if(partialAt!==undefined)stitch();
   }
   function scheduleStitch(){
     if(stitchPending)return;
-    stitchPending=true;
-    Promise.resolve().then(stitch);
+    // A synchronous window shift can publish the carried grid before a
+    // cache hit's microtask runs. Never replay that task on a new window.
+    const publish=()=>{if(stitchPending===publish)stitch(false,true)};
+    stitchPending=publish;
+    Promise.resolve().then(publish);
   }
   async function unpackDem(data,signal,large=false){
     const bitmap=await createImageBitmap(new Blob([data],{type:large?'image/webp':'image/png'}),{colorSpaceConversion:'none'});
@@ -828,7 +863,8 @@ function cityStream(accept,discard,heights,detail){
       }
       return;
     }
-    const carried=demReady;
+    const cold=!grid,carried=demReady||partialAt!==undefined;
+    stitchPending=partialAt=undefined;
     grid=key;cancelDetail();demReady=false;
     if(discover&&![...tiles.values()].some(t=>t.ctrl&&t.x>=f.left&&t.x<f.left+3&&t.y>=f.top&&t.y<f.top+3)){
       discover.ctrl.abort();discover=null;
@@ -859,6 +895,17 @@ function cityStream(accept,discard,heights,detail){
     for(const [k,t] of dem)if(!parents.has(k)){t.ctrl?.abort();dem.delete(k)}
     for(const t of queue)if(parents.has(t.parent)&&!dem.has(t.parent))dem.set(t.parent,{key:t.parent});
     for(const k of parents)if(!dem.has(k))dem.set(k,{key:k});
+    // On a cold approach let the nearest bundled vector start ahead of
+    // the DEM parents. pump() counts its controller against both limits.
+    // Parse the one shared decoder while the first bytes are in flight.
+    if(cold&&f.ahead&&queue.length&&CityGeo.seeds.has(queue[0].key)){
+      load(queue[0],true);
+      try{
+        startWorker();
+        const early=worker;
+        early.onerror=()=>{if(worker===early&&!active)releaseWorker()};
+      }catch{ /* decode() still handles a denied or unavailable worker. */ }
+    }
     // Panning across a cached parent must not briefly flatten the terrain.
     // Publish a carried-over window before returning to the WebGL pass.
     if(!f.ahead||parents.size||!pendingHeights.length){
@@ -894,5 +941,5 @@ function cityStream(accept,discard,heights,detail){
     return !!(active||queue.length||closeRequest||pendingHeights.length||
       [...tiles.values(),...dem.values()].some(t=>t.ctrl));
   }
-  return {tiles,update,reset,refine,extend,issue,loading,demReady:()=>demReady,demFailed:()=>[...dem.values()].some(t=>t.error)};
+  return {tiles,update,reset,flush,refine,extend,issue,loading,demReady:()=>demReady,demFailed:()=>[...dem.values()].some(t=>t.error)};
 }

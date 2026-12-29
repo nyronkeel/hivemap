@@ -104,7 +104,10 @@ const {names:exported,markStillWater,palette,waterRoute}=Function(fs.readFileSyn
     ...named('transportation',2,{class:'path',surface:'grass'}),
     ...named('transportation',2,{class:'track',surface:'sand'}),
     ...named('building',3,{'roof:shape':'flat','roof:material':'gravel'}),
-    ...named('buildings',3,{roof_shape:'flat',roof_material:'zinc'})
+    ...named('buildings',3,{roof_shape:'flat',roof_material:'zinc'}),
+    ...named('building',3,{'roof:shape':' Gabled ','roof:material':'SLATE',roof_shape:'flat'}),
+    ...named('buildings',3,{roof_shape:'hipped',roof_material:'roof_tiles'}),
+    ...named('building',3,{'roof:shape':'mansard','roof:material':'copper',roof_material:'gravel'})
   ]),14,0,0);
   assert.deepEqual(district.areas.map(a=>[a.kind,a.finish]),[
     ['paved',undefined],['water',undefined],['paved','pavers']]);
@@ -112,7 +115,9 @@ const {names:exported,markStillWater,palette,waterRoute}=Function(fs.readFileSyn
     ['path','gravel'],['path','asphalt'],['path','turf'],['track','sandyPath']]);
   assert.notEqual(palette.turf,palette.grass);
   assert.notEqual(palette.sandyPath,palette.sand);
-  assert.deepEqual(district.buildings.map(b=>[b.roofShape,b.flatFinish]),[['flat','gravel'],['flat','metal']]);
+  assert.deepEqual(district.buildings.map(b=>[b.roofShape,b.roofMaterial,b.flatFinish]),[
+    ['flat','gravel','gravel'],['flat','zinc','metal'],['gabled','slate',undefined],
+    ['hipped','roof_tiles',undefined],['mansard','copper','metal']]);
   for(const [kind,tone] of Object.entries(palette)){
     if(!tone)continue;
     const [red,green]=Buffer.from(tone.slice(1),'hex');

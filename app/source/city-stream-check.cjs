@@ -45,9 +45,9 @@ function fetch(url,{signal,credentials}){
 class Worker{
   constructor(){workers++}
   terminate(){workers--}
-  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry,bands,refine,width}){
+  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry,bands,refine,width,source}){
     const key=Buffer.from(bytes).subarray(0,32).toString().replace(/\0+$/,'');
-    jobs.push({key,x,y,z,patch,focus,size,census,dry,bands,refine,width});
+    jobs.push({key,x,y,z,patch,focus,size,census,dry,bands,refine,width,source});
     structuredClone(bytes,{transfer:[bytes]});
     maxJobs=Math.max(maxJobs,++running);
     queueMicrotask(()=>{running--;this.onmessage({data:{id,pixels:new Uint8Array(4)}})});
@@ -104,6 +104,55 @@ function register(x,y){
     const u=(i+16384)%16384;
     g.seeds.add('14/'+u+'/'+j);g.seeds.add('12/'+(u>>2)+'/'+(j>>2));
   }
+}
+
+async function checkLanding(a,b){
+  const uploaded=[];
+  let hidden=true;
+  const flight=cityStream(()=>{},()=>{},(bytes,at)=>uploaded.push({bytes:Buffer.from(bytes),at}),()=>{},()=>hidden);
+  const approach={...a,ahead:true};
+  hold=key=>key.startsWith('12/');
+  const center=()=>[...pending].find(r=>r.key==='12/1250/1500').release();
+  flight.update(approach);await next();
+  const begin=performance.now();
+  center();await next();
+  const ready=performance.now();
+  assert.equal(pending.size,3);
+  for(const parent of [...pending]){
+    assert(!flight.demReady());assert.equal(uploaded.length,0);
+    parent.release();await next();
+  }
+  flight.flush();
+  assert(flight.demReady());assert.equal(uploaded.length,1);
+  assert(uploaded[0].at>=begin&&uploaded[0].at<=ready,'preserve the centre arrival time');
+  assert(uploaded[0].bytes.equals(raster(a.left*64,a.top*64,192)));
+  flight.reset();
+
+  // The lens reaches the centre before any of the other parents arrive.
+  flight.update(approach);await next();center();await next();
+  assert.equal(uploaded.length,1);
+  flight.flush();flight.flush();
+  assert(flight.demReady());assert.equal(uploaded.length,2);
+  assert(uploaded[1].bytes.equals(raster(a.left*64,a.top*64,192,127)));
+  hidden=false;flight.update(a);
+  for(const parent of [...pending]){parent.release();await next()}
+  assert.equal(uploaded.length,5,'publish each visible refinement');
+  assert(uploaded.at(-1).bytes.equals(uploaded[0].bytes));
+
+  // Return from a different district with the four parents cached. A
+  // synchronous pan must supersede the queued upload for the old origin.
+  hold=()=>false;
+  flight.update(at(7003,8003));await next();
+  flight.update(a);flight.update(b);
+  const count=uploaded.length;
+  assert(uploaded.at(-1).bytes.equals(raster(b.left*64,b.top*64,192)));
+  await next();assert.equal(uploaded.length,count);
+  flight.reset();
+  hidden=true;hold=key=>key.startsWith('12/');
+  flight.update(approach);await next();center();await next();
+  flight.reset();flight.flush();await next();
+  assert.equal(uploaded.length,count,'cancel partial terrain on reset');
+  assert.equal(pending.size,0);
 }
 
 async function test(){
@@ -239,6 +288,7 @@ async function test(){
   assert.equal(extended.key,centre.key);assert.equal(extended.patch,true);
   assert.deepEqual(extended.bands,bands);assert.deepEqual(extended.focus,bands[0]);
   assert.equal(extended.refine,false,'distance bands do not rebuild dense buildings');
+  assert(extended.source&&extended.source===nearby.source,'reuse the same input across distance bands');
   assert.equal(nearby.width,88);assert.equal(nearby.bands,undefined);
   assert(nearby.refine);assert.equal(centre.lastFocus,nearby.focus);
   assert.equal(patches.at(-2).t,centre);assert.deepEqual(patches.at(-2).bands,bands);
@@ -249,6 +299,15 @@ async function test(){
   assert.equal(requests.length,18,'a cache miss must not trigger a repeat download');
   assert.equal(jobs.length,startBands+2);
   assert.equal(maxJobs,1);
+
+  // A new coast or provider invalidates street geometry at identical XYZ.
+  centre.dry=new Uint8Array(169).fill(1);
+  assert(stream.extend(centre,bands));await next();
+  const afterCoast=jobs.at(-1).source;
+  assert.notEqual(afterCoast,nearby.source);
+  centre.layers=[new ArrayBuffer(16)];
+  assert(stream.extend(centre,bands));await next();
+  assert.notEqual(jobs.at(-1).source,afterCoast);
 
   // Abandon an entire region in flight and ignore all its failed callbacks.
   const n=accepted.length,h=maps.length;
@@ -275,7 +334,9 @@ async function test(){
   assert([...stream.tiles.values()].every(t=>t.born&&!t.error));
   assert(stream.refine(3141.5,5926.5,194));await next();
   assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'');
+  const districtSource=jobs.at(-1).source;
   assert(stream.extend(stream.tiles.get('14/3141/5926'),bands));await next();
+  assert(districtSource&&districtSource===jobs.at(-1).source,'a fresh empty buffer preserves the district');
   assert.equal(jobs.at(-1).key,'');assert.deepEqual(jobs.at(-1).bands,bands);
   assert.equal(requests.length,count,'generated streets stay offline at every distance');
   stream.reset();
@@ -327,6 +388,7 @@ async function test(){
   stream.reset();assert.equal(workers,0);assert(!stream.demReady());
   assert.equal(pending.size,0);
 
+  await checkLanding(a,b);
   // Requests wrap at ±180°, but retained tiles keep their local window X.
   hold=()=>false;
   for(const x of [0,16383])for(const y of [6003,6004]){

@@ -95,7 +95,7 @@ async function startLocalWeather(meteo){
   });
 }
 
-async function loadImage(src,w,aspect=.5,cache,signal){
+async function loadImage(src,w,aspect=.5,cache,signal,premultiplyAlpha='default'){
   const h=Math.round(w*aspect);
   let data;
   // Decode directly at the texture size so several full camera frames
@@ -117,7 +117,7 @@ async function loadImage(src,w,aspect=.5,cache,signal){
         if(!response.ok)throw Error('HTTP '+response.status);
         data=await response.blob();
       }
-      const bitmap=await createImageBitmap(data,{resizeWidth:w,resizeHeight:h,resizeQuality:'medium'});
+      const bitmap=await createImageBitmap(data,{resizeWidth:w,resizeHeight:h,resizeQuality:'medium',premultiplyAlpha});
       cache?.set(src,data);
       return bitmap;
     }catch(error){
@@ -272,7 +272,7 @@ function streamHive(draw,{compact,starting,alive,preview,prepare,finish,release}
 // Retain the compressed base responses within this document only. A
 // renderer rebuild must work even when connectivity has since dropped.
 const surfaceBlobs=new Map();
-async function loadSurfaceImages(small,webgl=true){
+async function loadSurfaceImages(small,webgl=true,base){
   atlasBoot.decodeStartMs=performance.now();
   if(location.protocol==='file:'){
     const scripts=[];
@@ -282,7 +282,9 @@ async function loadSurfaceImages(small,webgl=true){
   }
   const cache=location.protocol==='file:'?null:surfaceBlobs;
   const width=small?2048:4096;
-  const images={},queue=['day','elevation','ice','pack','lights','land','overview'];
+  // Send independent maps first. Keep the three slices of the height
+  // array together at the end, alongside the two CPU height sources.
+  const images={},queue=['day','ice','lights','land','overview','elevation','pack'];
   // Canvas never reads the height mask or the fine detail sampler.
   if(webgl)queue.push('realms','materials');
   // Lunar albedo needs a synchronous pixel read. Decode the large maps
@@ -322,8 +324,12 @@ async function loadSurfaceImages(small,webgl=true){
       const size=k==='day'||k==='land'?width:k==='lights'?Math.min(width,3072):
         k==='moon'?800:k==='overview'&&small?1536:k==='realms'&&small?1024:k==='ice'&&small?1280:2048;
       const image=await loadImage(source(k),size,k==='ice'?.75:k==='overview'||k==='realms'?1:.5,cache);
-      if(k==='moon'){moon=makeMoon(image);image.close?.()}
-      else images[k]=image;
+      if(k==='moon'){
+        try{moon=makeMoon(image)}finally{image.close?.()}
+        continue;
+      }
+      images[k]=image;
+      if(base?.upload)base.upload(images,k);
     }
   }
   const results=await Promise.allSettled([decode(),decode()]);

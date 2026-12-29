@@ -77,11 +77,22 @@ async function countryLineBuffer(){
   if(typeof atlasAsset==='function')encoded=atlasAsset('lines');
   else{
     if(location.protocol!=='file:'){
-      try{
-        const res=await fetch('terrain/base/lines.bin',{signal:AbortSignal.timeout(9000)});
-        if(res.ok)return await res.arrayBuffer();
-        await res.body?.cancel();
-      }catch{ /* The local sidecar also works on hosts that block .bin. */ }
+      // The binary is 1.5 MiB. Give a body already in flight its own
+      // deadline instead of discarding it nine seconds after departure.
+      for(let attempt=0;attempt<2;attempt++){
+        const request=new AbortController(),cancel=()=>request.abort();
+        let timer=setTimeout(cancel,9000);
+        try{
+          const res=await fetch('terrain/base/lines.bin',{signal:request.signal});
+          if(!res.ok){await res.body?.cancel();break}
+          clearTimeout(timer);
+          timer=setTimeout(cancel,30000);
+          return await res.arrayBuffer();
+        }catch(error){
+          // A denied or unsupported binary should use the sidecar directly.
+          if(!request.signal.aborted&&error?.name!=='TimeoutError')break;
+        }finally{clearTimeout(timer)}
+      }
     }
     await atlasScript('terrain/base/lines.js');
     encoded=globalThis.atlasPackedLines;
@@ -94,6 +105,14 @@ async function countryLineBuffer(){
   return out.buffer;
 }
 let countryRequest,countryData,countryRetry=0;
+function prefetchCountryPaths(view,destination){
+  if(countryData||countryRequest||!destination?.adjusted||destination.r<=1000)return;
+  const target=destination.flight;
+  // A flight ending at street level crosses the country band on the way.
+  // Don't queue a world download for a local pan or a neighboring cell.
+  if(Math.min(view.flight.scale,target.scale)<150&&Math.hypot(target.tx,target.ty)*OUTER_RATIO<.65)
+    prepareCountryPaths();
+}
 function prepareCountryPaths(){
   if(!countryRequest&&performance.now()>=countryRetry){
     countryRequest=countryLineBuffer().then(buffer=>{

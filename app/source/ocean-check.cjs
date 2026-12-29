@@ -26,6 +26,35 @@ const o=model.defaults;
 const view={a:0,x:460,y:370,r:40,flight:{tx:0,ty:0,ex:0,ey:0,ratio:Carto.OUTER_RATIO},zoom:.09};
 const pose=opts=>model.shellPose(view,opts,920,740);
 near(model.oceanState(view,o).level,2.32);
+// Shrinking the viewport during a gesture must not churn colour/depth
+// attachments. Never sample beyond the allocated size or keep a large
+// allocation indefinitely after rotation or settling.
+{
+  const setup=Function('Hive','waterGLSL','hiveSurfGLSL','caveSunGLSL',sea+';return createOcean');
+  let live=0;
+  const gl={
+    FRAMEBUFFER_COMPLETE:1,checkFramebufferStatus(){return 1},
+    createFramebuffer(){return {}},bindFramebuffer(){},deleteFramebuffer(){},
+    createTexture(){live++;return {}},deleteTexture(){live--},activeTexture(){},
+    bindTexture(){},texParameteri(){},texStorage2D(){},framebufferTexture2D(){}
+  };
+  const ocean=setup(Hive,'','','')(gl,null,{begin:()=>({shader(){}}),afterLink(){}});
+  function resize(w,h,moving=true){
+    gl.drawingBufferWidth=w;gl.drawingBufferHeight=h;
+    assert(ocean.begin(view,{...o,ocean:true,moving},null));
+    assert.equal(live,2);
+    return ocean.framebuffer;
+  }
+  const full=resize(391,802,false);
+  for(const [w,h] of [[353,723],[314,644],[280,575],[391,802]])assert.equal(resize(w,h),full);
+  const smaller=resize(280,575,false);
+  assert.notEqual(smaller,full);
+  assert.equal(resize(280,575,false),smaller);
+  assert.notEqual(resize(575,280),smaller);
+  assert.notEqual(resize(1600,1000),resize(800,500));
+  ocean.release();ocean.release();
+  assert.equal(live,0);
+}
 near(model.domeZ(o,0)*model.MODEL_RADIUS_KM,16000);
 near(model.orbitHeight(o,'sun',0)*model.MODEL_RADIUS_KM,6000);
 near(model.orbitHeight(o,'moon',0)*model.MODEL_RADIUS_KM,5500);
@@ -58,7 +87,15 @@ assert.doesNotMatch(glass,/cellDayGLSL|cellDayBinding|\bin float owner\b/);
 const samples=[];
 let maximum=0;
 for(const chart of [false,true]){
-  const {batches,indices,data,elevation}=model.shellMesh(Hive.cells,chart);
+  const {batches,indices,data,elevation,colony}=model.shellMesh(Hive.cells,chart);
+  const half=colony.length/2,used=new Set();
+  assert(half>0&&half<indices.length/4);
+  for(let i=0;i<half;i+=3){
+    const a=colony[i],b=colony[i+1],c=colony[i+2];
+    assert(a!==b&&b!==c&&a!==c&&Math.max(a,b,c)<data.length/6);
+    assert(colony[half+i]===a&&colony[half+i+1]===c&&colony[half+i+2]===b);
+    used.add(a);used.add(b);used.add(c);
+  }
   const profile=new Uint8Array(elevation.buffer,elevation.byteLength,data.length/6);
   const corners=new Uint8Array(elevation.buffer,elevation.byteLength+profile.length,profile.length);
   assert.equal(elevation.buffer.byteLength,14*profile.length);
@@ -71,18 +108,32 @@ for(const chart of [false,true]){
     counts[b.kind]++;
     if(b.kind===1)owners[b.cell.id]++;
     const begin=b.offset/indices.BYTES_PER_ELEMENT;
-    const first=indices[begin];
+    const triangles=indices.subarray(begin,begin+b.count);
+    assert.equal(triangles.length,b.count);
+    assert(triangles.length>0&&triangles.length%3===0);
+    const first=triangles[0];
     const end=j+1<batches.length?indices[begin+b.count]:data.length/6;
     if(b.kind===0){
       assert.equal(profile[first],0);
       assert.equal(profile[end-1],240);
       for(let i=0;i<b.cell.edge.length;i++)
         assert.equal(corners[end-b.cell.edge.length+i]===0,i%12===0,'false glass joint');
-      assert(b.coarse.some(i=>profile[i]===120),'moving mesh lost the glass seam');
+      const seam=new Set(triangles.filter(i=>profile[i]===120));
+      assert.equal(seam.size,b.cell.edge.length,'incomplete glass seam');
     }
     const valid=i=>i>=first&&i<end;
-    assert(indices.subarray(begin,begin+b.count).every(valid)&&b.coarse.every(valid));
-    assert(b.coarse.length>0&&b.coarse.length<b.count);
+    assert(used.has(first),'missing neighbouring crown '+b.serial);
+    if(!b.kind){
+      const n=b.cell.edge.length;
+      for(let i=end-n;i<end;i+=6){
+        assert(used.has(i),'missing neighbouring socket '+b.serial);
+        assert(used.has(i-n)&&profile[i-n]===219,'missing ice contact '+b.serial);
+        assert.equal(data[6*i],data[6*(i-n)]);
+        assert.equal(data[6*i+1],data[6*(i-n)+1]);
+        assert(elevation[3*(i-n)]>elevation[3*i]);
+      }
+    }
+    assert(triangles.every(valid));
     if(chart){
       const r=b.kind===2?233/448:123/448;
       const x=data[6*end-6],y=data[6*end-5],d=Math.hypot(x,y);
@@ -116,7 +167,7 @@ for(const chart of [false,true]){
 assert.deepEqual(counts,[37,43,1,1]);
 assert.deepEqual([...owners],Hive.cells.map(c=>c.belts));
 assert(maximum>2.29,'the compression branch was not exercised');
-console.log('OK — 82 shells, both LODs, peak at 160%:',maximum.toFixed(6));
+console.log('OK — 82 full shell meshes, peak at 160%:',maximum.toFixed(6));
 
 let rays=0;
 for(const device of [.65,1,1.5])for(const a of [0,.43,2.6,4.7])for(const tilt of [4,23,54,90]){
@@ -342,6 +393,87 @@ assert.equal(update({waves:82,waveTime:2},5),update({waves:82,waveTime:2}));
 assert.deepEqual(bindings.slice(-2),[33989,33986],'city and ocean share the same texture on separate units');
 assert.equal(uploads,2);
 assert.equal(profiles,1);
+// Execute the actual serialized job, then race its reply with a camera
+// jump, context loss and a host that forbids blob workers.
+{
+  let source,job,scheduled=false,created=0,stopped=0,revoked=0,denied=false;
+  const url={createObjectURL(blob){source=blob.src;return 'blob:surf'},revokeObjectURL(){revoked++}};
+  class Blob{constructor([src]){this.src=src}}
+  class Worker{
+    constructor(){
+      if(denied)throw Error('disabled');
+      created++;job=this;
+    }
+    terminate(){stopped++}
+  }
+  const create=Function('Worker','Blob','URL','setTimeout','clearTimeout',
+    [read('scene'),waves,'return seaBands'].join('\n'))(
+    Worker,Blob,url,()=>{scheduled=true;return 1},()=>{scheduled=false});
+  const canvas=new EventTarget();
+  let sent=0,profilesSent=0;
+  const gl={canvas,isContextLost:()=>false,TEXTURE0:33984,activeTexture(){},
+    createTexture:()=>({}),bindTexture(){},texStorage3D(){},texParameteri(){},
+    texSubImage3D(...args){
+      sent++;
+      if(args[4]===2){profilesSent++;assert.deepEqual(args.at(-1),surf)}
+    }};
+  function deliver(stamp){
+    let prepared;
+    Function('self',source)({postMessage(data,transfer){
+      const buffers=[data.profiles.buffer,data.modes.buffer];
+      assert.equal(data.waveTime,stamp);
+      if(stamp===undefined)assert.equal(data.pixels,undefined);
+      else buffers.push(data.pixels.buffer);
+      assert.deepEqual(transfer,buffers);
+      prepared=structuredClone(data,{transfer});
+    }});
+    job.onmessage({target:job,data:prepared});
+    return prepared;
+  }
+  const sample=create(gl);
+  sample.prepare();sample.prepare();
+  assert.equal(created,1);assert(scheduled);assert.equal(sent,0);
+  deliver();
+  assert(!scheduled);assert.equal(stopped,1);
+  const frame={waves:82,waveTime:15};
+  assert.deepEqual(sample(frame),first);
+  assert.deepEqual(sample({...frame,waveTime:117}),simulate(117));
+  assert.equal(profilesSent,1);assert.equal(sent,3);
+  const jump=create(gl);
+  jump.prepare();
+  assert.deepEqual(jump(frame),first);
+  assert(!scheduled);assert.equal(stopped,2);
+  job.onmessage({target:job,data:null});
+  const lost=create(gl);
+  lost.prepare();
+  canvas.dispatchEvent(new Event('webglcontextlost'));
+  assert(!scheduled);assert.equal(stopped,3);
+  denied=true;
+  const blocked=create(gl);
+  blocked.prepare();blocked.prepare();
+  assert.deepEqual(blocked(frame),first);
+  assert.equal(revoked,4);assert.equal(profilesSent,3);
+  denied=false;
+  const paused=create(gl),zero={waves:82,waveTime:0};
+  paused.prepare(0);
+  const held=deliver(0);
+  assert.deepEqual(held.pixels,simulate(0));
+  const before=sent;
+  assert.equal(paused({...zero,waves:0}),undefined);
+  assert.equal(sent,before);
+  assert.equal(paused(zero,5),held.pixels,'first district uses the exact worker buffer');
+  assert.equal(paused({...zero,simTime:86400000}),held.pixels,'UTC alone cannot advance the waves');
+  assert.equal(sent,before+2);
+  assert.deepEqual(paused(frame),first);
+  assert.equal(sent,before+3);
+  const resumed=create(gl);
+  resumed.prepare(1.25);
+  const stale=deliver(1.25);
+  assert.deepEqual(stale.pixels,simulate(1.25));
+  assert.deepEqual(resumed(frame),first,'playback resumed before the worker replied');
+  assert.equal(profilesSent,5);assert(!scheduled);
+  assert.equal(stopped,created);
+}
 console.log('OK — two wave bands, wrapped normals, replay and paused uploads');
 
 const marine=Function('TAU',[read('marine'),read('vessels'),

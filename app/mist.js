@@ -35,7 +35,9 @@ function createMist(gl,main,shaders){
       // low-resolution buffer uses the same full-size lens as the rock.
       float bottom=1.35;
       if(temporal.z>.5){
-        float d=textureLod(sceneDepth,uv,0.).r;
+        // The ocean target can exceed the current drawing buffer.
+        vec2 depthUV=uv*(size/vec2(textureSize(sceneDepth,0)));
+        float d=textureLod(sceneDepth,depthUV,0.).r;
         if(d<1.){
           vec3 hit=hiveHit(pixel,d,frame,eye.zw);
           bottom=max(bottom,hit.z);
@@ -48,7 +50,9 @@ function createMist(gl,main,shaders){
       if(top<=bottom){color=vec4(0.);return;}
       float dz=(top-bottom)/air.w;
       float stepLength=dz*min(1.7,length(toEye)/toEye.z);
-      float jitter=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584)))+temporal.x);
+      // Only jitter samples that can accumulate. A single moving frame
+      // uses the centre of each interval, independent of screen pixels.
+      float jitter=temporal.y>0.?fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584)))+temporal.x):.5;
       vec3 radiance=vec3(0.);
       float transmittance=1.;
       float z=top-(.24+.52*jitter)*dz;
@@ -97,7 +101,7 @@ function createMist(gl,main,shaders){
     u.scale=gl.getUniformLocation(composite.program,'scale');gl.useProgram(main);
   });
   const frames=[];
-  let current=0,phase=0,lastTime,lastView;
+  let current=0,phase=0,lastTime,lastView,preview=false;
   function target(index,w,h){
     let entry=frames[index];
     if(!entry){
@@ -121,18 +125,22 @@ function createMist(gl,main,shaders){
     if(!o.fog||alpha<.001){
       lastView=null;return;
     }
-    const down=Math.min(.42,Math.sqrt((o.moving?14500:54000)/(w*h)));
-    const a=Math.max(1,Math.round(w*down)),b=Math.max(1,Math.round(h*down));
     gl.activeTexture(gl.TEXTURE0);
-    // Accumulate only at a fixed camera and reject all history immediately
-    // after an input, LOD, density or depth-source change. A paused view
-    // needs only the composite, even while map tiles are still arriving.
+    // Test the actual projection and occluders. Pressing a button or
+    // starting a gesture alone must not replace a settled bank of fog.
     const lens=Hive.lens(v);
-    const key=o.moving?null:[w,h,v.r,v.x,v.y,v.a,v.s,...lens,o.fog,o.brightness,alpha,hasDepth].join('/');
+    const key=[w,h,v.r,v.x,v.y,v.a,v.s,v.c,...lens,o.fog,o.brightness,alpha,hasDepth];
+    if(hasDepth)key.push(o.terrain,o.shells,o.nested,o.shellHeight,o.shellOpacity,o.radius,o.domeKm);
+    const same=lastView&&key.every((value,i)=>value===lastView[i]);
+    const moving=!!o.moving&&(!same||preview);
     const dt=Math.abs(o.fogTime-lastTime);
-    const stable=key!==null&&key===lastView&&dt<.34;
-    if(!stable||dt>.105){
-      const next=stable?1-current:0;
+    if(!same||moving!==preview||dt>.105){
+      const down=Math.min(.42,Math.sqrt((moving?14500:54000)/(w*h)));
+      const a=Math.max(1,Math.round(w*down)),b=Math.max(1,Math.round(h*down));
+      const stable=same&&!preview&&dt<.34;
+      // Keep short gestures in the second target. Only a settled wind
+      // update needs both targets at full resolution.
+      const next=stable?1-current:moving?1:0;
       const previous=stable?frames[current].texture:day;
       target(next,a,b);gl.viewport(0,0,a,b);
       gl.bindTexture(gl.TEXTURE_2D,previous);
@@ -142,13 +150,13 @@ function createMist(gl,main,shaders){
       gl.uniform2f(u.size,w,h);gl.uniform4fv(u.lens,lens);
       gl.uniform3f(u.frame,v.x,v.y,v.r);
       gl.uniform4f(u.eye,Math.cos(v.a),Math.sin(v.a),v.s,v.c);
-      gl.uniform4f(u.air,o.fog*.01,o.brightness*.01,alpha,o.moving?4:stable?5:8);
+      gl.uniform4f(u.air,o.fog*.01,o.brightness*.01,alpha,moving?4:stable?5:8);
       gl.uniform2f(u.offset,-o.fogTime*.067,o.fogTime*.026);
       phase=stable?(phase+.618034)%1:0;
       gl.uniform3f(u.temporal,phase,stable ? .68*(1-dt/.34) : 0,hasDepth?1:0);
       renderMapPass(gl,volume.program);
       gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);
-      current=next;lastView=key;lastTime=o.fogTime;
+      current=next;lastView=key;lastTime=o.fogTime;preview=moving;
     }
     gl.bindTexture(gl.TEXTURE_2D,frames[current].texture);
     gl.useProgram(composite.program);gl.uniform2f(u.scale,1/w,1/h);
@@ -156,7 +164,7 @@ function createMist(gl,main,shaders){
     gl.bindTexture(gl.TEXTURE_2D,day);gl.useProgram(main);
   }
   draw.release=()=>{
-    for(const {texture,buffer} of frames){gl.deleteTexture(texture);gl.deleteFramebuffer(buffer)}
+    for(const entry of frames)if(entry){gl.deleteTexture(entry.texture);gl.deleteFramebuffer(entry.buffer)}
     frames.length=0;lastView=null;
   };
   return draw;

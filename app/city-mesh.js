@@ -12,13 +12,15 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   let reserved=0;
   const parts=[],round=[],masonry=[],towers=[],roofs=[];
   // Keep the measured roof plane under attached shafts and upper floors.
-  const attached=new Float32Array(32*32);
+  const attached=new Array(32*32);
+  let wallLimit=0;
   const cell=v=>Math.min(31,Math.max(0,Math.floor(v*32)));
-  for(const b of buildings){
-    if(!Array.isArray(b?.rings)||!b.rings.length)continue;
+  for(const b of buildings)collect(b);
+  function collect(b){
+    if(!Array.isArray(b?.rings)||!b.rings.length)return;
     const top=Number(b.height??6),base=Number(b.minHeight??0);
-    if(!(base>=0&&top>base&&top<=1500))continue;
-    let n=0,area=0,minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    if(!(base>=0&&top>base&&top<=1500))return;
+    let n=0,area=0,winding=0,minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
     for(let j=0;j<b.rings.length;j++){
       const path=b.rings[j];
       if(!Array.isArray(path)||path.length<3||n+path.length>16384){n=0;break}
@@ -38,19 +40,20 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         prev=pt;
       }
       if(!(Math.abs(sum)>1e-14)){n=0;break}
+      if(!j)winding=sum;
       area+=(j?-1:1)*Math.abs(sum);
     }
     // Shared tile buffers keep complete footprints that meet a seam. Skip
     // neighbours lying entirely in the buffer, but never trim a crossing roof.
-    if(n<3||!(area>0))continue;
+    if(n<3||!(area>0))return;
     if(maxX<=0||minX>=1||maxY<=0||minY>=1){
       // A wall just across the tile boundary still shelters this side.
       if(base<1&&ground&&Math.max(-maxX,minX-1,-maxY,minY-1)<.011)ground.push(b);
-      continue;
+      return;
     }
     const gable=n===4&&b.rings.length===1&&b.gable>0&&top-base>b.gable?b.gable:0;
     const cost=2*n+(n+2*(b.rings.length-1)-2)*(base>0?2:1)+(gable?4:0);
-    if(cost>budget)continue;
+    if(cost>budget)return;
     // Keep street-level geometry close to the camera. Elsewhere preserve
     // footprints with a large visual impact and tall skyline landmarks first.
     const distance=focus?span*Math.hypot(Math.max(minX-focus.x,0,focus.x-maxX),
@@ -70,37 +73,53 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     // Both halves of a buffered roof need the same texture origin, including
     // at the date line. Reserve two bits above the 1500 m height limit.
     const corner=Number(maxX>1)+2*Number(maxY>1);
-    const part={b,top,base,area,cost,priority,salt,stone,solid,slate,gable,metric,corner};
+    const material=b.flatFinish||b.roofMaterial||b['roof:material']||b.roof_material;
+    const finish=material==='roof_tiles'||material==='clay_tiles'||material==='concrete_tiles'?'tiles':
+      material==='eternit'||material==='asbestos_cement'?'slate':material;
+    const shape=b.roofShape||b['roof:shape']||b.roof_shape;
+    const part={b,top,base,area,cost,priority,salt,stone,solid,slate,gable,metric,corner,finish,shape,shared:0,
+      lot:null,street:0,cap:null,dome:null,spire:null,roof:null,row:false,score:0,
+      distantTrim:distance>=220&&width<9&&base>0&&top-base<2.4&&top<27};
     // Keep independently surveyed upper sections on their original
     // supports. Ordinary street façades can share one level roof plane.
     if(!base&&!stone&&!solid&&!gable&&width<=160&&top>=4&&(!b.parcel||top!==9.6))
       part.lot={minX,minY,maxX,maxY};
+    if(part.lot&&!b.parcel&&top<27&&n<=48&&minX>0&&minY>0&&maxX<1&&maxY<1&&
+       width<=86&&area*span*span>165)part.street=Math.sign(winding);
     parts.push(part);
-    if(!b.parcel&&base>0)for(let y=cell(minY);y<=cell(maxY);y++)
-      for(let x=cell(minX);x<=cell(maxX);x++){
-        const i=y*32+x;
-        if(!attached[i]||base<attached[i])attached[i]=base;
+    if(!b.parcel&&base>0){
+      const upper={minX,minY,maxX,maxY,base};
+      for(let y=cell(minY);y<=cell(maxY);y++)for(let x=cell(minX);x<=cell(maxX);x++){
+        const bucket=attached[32*y+x]??=[];
+        if(bucket.length<32)bucket.push(upper);
       }
+    }
     if(b.rings.length===1&&b.rings[0].length===n){
       if(!b.parcel&&top>=35&&width<=22&&(n===8||n===4)&&
          Math.min(maxX-minX,maxY-minY)*span>.6*width)
         towers.push({part,width,n,cx:(minX+maxX)*.5,cy:(minY+maxY)*.5});
       // The procedural tower's 9.6 m podium already carries the upper lot.
-      if(n>=4&&n<=10&&!solid&&!stone&&!gable&&!b.roof&&!b.roofShape&&!b['roof:shape']&&
-         width>=7&&width<=62&&top>=5&&(n===4||top<27)&&
+      if(n>=4&&n<=10&&!solid&&!stone&&!gable&&!b.roof&&
+         width>=7&&width<=62&&top>=5&&(n===4||top<27||shape==='pyramidal')&&
          (b.parcel?top!==9.6:!base)&&minX>0&&minY>0&&maxX<1&&maxY<1){
-        roofs.push({part,minX,minY,maxX,maxY});
+        // A material can suggest a pitch, but never override a known
+        // shape. Leave unsupported shapes and explicit flat caps alone.
+        const tag=shape==='gable'?'gabled':shape==='hip'?'hipped':shape;
+        if(tag?(tag==='gabled'||tag==='hipped'||tag==='pyramidal'):
+          finish!=='membrane'&&finish!=='gravel')
+          roofs.push({part,minX,minY,maxX,maxY,tag});
       }
     }
     if(solid&&b.color==='#b4a995'&&width<=5&&base<=4&&b.rings.length===1)
       masonry.push({part,width,x:(minX+maxX)*span*.5,y:(minY+maxY)*span*.5});
     reserved+=cost;
+    if(!b.parcel)wallLimit+=n;
     // OpenFreeMap carries heights but no roof shape. Look for an unbroken
     // circular or octagonal drum with a much smaller lantern above it.
     // A round office block or tank alone is insufficient evidence.
-    if(b.rings.length!==1||top<26||top>180||n<8||n>64)continue;
+    if(b.rings.length!==1||top<26||top>180||n<8||n>64)return;
     const w=maxX-minX,h=maxY-minY,r=(w+h)*.25*span;
-    if(r<1.6||r>46||Math.min(w,h)<.88*Math.max(w,h))continue;
+    if(r<1.6||r>46||Math.min(w,h)<.88*Math.max(w,h))return;
     const cx=(minX+maxX)*.5,cy=(minY+maxY)*.5;
     const ring=b.rings[0];
     let prev=ring[ring.length-1],perimeter=0,sign=0;
@@ -133,7 +152,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   round.sort((a,b)=>a.cx-b.cx);
   for(let i=0;i<round.length;i++){
     const {part,r,n,cx,cy}=round[i];
-    if(r<7||part.top-part.base<r||part.top>r*6)continue;
+    if(r<7||part.top-part.base<r||part.top>r*6||(part.shape&&part.shape!=='dome'))continue;
     const tolerance=Math.min(1.8,r*.16)/span;
     const start=Math.max(i-32,0),end=Math.min(i+33,round.length);
     for(let j=start;j<end;j++){
@@ -189,7 +208,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     collar.part.solid=true;
     for(const t of group){
       const p=t.part;
-      if(p.spire)continue;
+      if(p.spire||(p.shape&&p.shape!=='pyramidal'&&p.shape!=='cone'))continue;
       p.spire={cx:t.cx,cy:t.cy,rise:t===shaft?p.top-collar.part.top-.45:
         Math.min((p.top-p.base)*.72,t.width*3.1)};
       p.solid=p.slate=true;
@@ -200,15 +219,17 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   // Assign roof shapes before sorting by camera proximity. A street
   // refocus must not change a roof that was already visible. Rank by
   // useful roof area per triangle, with a stable mix of building sizes.
-  let detail=Math.min(2304,Math.max(448,budget-reserved));
+  const allocation=Math.min(2304,Math.max(448,budget-reserved));
+  let detail=allocation;
   for(const roof of roofs){
     const {part:p}=roof;
     if(p.dome||p.spire||(!p.b.parcel&&hasAttachment(roof)))continue;
     const rank=Math.imul(p.salt^(p.salt>>>16),0x7feb352d)>>>0;
-    const shape=roofShape(p,rank/4294967296);
+    const shape=roofShape(p,rank/4294967296,roof.tag);
     if(!shape)continue;
     roof.shape=shape;
-    roof.order=shape.cost*(.44+rank/4294967296)/(p.area*(p.top>39?2.8:1));
+    // Recorded roofs receive the first share of the same detail budget.
+    roof.order=roof.tag?-p.area/shape.cost:shape.cost*(.44+rank/4294967296)/(p.area*(p.top>39?2.8:1));
   }
   roofs.sort((a,b)=>(a.order??Infinity)-(b.order??Infinity));
   for(const {part,order,shape} of roofs){
@@ -228,8 +249,190 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     part.roof.stepped=true;
     part.cost+=extra;reserved+=extra;detail-=extra;
   }
-  if(reserved>budget)parts.sort((a,b)=>b.priority-a.priority);
-  const data=new Float32Array(Math.min(reserved,budget)*3*stride);
+  // Admit whole buildings using exactly the original costs before
+  // spending a single triangle on a courtyard. In an overfull tile the
+  // same foreground and skyline must survive every change of focus.
+  const dense=reserved>budget;
+  if(dense)parts.sort((a,b)=>b.priority-a.priority);
+  function prepare({b,base,cost,area}){
+    const points=[],holes=[],flip=[];
+    for(const ring of b.rings){
+      const offset=points.length/2;
+      if(offset)holes.push(offset);
+      let prev=ring[ring.length-1],sum=0;
+      for(const pt of ring){
+        if(pt[0]!==prev[0]||pt[1]!==prev[1]){
+          points.push(pt[0],pt[1]);
+          sum+=prev[0]*pt[1]-prev[1]*pt[0];
+        }
+        prev=pt;
+      }
+      flip.push((sum<0)!==(offset!==0));
+    }
+    let indices;
+    if(b.parcel)indices=[0,1,2,2,3,0]; // convex lots from the district lattice
+    else try{indices=earcut(points,holes)}catch{return}
+    const capCount=indices.length/3,edges=points.length/2;
+    if(!capCount||capCount*(base>0?2:1)+2*edges>cost)return;
+    // Reject malformed roofs instead of filling courtyards or leaving open walls.
+    let covered=0;
+    for(let i=0;i<indices.length;i+=3){
+      const a=indices[i]*2,b=indices[i+1]*2,c=indices[i+2]*2;
+      const cross=(points[b]-points[a])*(points[c+1]-points[a+1])-
+                  (points[c]-points[a])*(points[b+1]-points[a+1]);
+      covered+=Math.abs(cross);
+      if(cross<0){indices[i+1]=c/2;indices[i+2]=b/2}
+    }
+    if(!(Math.abs(covered-area)<area*.001+1e-13))return;
+    return {points,indices,holes,flip,edges,keys:null};
+  }
+  // Two triangles per unique wall before any shared-wall credit.
+  // Reserve zero for a missing edge. Keep only the compact indices
+  // on the outlines, including duplicate occurrences of the same wall.
+  const lots=[],rows=[];
+  const size=1+Math.min(wallLimit,budget/2);
+  const owners=new Uint32Array(size),offsets=new Uint32Array(size);
+  const mate=new Int32Array(size),duplicate=new Uint8Array(size);
+  const buckets=new Uint16Array(1<<Math.ceil(Math.log2(size)));
+  const from=new Uint32Array(size),to=new Uint32Array(size),link=new Uint16Array(size);
+  const exact=new Map();
+  let wallCount=0;
+  function wall(x,y,u,v,base,create){
+    // Each grid endpoint fits in 26 bits. Compare both endpoints in
+    // order, even if unrelated walls fall into the same bucket.
+    if(!base&&x>=0&&y>=0&&u>=0&&v>=0&&x<1&&y<1&&u<1&&v<1&&
+       Number.isInteger(x*8192)&&Number.isInteger(y*8192)&&
+       Number.isInteger(u*8192)&&Number.isInteger(v*8192)){
+      const a=x*67108864+y*8192,b=u*67108864+v*8192;
+      const hash=Math.imul(a,0x9e3779b1)^Math.imul(b,0x85ebca77);
+      const slot=(hash^(hash>>>16))&(buckets.length-1);
+      for(let i=buckets[slot];i;i=link[i])if(from[i]===a&&to[i]===b)return i;
+      if(!create)return 0;
+      const id=++wallCount;
+      from[id]=a;to[id]=b;link[id]=buckets[slot];buckets[slot]=id;
+      return id;
+    }
+    // Never round finer surveys, buffered cuts or raised storeys.
+    const key=[x,y,u,v,base].join(',');
+    let id=exact.get(key);
+    if(!id&&create){id=++wallCount;exact.set(key,id)}
+    return id||0;
+  }
+  let room=budget,credit=0;
+  // A small raised detail beyond the street focus must not flatten a
+  // nearby courtyard on refocus. Leave space for its four ridge nodes
+  // (two triangles each). Keep ground footprints and the skyline first.
+  let trim;
+  for(const part of parts){
+    if(dense&&part.distantTrim&&part.cost<=room&&room-part.cost<8){
+      (trim??=[]).push(part);
+    }else admit(part);
+  }
+  function admit(part){
+    if(part.cost>room)return;
+    const cap=prepare(part);
+    if(!cap)return;
+    part.cap=cap;
+    lots.push(part);
+    const {b,base}=part,{points,holes,flip,edges,indices}=cap;
+    room-=part.cost;
+    if(!part.dome&&!part.spire&&!part.gable&&(!part.roof||part.roof.plant))
+      room+=(edges+2*holes.length-2-indices.length/3)*(base?2:1);
+    if(b.parcel)return;
+    const keys=cap.keys=[];
+    for(let j=0,start=0;j<flip.length;j++){
+      const end=holes[j]??edges;
+      for(let i=start;i<end;i++){
+        const next=i+1===end?start:i+1;
+        const a=2*(flip[j]?next:i),c=2*(flip[j]?i:next);
+        const x=points[a],y=points[a+1],u=points[c],v=points[c+1];
+        if(Math.abs(x-u)+Math.abs(y-v)<1e-10){keys.push(0);continue}
+        const before=wallCount,id=wall(x,y,u,v,base,true);
+        keys.push(id);
+        if(id<=before){
+          room+=2;
+          duplicate[id]=1;
+        }else if(part.street&&!j){
+          owners[id]=lots.length;
+          const other=wall(u,v,x,y,base,false),owner=owners[other]&&lots[owners[other]-1];
+          if(owner&&owner!==part){
+            const len=Math.hypot(x-u,y-v)*span;
+            if(len>=2){
+              part.shared+=len;owner.shared+=len;
+              mate[id]=other;mate[other]=-1;
+            }
+          }
+        }
+      }
+      start=end;
+    }
+  }
+  // A culled neighbour still determines the roof type, but cannot
+  // contribute any triangles to the budget. Probe only its outer edges.
+  if(dense)for(const part of parts){
+    if(part.cap||!part.street)continue;
+    const ring=part.b.rings[0];
+    let prev=ring[ring.length-1];
+    for(const pt of ring){
+      const a=part.street>0?pt:prev,b=part.street>0?prev:pt;
+      prev=pt;
+      const id=wall(a[0],a[1],b[0],b[1],0,false);
+      if(!owners[id]||mate[id])continue;
+      const len=Math.hypot(a[0]-b[0],a[1]-b[1])*span;
+      if(len>=2){lots[owners[id]-1].shared+=len;mate[id]=-1}
+    }
+  }
+  // Opposite ground-floor faces are hidden inside the two solids.
+  // Reserve one two-sided fire wall between their exact eaves. If
+  // another outline also uses this segment keep normal deduplication.
+  if(dense)for(let id=1;id<=wallCount;id++){
+    const other=mate[id];
+    if(other>0&&!duplicate[other]&&!duplicate[id])credit+=2;
+    else mate[id]=0;
+  }
+  for(const part of lots){
+    const {edges,indices,holes}=part.cap;
+    const {lot,shape,finish}=part;
+    const hip=shape==='hipped'||shape==='hip';
+    const court=edges===8&&holes[0]===4&&lot&&lot.minX>0&&lot.minY>0&&lot.maxX<1&&lot.maxY<1&&
+      (hip||!shape&&(finish==='tiles'||finish==='slate'));
+    if(!court&&(part.shared<5||shape||finish==='membrane'||finish==='gravel'))continue;
+    if(part.b.roof||part.dome||part.spire||part.roof?.plant||hasAttachment(lot))continue;
+    part.row=true;
+    if(part.roof||indices.length/3!==edges+2*holes.length-2)continue;
+    part.score=court?10:part.shared/(span*Math.sqrt(.5*part.area))*(part.top>=8?1.3:1)/(1+.02*edges);
+    rows.push(part);
+  }
+  // Rank admitted wings by shared frontage and compactness. Bound
+  // the quadratic medial-axis work as well as the final triangle count.
+  rows.sort((a,b)=>b.score-a.score||a.salt-b.salt);
+  const spare=room;
+  room+=credit;
+  let halfEdges;
+  let work=0,wingsLeft=Math.min(room,2304-allocation+detail);
+  // If even a two-point ridge per wing would exceed the budget,
+  // require shared frontage comparable to two sides of the footprint.
+  // Avoid changing roofs at the last few free triangles as focus moves.
+  const crowded=dense&&rows.length*4>wingsLeft;
+  for(const part of rows){
+    if(crowded&&part.score<1.65)break;
+    if(wingsLeft<4||work>=49152)break;
+    const {edges,indices,points,holes}=part.cap;
+    work+=edges*edges;
+    const roof=wings(part,points,indices,holes);
+    if(!roof||roof.cost>wingsLeft)continue;
+    part.roof=roof;
+    wingsLeft-=roof.cost;room-=roof.cost;
+  }
+  // Raised parts do not share party walls with ground lots. Reuse
+  // remaining space without spending the same shared-wall credit twice.
+  if(trim){
+    const extra=Math.max(0,room-spare);
+    room-=extra;
+    for(const part of trim)admit(part);
+    room+=extra;
+  }
+  const data=new Float32Array((budget-room)*3*stride);
   let k=0,roofTag=0;
   function vertex(x,y,z,nx,ny,u,seed,height){
     data[k++]=x;data[k++]=y;data[k++]=z;data[k++]=nx;
@@ -247,38 +450,12 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         vertex(t[0],t[1],t[2],x/n,y/n,h,finish,anchor);
     }
   }
-  const walls=new Map();
-  for(const {b,top,base,area,cost,salt,dome,stone,solid,slate,gable,spire,roof,corner,lot,metric:span} of parts){
-    if((k+cost*3*stride)>data.length)continue;
-    const points=[],holes=[],flip=[];
-    for(const ring of b.rings){
-      const offset=points.length/2;
-      if(offset)holes.push(offset);
-      let prev=ring[ring.length-1],sum=0;
-      for(const pt of ring){
-        if(pt[0]!==prev[0]||pt[1]!==prev[1]){
-          points.push(pt[0],pt[1]);
-          sum+=prev[0]*pt[1]-prev[1]*pt[0];
-        }
-        prev=pt;
-      }
-      flip.push((sum<0)!==(offset!==0));
-    }
-    let indices;
-    if(b.parcel)indices=[0,1,2,2,3,0]; // convex lots from the district lattice
-    else try{indices=earcut(points,holes)}catch{continue}
-    const capCount=indices.length/3,edges=points.length/2;
-    if(!capCount||capCount*(base>0?2:1)+2*edges>cost)continue;
-    // Reject malformed roofs instead of filling courtyards or leaving open walls.
-    let covered=0;
-    for(let i=0;i<indices.length;i+=3){
-      const a=indices[i]*2,b=indices[i+1]*2,c=indices[i+2]*2;
-      const cross=(points[b]-points[a])*(points[c+1]-points[a+1])-
-                  (points[c]-points[a])*(points[b+1]-points[a+1]);
-      covered+=Math.abs(cross);
-      if(cross<0){indices[i+1]=c/2;indices[i+2]=b/2}
-    }
-    if(!(Math.abs(covered-area)<area*.001+1e-13))continue;
+  for(const part of lots)emit(part);
+  return k===data.length?data:data.slice(0,k);
+
+  function emit(part){
+    const {b,top,base,salt,dome,stone,solid,slate,gable,spire,corner,lot,metric:span,finish,roof,row}=part;
+    const {points,indices,holes,flip,edges}=part.cap;
     if(base<1)ground?.push(b);
     // Hash the feature id, never the transient decode/arrival order.
     const key=String(b.id||[points[0],points[1],top].join(','));
@@ -291,7 +468,13 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     // Choose a roof independently of its walls, once per footprint.
     // Ordinary pitches stay clear of the dedicated -5.06 steeple tag.
     const covering=b.covering??(Math.imul(code^(code>>>15),0x846ca68b)>>>8)/16777216;
-    const tile=-5.10-.85*covering;
+    // Keep weathering inside each shader band, clear of rounding at
+    // the thresholds. Tile colour can vary across both clay palettes.
+    // Pitched bitumen and aggregate reuse the flat finish bands offset
+    // by four, with the negative sign indicating slope coordinates.
+    const tile=finish==='membrane'?-6-.99*variation:finish==='gravel'?-7-.99*variation:
+      finish==='slate'?-5.11-.20*covering:finish==='metal'?-5.33-.15*covering:
+      finish==='tiles'||!finish&&row&&variation<.69?-5.50-.44*covering:-5.10-.85*covering;
     let eaves=top-(roof?.rise||0);
     let quad=roof?.quad,hip=roof?.hip;
     if(gable&&b.parcel&&b.form!=null){
@@ -314,7 +497,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     if(crown){
       const centre=i=>Math.round(4095*.25*(quad[0][i]+quad[1][i]+quad[2][i]+quad[3][i]));
       anchor=-1-centre(0)-4096*centre(1);
-    }else if(lot&&!dome&&!spire&&!roof&&!hasAttachment(lot,top+.5)){
+    }else if(lot&&!dome&&!spire&&(!roof||roof.faces)&&(row||!hasAttachment(lot,top+.5))){
       const {minX,minY,maxX,maxY}=lot,ring=b.rings[0];
       anchor=-1-anchorAxis(ring,0,minX,maxX,minY,maxY)-4096*anchorAxis(ring,1,minY,maxY,minX,maxX);
     }
@@ -340,13 +523,26 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         const a=ring[j],d=ring[(j+1)%ring.length];
         pitch(flip[0]?d:a,flip[0]?a:d,peak,null,-5.06);
       }
+    }else if(roof?.faces){
+      const {faces,xy,planes}=roof;
+      for(let i=0;i<faces.length;i+=3){
+        const [nx,ny,ridge]=planes[i/3],slope=Math.max(.08,Math.hypot(nx,ny));
+        const a=xy[faces[i]],b=xy[faces[i+1]],c=xy[faces[i+2]];
+        const high=Math.max(a[2],b[2],c[2]);
+        const start=high===c[2]?0:high===a[2]?1:2;
+        for(let j=0;j<3;j++){
+          const p=xy[faces[i+(start+j)%3]];
+          vertex(points[0]+p[0]/span,points[1]+p[1]/span,eaves+p[2],nx,ny,
+            (ridge?0:64)+p[2]/slope,tile,anchor);
+        }
+      }
     }else if(roof?.peak){
       const ring=b.rings[0];
       for(let j=0;j<ring.length;j++){
         const a=ring[j],d=ring[(j+1)%ring.length];
         pitch(flip[0]?d:a,flip[0]?a:d,roof.peak,null,tile);
       }
-    }else if(gable||hip){
+    }else if(gable||hip!=null){
       // A shared ridge keeps both gables flush with the sloping roof.
       // Keep the wall shade on the ends and orient each plane to the sun.
       if(gable)eaves=top-gable;
@@ -384,9 +580,13 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
       // [1,2) identifies generated caps. Explicit flat-roof materials
       // occupy separate bands with an ID-based fraction for weathering.
       // Keep that code out of wall and pitched-roof vertices.
-      const finish=b.flatFinish==='membrane'?2:b.flatFinish==='gravel'?3:b.flatFinish==='metal'?4:0;
-      const slab=finish?finish+.99*variation:b.parcel&&b.covering!=null?1+covering:
-        seed<0||b.roof||b.roofShape||b['roof:shape']?seed:covering;
+      const band=finish==='membrane'?2:finish==='gravel'?3:finish==='metal'?4:0;
+      // Keep the 5.x finish when the pitch cannot be built (courtyards,
+      // buffered copies or exhausted detail budget). A reconstructed
+      // support inherits the parent outline's tags, not its covering.
+      const courses=!roof&&!b.support&&(row||finish==='tiles'||finish==='slate');
+      const slab=band?band+.99*variation:courses?-tile:b.parcel&&b.covering!=null?1+covering:
+        seed<0||b.roof||part.shape?seed:covering;
       // Flat caps have no horizontal normal. Reuse those two channels
       // for metric coordinates along the longest exterior edge. A single
       // basis covers every triangle, even across a courtyard or tile seam.
@@ -460,6 +660,9 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
       vertex(points[p],points[p+1],base,0,0,0,seed,top);
     }
     roofTag=0;
+    walls(part.cap,span,base,eaves,seed,anchor,gable||roof?eaves:top);
+  }
+  function walls({points,flip,holes,keys},span,base,eaves,seed,anchor,wallHeight){
     for(let j=0;j<flip.length;j++){
       const begin=j?holes[j-1]*2:0,end=j<holes.length?holes[j]*2:points.length;
       for(let p=begin;p<end;p+=2){
@@ -471,25 +674,37 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         // MVT can retain both the main outline and a lower part along
         // exactly the same façade. Keep the taller wall in either order.
         // Opposite-facing courtyard edges and distinct bases stay intact.
-        const key=b.parcel?null:[x,y,u,v,base].join(',');
-        const previous=walls.get(key),endVertex=k;
-        if(previous!==undefined){
+        const id=keys?.[p/2]||0,previous=offsets[id]-1,endVertex=k;
+        if(dense&&mate[id]){
+          // Reuse the earlier wall's slot. Its top edge and this one
+          // can have different DEM origins on sloping terrain.
+          k=offsets[mate[id]]-1;
+          const h=data[k+18],tag=data[k+23],dir=eaves>=h?1:-1;
+          const nx=dir*(v-y)/d,ny=dir*(x-u)/d,topWall=Math.max(eaves,h);
+          vertex(x,y,h,nx,ny,topWall,-3.5,tag);
+          vertex(u,v,h,nx,ny,topWall,-3.5,tag);
+          vertex(u,v,eaves,nx,ny,topWall,-3.5,anchor||eaves);
+          vertex(x,y,h,nx,ny,topWall,-3.5,tag);
+          vertex(u,v,eaves,nx,ny,topWall,-3.5,anchor||eaves);
+          vertex(x,y,eaves,nx,ny,topWall,-3.5,anchor||eaves);
+          k=endVertex;
+          continue;
+        }
+        if(previous>=0){
           if(eaves<=data[previous+2*stride+2])continue;
           k=previous;
-        }else if(key)walls.set(key,k);
+        }else if(id)offsets[id]=k+1;
         const nx=(v-y)/d,ny=(x-u)/d,width=d*span;
-        const wallHeight=gable||roof?eaves:top;
         vertex(x,y,base,nx,ny,0,seed,wallHeight);
         vertex(u,v,base,nx,ny,width,seed,wallHeight);
         vertex(u,v,eaves,nx,ny,width,seed,anchor||wallHeight);
         vertex(x,y,base,nx,ny,0,seed,wallHeight);
         vertex(u,v,eaves,nx,ny,width,seed,anchor||wallHeight);
         vertex(x,y,eaves,nx,ny,0,seed,anchor||wallHeight);
-        if(previous!==undefined)k=endVertex;
+        if(previous>=0)k=endVertex;
       }
     }
   }
-  return k===data.length?data:data.slice(0,k);
 
   // The buffer clips each side of a crossing footprint differently.
   // Sample the middle of the shared cut rather than either clipped box.
@@ -509,12 +724,228 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     return Math.round((min+max)*2047.5);
   }
   function hasAttachment({minX,minY,maxX,maxY},ceiling=Infinity){
-    for(let y=cell(minY);y<=cell(maxY);y++)for(let x=cell(minX);x<=cell(maxX);x++)
-      if(attached[32*y+x]&&attached[32*y+x]<=ceiling)return true;
+    // A broad-phase cell can span an entire street. An antenna on the
+    // opposite block does not require this roof to stay flat. Preserve
+    // contact at shared eaves, and keep crowded cells conservative.
+    for(let y=cell(minY);y<=cell(maxY);y++)for(let x=cell(minX);x<=cell(maxX);x++){
+      const bucket=attached[32*y+x];
+      if(!bucket)continue;
+      if(bucket.length===32)return true;
+      for(const upper of bucket)if(upper.base<=ceiling&&upper.minX<=maxX&&upper.maxX>=minX&&
+         upper.minY<=maxY&&upper.maxY>=minY)return true;
+    }
     return false;
   }
 
-  function roofShape({b,top,base},rank){
+  // A row of attached houses can wrap around alleys and inner courts.
+  // Place ridge points on the medial axis. Starting at an eave, the
+  // largest inscribed circle tangent there stops at a second wall.
+  function wings(part,points,indices,holes){
+    const count=points.length/2,ringEnds=holes.concat(count);
+    const xy=[],sides=[],nodes=[];
+    const x0=points[0],y0=points[1];
+    for(let i=0;i<points.length;i+=2)xy.push([(points[i]-x0)*span,(points[i+1]-y0)*span,0]);
+    if(count===8&&holes[0]===4){
+      const hip=courtHip(part,xy);
+      if(hip)return hip;
+    }
+    let first=0;
+    for(const end of ringEnds){
+      let sign=0;
+      for(let i=first,j=end-1;i<end;j=i++)sign+=xy[j][0]*xy[i][1]-xy[j][1]*xy[i][0];
+      const flip=(sign<0)!==(first>0);
+      for(let i=first,j=end-1;i<end;j=i++){
+        const [x,y]=xy[flip?i:j],[u,v]=xy[flip?j:i];
+        const n=Math.hypot(u-x,v-y);
+        if(n<.08)return;
+        sides.push({x,y,n,dx:(u-x)/n,dy:(v-y)/n});
+      }
+      first=end;
+    }
+    function sample(side,t){
+      const x=side.x+t*side.dx,y=side.y+t*side.dy,nx=-side.dy,ny=side.dx;
+      let r=Infinity;
+      for(const s of sides){
+        if(s===side)continue;
+        // A vertex limits the radius on a reflex corner. Otherwise
+        // intersect the two inward offsets and check their contact.
+        const u=s.x-x,v=s.y-y,d=u*nx+v*ny;
+        if(d>1e-6)r=Math.min(r,(u*u+v*v)/(2*d));
+        const k=1+nx*s.dy-ny*s.dx;
+        if(k<1e-8)continue;
+        const radius=(u*s.dy-v*s.dx)/k;
+        if(radius<=0||radius>=r)continue;
+        const along=(radius*nx-u)*s.dx+(radius*ny-v)*s.dy;
+        if(along>=0&&along<=s.n)r=radius;
+      }
+      if(r>=1.55&&r<22)nodes.push([x+r*nx,y+r*ny,r]);
+      return r;
+    }
+    for(const s of sides)if(s.n>=3.2){
+      const r=sample(s,.5*s.n);
+      if(r>=1.55&&s.n>2.95*r){sample(s,r);sample(s,s.n-r)}
+    }
+    if(!nodes.length)return;
+    nodes.sort((a,b)=>b[2]-a[2]||a[0]-b[0]||a[1]-b[1]);
+    const radius=nodes[0][2],rise=Math.min(5,radius*.73,part.top*.29);
+    const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    const faces=indices.slice();
+    const maxNodes=Math.min(8,Math.ceil(count*.48));
+    // Prefer spatial coverage to lexicographic order. In a symmetric
+    // courtyard each wing has the same width.
+    const spacing=nodes.map(()=>Infinity);
+    for(let i=0;i<nodes.length&&xy.length-count<maxNodes;i++){
+      let best=-1;
+      for(let j=0;j<nodes.length;j++)if(spacing[j]>0&&(best<0||spacing[j]*nodes[j][2]>spacing[best]*nodes[best][2]))best=j;
+      if(best<0)break;
+      const p=nodes[best];
+      spacing[best]=0;
+      for(let j=0;j<nodes.length;j++){
+        const q=nodes[j],x=p[0]-q[0],y=p[1]-q[1],d=x*x+y*y;
+        spacing[j]=d<.68*p[2]*p[2]?0:Math.min(d,spacing[j]);
+      }
+      // Split only a triangle containing the centre. If the centre
+      // falls on a diagonal, split its neighbour as well.
+      for(let i=0;i<faces.length;i+=3){
+        const a=faces[i],b=faces[i+1],c=faces[i+2];
+        const x=cross(xy[a],xy[b],p),y=cross(xy[b],xy[c],p),z=cross(xy[c],xy[a],p);
+        if(Math.min(x,y,z)<-1e-7)continue;
+        const v=xy.length;
+        if(Math.min(x,y,z)<.001){
+          const j=x<=y&&x<=z?0:y<=z?1:2;
+          const l=faces[i+j],r=faces[i+(j+1)%3],h=faces[i+(j+2)%3];
+          let other=-1;
+          for(let k=0;k<faces.length;k++)if(faces[k]===r&&faces[next(k)]===l){other=k;break}
+          if(other<0)break;
+          const o=faces[next(next(other))];
+          faces[i]=l;faces[i+1]=v;faces[i+2]=h;
+          faces[next(other)]=v;
+          faces.push(v,r,h,v,l,o);
+        }else{
+          faces[i+2]=v;
+          faces.push(b,c,v,c,a,v);
+        }
+        xy.push(p);
+        break;
+      }
+    }
+    if(xy.length===count)return;
+    function next(i){return i%3===2?i-2:i+1}
+    // Locally Delaunay diagonals connect adjacent ridges without
+    // crossing a wall. Only flip strict convex interior quadrilaterals.
+    const dot=(p,q,r)=>(p[0]-r[0])*(q[0]-r[0])+(p[1]-r[1])*(q[1]-r[1]);
+    // At most 48 exterior and interior vertices plus eight ridge nodes.
+    const half=halfEdges??=new Int16Array(56*56);
+    for(let pass=0;pass<12;pass++){
+      half.fill(0,0,xy.length*xy.length);
+      let changed=false;
+      for(let i=0;i<faces.length;i++){
+        const a=faces[i],b=faces[next(i)],j=half[b*xy.length+a]-1;
+        if(j<0){half[a*xy.length+b]=i+1;continue}
+        if(faces[j]!==b||faces[next(j)]!==a)continue;
+        const c=faces[next(next(i))],d=faces[next(next(j))];
+        const u=xy[a],v=xy[b],s=xy[c],t=xy[d];
+        if(cross(s,u,t)<.001||cross(s,t,v)<.001)continue;
+        if(dot(u,v,s)*cross(v,u,t)+dot(u,v,t)*cross(u,v,s)>=-1e-6)continue;
+        faces[next(i)]=d;
+        faces[next(j)]=c;
+        changed=true;
+      }
+      if(!changed)break;
+    }
+    for(let i=count;i<xy.length;i++)xy[i][2]=rise*Math.min(1,1.14*xy[i][2]/radius);
+    return wingPlanes(part,xy,faces,rise);
+  }
+
+  // With nested rectangles the two eaves of a wing determine its ridge
+  // exactly. Off-centre yards otherwise pull the generic medial samples
+  // too close to an inside wall and produce a nearly vertical valley.
+  function courtHip(part,xy){
+    const {flip}=part.cap;
+    const outer=i=>flip[0]?3-i:i,inner=i=>flip[1]?4+i:7-i;
+    let offset=0,width=Infinity,widest=0;
+    for(let i=0;i<4;i++){
+      const a=xy[outer(i)],b=xy[outer((i+1)%4)],c=xy[outer((i+2)%4)];
+      const dx=b[0]-a[0],dy=b[1]-a[1],length=Math.hypot(dx,dy);
+      const u=c[0]-b[0],v=c[1]-b[1];
+      if(length<3||dx*v-dy*u<=0||Math.abs(dx*u+dy*v)>.025*length*Math.hypot(u,v))return;
+      // Match directions, independent of ring winding and first corner.
+      if(!i)for(let j=0;j<4;j++){
+        const p=xy[inner(j)],q=xy[inner((j+1)%4)];
+        const x=q[0]-p[0],y=q[1]-p[1];
+        if(dx*x+dy*y>Math.abs(dx*y-dy*x)){offset=j;break}
+      }
+      const p=xy[inner((i+offset)%4)],q=xy[inner((i+offset+1)%4)];
+      const run=dx*(q[0]-p[0])+dy*(q[1]-p[1]);
+      if(run<length||Math.abs(dx*(q[1]-p[1])-dy*(q[0]-p[0]))>.025*run)return;
+      for(const r of [p,q]){
+        const gap=(dx*(r[1]-a[1])-dy*(r[0]-a[0]))/length;
+        width=Math.min(width,gap);
+        widest=Math.max(widest,gap);
+      }
+    }
+    if(width<2.4)return;
+    const rise=Math.min(5,width*.365,part.top*.29);
+    // Extremely asymmetric wings need separate ridges. Keep one broad
+    // side from falling below the renderer's .08 minimum pitch.
+    if(widest>24*rise)return;
+    const faces=[],nodes=xy.slice();
+    for(let i=0;i<4;i++){
+      const j=(i+1)%4,a=outer(i),b=outer(j),d=inner((i+offset)%4),c=inner((j+offset)%4);
+      nodes.push([.5*(xy[a][0]+xy[d][0]),.5*(xy[a][1]+xy[d][1]),rise]);
+      faces.push(a,b,8+j,a,8+j,8+i,c,d,8+i,c,8+i,8+j);
+    }
+    return wingPlanes(part,nodes,faces,rise);
+  }
+  function wingPlanes(part,xy,faces,rise){
+    let flat=0,covered=0;
+    const planes=[],n=xy.length;
+    const half=halfEdges??=new Int16Array(56*56);
+    half.fill(0,0,n*n);
+    for(let j=0;j<faces.length;j+=3){
+      const a=xy[faces[j]],b=xy[faces[j+1]],c=xy[faces[j+2]];
+      const z=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+      if(z<=.0001)return;
+      covered+=z;
+      if(!a[2]&&!b[2]&&!c[2])flat+=z;
+      const x=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]);
+      const y=(b[2]-a[2])*(c[0]-a[0])-(b[0]-a[0])*(c[2]-a[2]);
+      const length=Math.hypot(x,y,z);
+      if(z<.38*length)return;
+      // Only a pair of ridge nodes carries a rolled cap. Keep isolated
+      // hip tips out of the highlights.
+      const high=Math.max(a[2],b[2],c[2]);
+      planes.push([x/length,y/length,high>0&&a[2]+b[2]+c[2]-high>=.86*high]);
+      if(high>0&&a[2]+b[2]+c[2]===high){
+        // Index only the two diagonals that reach the eave from above.
+        const k=a[2]?0:b[2]?1:2,tip=faces[j+k];
+        half[tip*n+faces[j+(k+1)%3]]=planes.length;
+        half[faces[j+(k+2)%3]*n+tip]=planes.length;
+      }
+    }
+    if(flat>.17*covered||Math.abs(covered-part.area*span*span)>.001*covered)return;
+    // A long eave and a slightly skewed ridge can split one sheet
+    // diagonally. Use the eave's texture basis and shading normal on
+    // both halves. Never smooth across a ridge, valley or sharp fold.
+    for(let j=0;j<faces.length;j+=3){
+      const p=planes[j/3];
+      if(!p[2])continue;
+      for(let k=0;k<3;k++){
+        const a=faces[j+k],b=faces[j+(k+1)%3];
+        const id=half[b*n+a];
+        if(!id||!xy[faces[j+(k+2)%3]][2])continue;
+        const q=planes[id-1];
+        const dot=p[0]*q[0]+p[1]*q[1],dx=p[0]-q[0],dy=p[1]-q[1];
+        if(q[2]||dot<.04||dx*dx+dy*dy>.0016||Math.abs(p[0]*q[1]-p[1]*q[0])>.05*dot)continue;
+        q[2]=true;
+        planes[j/3]=q;
+        break;
+      }
+    }
+    return {xy,faces,planes,rise,cost:2*(xy.length-part.cap.edges)};
+  }
+
+  function roofShape({b,top,base,finish},rank,tag){
     const ring=b.rings[0],n=ring.length;
     let cx=0,cy=0;
     for(const p of ring){cx+=p[0];cy+=p[1]}
@@ -538,17 +969,18 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
         if(!i)first=len;else if(i===1)second=len;
       }
     }
-    if(rect&&short>5){
+    if(rect&&short>5&&tag!=='pyramidal'){
       const quad=ring.slice();
       if(direction<0)quad.reverse();
       if(first<second)quad.push(quad.shift());
-      if(top>=27||(top>=16&&short>15&&rank<.19))
+      if(!tag&&finish!=='slate'&&finish!=='tiles'&&(top>=27||(top>=16&&short>15&&rank<.19)))
         return {quad,plant:true,tower:top>39&&short>=12,scale:.37+.24*rank,
           cost:10,rise:top>39?Math.min(3,(top-base)*.1):.85};
-      return {quad,hip:Math.min(.46,.5*short/long),cost:4,rise:Math.min(4.5,.32*short,.26*(top-base))};
+      return {quad,hip:tag==='gabled'?0:Math.min(.46,.5*short/long),cost:4,
+        rise:Math.min(4.5,.32*short,.26*(top-base))};
     }
     // A compact irregular roof needs n faces instead of an n-2 cap.
-    if(top<27&&radius>2.1&&far*span*span<12*radius*radius)
+    if((!tag&&top<27||tag==='pyramidal')&&radius>2.1&&far*span*span<12*radius*radius)
       return {peak:[cx,cy],cost:2,rise:Math.min(4.4,.69*radius,.26*(top-base))};
   }
 
