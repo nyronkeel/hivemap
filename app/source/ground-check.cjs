@@ -155,14 +155,19 @@ testInnerFlight();
 // in parallel with a draw. Exercise the actual startup dispatch.
 function testDescentWarmup(){
   const source=read('surface');
+  function section(first,last){
+    const start=source.indexOf(first),end=source.indexOf(last,start);
+    assert(start>=0&&end>start,'missing warmup section from '+first+' to '+last);
+    return source.slice(start,end);
+  }
   const dispatch=Function('state',`
     const {cores=1,compact=false,reduced=false,small=true,sharedMarch=true,khr=true,city=false}=state;
     const navigator={hardwareConcurrency:cores,deviceMemory:8},gl={getExtension:()=>khr};
     const calls=[],draw={},starting=true,requestPass=name=>calls.push(name),program={};
     const createMeadow=(_gl,_main,preload)=>{if(preload)calls.push('meadow')};
     const districts={warm:()=>calls.push('districts')},prepareCity=city?()=>calls.push('prime'):null;
-    ${source.slice(source.indexOf('const canQueue='),source.indexOf('let dayTexture,'))}
-    ${source.slice(source.indexOf('draw.terrainLinks=0;'),source.indexOf('let loaded=false,plateReady='))}
+    ${section('const canQueue=','const dayTexture=')}
+    ${section('draw.terrainLinks=0;','let loaded=false,plateReady=')}
     return calls;
   `);
   for(const cores of [1,2,4,8])for(const small of [true,false]){
@@ -179,7 +184,7 @@ function testDescentWarmup(){
     const v={flight:{alt:altitude/2e7}},foliageCache=new WeakMap(),gl={};
     let foliageIdle=0,count=0;
     const prepareFoliage=()=>count++;
-    ${source.slice(source.indexOf('const descending='),source.indexOf('if(o.streetOnly||v.flight.scale<=4)'))}
+    ${section('const landing=o.moving','if(o.streetOnly||v.flight.scale<=4)')}
     return count;
   `);
   assert.equal(trees(31,500000),0);

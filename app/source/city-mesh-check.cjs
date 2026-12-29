@@ -508,6 +508,19 @@ for(const roofShape of ['gabled','hipped','pyramidal']){
     assert(busy[i+7]<0&&busy[i+23]<0&&busy[i+7]!==busy[i+23]);
   }
   assert.equal(seam,2,'a single blind wall joins both roof anchors');
+  // The courtyard stays in the foreground as both elevated details
+  // cross the 220 m priority threshold. Match the roof surface itself.
+  const seen=[];
+  const shifted=mesh(all,1024,{x:.712,y:.51},1024,seen);
+  assert(seen.includes(row)&&seen.includes(next)&&shifted.length<=65536*24);
+  function slopes(data){
+    const xyz=[];
+    for(let i=0;i<data.length;i+=8)
+      if(data[i+6]<=-5.50&&data[i+6]>-5.95)xyz.push(data[i],data[i+1],data[i+2]);
+    return xyz;
+  }
+  assert.equal(slopes(busy).length,16*9);
+  assert.deepEqual(slopes(shifted),slopes(busy),'distant trim must not move the eaves');
   // Twelve triangles remain. The five-sided neighbour costs thirteen:
   // its footprint still identifies the row even though its walls are culled.
   const east=.5+40/1024;

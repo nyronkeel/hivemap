@@ -78,7 +78,8 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
       material==='eternit'||material==='asbestos_cement'?'slate':material;
     const shape=b.roofShape||b['roof:shape']||b.roof_shape;
     const part={b,top,base,area,cost,priority,salt,stone,solid,slate,gable,metric,corner,finish,shape,shared:0,
-      lot:null,street:0,cap:null,dome:null,spire:null,roof:null,row:false,score:0};
+      lot:null,street:0,cap:null,dome:null,spire:null,roof:null,row:false,score:0,
+      distantTrim:distance>=220&&base>0&&top-base<2.4&&top<27};
     // Keep independently surveyed upper sections on their original
     // supports. Ordinary street façades can share one level roof plane.
     if(!base&&!stone&&!solid&&!gable&&width<=160&&top>=4&&(!b.parcel||top!==9.6))
@@ -318,7 +319,15 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     return id||0;
   }
   let room=budget,credit=0;
-  for(const part of parts)admit(part);
+  // A small raised detail beyond the street focus must not flatten a
+  // nearby courtyard on refocus. Leave space for its four ridge nodes
+  // (two triangles each). Keep ground footprints and the skyline first.
+  let trim;
+  for(const part of parts){
+    if(dense&&part.distantTrim&&part.cost<=room&&room-part.cost<8){
+      (trim??=[]).push(part);
+    }else admit(part);
+  }
   function admit(part){
     if(part.cost>room)return;
     const cap=prepare(part);
@@ -397,6 +406,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
   // Rank admitted wings by shared frontage and compactness. Bound
   // the quadratic medial-axis work as well as the final triangle count.
   rows.sort((a,b)=>b.score-a.score||a.salt-b.salt);
+  const spare=room;
   room+=credit;
   let halfEdges;
   let work=0,wingsLeft=Math.min(room,2304-allocation+detail);
@@ -413,6 +423,14 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     if(!roof||roof.cost>wingsLeft)continue;
     part.roof=roof;
     wingsLeft-=roof.cost;room-=roof.cost;
+  }
+  // Raised parts do not share party walls with ground lots. Reuse
+  // remaining space without spending the same shared-wall credit twice.
+  if(trim){
+    const extra=Math.max(0,room-spare);
+    room-=extra;
+    for(const part of trim)admit(part);
+    room+=extra;
   }
   const data=new Float32Array((budget-room)*3*stride);
   let k=0,roofTag=0;

@@ -122,6 +122,21 @@ assert(passage.clear<Math.min(...Hive.perimeter));
   assert(!buffer.begin(box,target,640,480));
   assert(!live.size&&fb===target&&unit===0);
   assert(!buffer.begin(box,target,640,480));assert.equal(sizes.length,4);
+  // A portrait allocation must not leave the long side pinned after
+  // rotating into landscape (or when returning from a larger display).
+  ok=true;
+  const rotating=basinVisibility(gl);
+  for(const [w,h] of [[391,802],[802,391],[512,1024],[1024,512],[1024,1024],[391,802]]){
+    const full={x:0,y:0,width:w,height:h};
+    assert(rotating.begin(full,target,w,h));
+    const [rw,rh]=sizes.at(-1);
+    assert(rw>=w&&rh>=h);
+    if(w*h<=512*1024)assert(rw*rh*20<=10*1024*1024,'oversized mobile buffer '+rw+'x'+rh);
+    rotating.read(target,w,h,full);
+    assert.equal(live.size,3);
+  }
+  rotating.release();assert.equal(live.size,0);
+  ok=false;
   console.log('Basin visibility bounds, reuse and allocation fallback OK',views);
   // The terrain texture must not be sampled while attached. Both the
   // offscreen ocean and the default framebuffer can be active on entry.

@@ -164,8 +164,11 @@ const basinBedGLSL=()=>`
 // the rotated bed for every yaw. Small framebuffers still benefit when
 // the near plane cuts the prism. In that case cover the entire viewport,
 // limiting the extended range to 32 blocks of 128² at 20 B/pixel (10 MiB).
+function compactBasin(w,h){
+  return w<=1024&&h<=1024&&Math.ceil(w/128)*Math.ceil(h/128)<=32;
+}
 function basinBox(v,w,h,L){
-  const compact=w<=1024&&h<=1024&&Math.ceil(w/128)*Math.ceil(h/128)<=32;
+  const compact=compactBasin(w,h);
   if(v.r>(compact?80:42))return;
   const [ox,oy,k,target]=L;
   let left=w,right=0,top=h,bottom=0;
@@ -198,9 +201,13 @@ function basinVisibility(gl){
   }
   function begin(box,target,w,h){
     if(failed)return false;
-    if(!fb||box.width>width||box.height>height){
-      const nextWidth=Math.max(width,128*Math.ceil(box.width/128));
-      const nextHeight=Math.max(height,128*Math.ceil(box.height/128));
+    const growW=Math.max(width,box.width),growH=Math.max(height,box.height);
+    // Reuse storage while it fits the budget. A rotation must not combine
+    // the longest sides of portrait and landscape into a square buffer.
+    const refit=compactBasin(w,h)&&!compactBasin(growW,growH);
+    if(!fb||refit||growW>width||growH>height){
+      const nextWidth=128*Math.ceil((refit?box.width:growW)/128);
+      const nextHeight=128*Math.ceil((refit?box.height:growH)/128);
       release();
       width=nextWidth;height=nextHeight;
       fb=gl.createFramebuffer();depth=gl.createRenderbuffer();tex=gl.createTexture();
