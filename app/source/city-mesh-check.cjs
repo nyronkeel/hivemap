@@ -532,6 +532,12 @@ for(const roofShape of ['gabled','hipped','pyramidal']){
   const front=mesh([row,neighbour,...nearby],1024,{x:.32,y:.5},1024,kept);
   assert(kept.includes(row)&&!kept.includes(neighbour));
   assert.equal(front.length,(65500+32)*24,'ridge survives when adjacent building is culled');
+  // A low but broad canopy still outranks a small distant building.
+  // Leave 16 triangles for the canopy (12) or the building (10).
+  const canopy={minHeight:4,height:6,rings:[rect(.7,.5,150/1024)]};
+  const filler=[...nearby,...nearby.slice(0,2).map((b,i)=>({...b,rings:[rect(.31,.5+.01*i,.005)]}))];
+  const packed=mesh([...filler,canopy,{height:5,rings:[rect(.6,.5,.005)]}],1024,{x:.32,y:.5});
+  assert.equal(packed.length,(65520+12)*24,'preserve broad elevated surfaces');
 }
 // Fill all 2304 detail triangles with possible hips. The smaller tagged
 // house goes last in the input, but must take precedence over inference.

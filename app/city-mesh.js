@@ -79,7 +79,7 @@ function cityMesh(buildings,span,focus,southSpan=span,ground){
     const shape=b.roofShape||b['roof:shape']||b.roof_shape;
     const part={b,top,base,area,cost,priority,salt,stone,solid,slate,gable,metric,corner,finish,shape,shared:0,
       lot:null,street:0,cap:null,dome:null,spire:null,roof:null,row:false,score:0,
-      distantTrim:distance>=220&&base>0&&top-base<2.4&&top<27};
+      distantTrim:distance>=220&&width<9&&base>0&&top-base<2.4&&top<27};
     // Keep independently surveyed upper sections on their original
     // supports. Ordinary street façades can share one level roof plane.
     if(!base&&!stone&&!solid&&!gable&&width<=160&&top>=4&&(!b.parcel||top!==9.6))
