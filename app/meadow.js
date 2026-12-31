@@ -165,8 +165,10 @@ function meadowProgram(gl,batch){
           // Plant only in the open between mapped features. Urban trees
           // own surveyed parks. Grass can still grow under their crowns.
           float cover=paint.a;
-          bool lawn=paint.g>paint.r+.012&&paint.g>paint.b+.065;
-          bool blocked=cover<.01||cover>.10&&(tree||!lawn);
+          // Both missing land-use data and open sea carry zero alpha.
+          // On dry filler preserve the atlas vegetation and its density.
+          bool lawn=cover>=.01&&paint.g>paint.r+.012&&paint.g>paint.b+.065;
+          bool blocked=cover<.01?paint.b>paint.r:cover>.10&&(tree||!lawn);
           if(blocked&&cell.x<mapped)return;
           if(cover>.052&&tree&&cell.y<.92*mapped)return;
           if(lawn)green=mix(green,1.,mapped);

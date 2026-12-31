@@ -328,6 +328,21 @@ const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
     {r:r/255,g:g/255,b:b/255},{w:sky},fade,fade);
   const dry=new Uint8Array(169).fill(1),empty=new Uint8ClampedArray(16);
   roadLights(empty,[],100,2,{dry});
+  // The worker leaves both of these pixels unplanted. Only dry filler
+  // must retain the original procedural grass and woodland on fallback.
+  const meadow=fs.readFileSync(__dirname+'/../meadow.js','utf8');
+  const rejection=meadow.match(/float cover=paint\.a;[\s\S]*?(?=if\(lawn\)green=)/)[0]
+    .replace(/\b(float|bool)\b/g,'const').replaceAll('return;','return false;');
+  const admit=Function('paint','tree','mapped','cell',rejection+'return !lawn;');
+  const pixel=([r,g,b,a])=>({r:r/255,g:g/255,b:b/255,a:a/255});
+  for(const tree of [true,false]){
+    const root={x:.4,y:.4};
+    for(const fade of [0,.5,1]){
+      assert.equal(admit(pixel(empty),tree,fade,root),true);
+      assert.equal(admit(pixel(shore),tree,fade,root),fade===0);
+    }
+    assert(!admit(pixel([102,102,102,128]),tree,1,root));
+  }
   const port={counts:{coast:true,water:true},dry,water:false};
   assert.equal(districtCoast(port),1,'a surveyed port overrides coarse dry land');
   for(const tile of [port,{counts:{water:true}},{dry:new Uint8Array(169)},{water:true}]){
