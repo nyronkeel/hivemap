@@ -96,6 +96,7 @@ function starfield(canvas){
 }
 // The same disk coordinates drive the terrain, labels, picking and sky.
 function project(v,lat,lon,height=0,annotation=false) {
+  if(v.adjusted&&v.flight)return projectXY(v,...Carto.xy(lat,lon),height,lat,lon,annotation);
   const phi=(v.adjusted?Carto.forward(lat,lon):lon)*RAD;
   const r=v.adjusted?Carto.radius(lat):(90-lat)/180;
   return projectXY(v,r*Math.sin(phi),r*Math.cos(phi),height,lat,lon,annotation);
@@ -122,7 +123,9 @@ function pickPoint(v,x,y){
   if(v.adjusted){
     const hit=screenToDisk(v,x,y,true);
     if(!hit)return;
-    const r=Math.hypot(...hit);if(r>Carto.radius(-90))return;
+    const r=Carto.chartRadius(hit[0],hit[1],Math.hypot(...hit),true);
+    // Keep the southern parallel selectable after a round trip through the rim.
+    if(r>Carto.radius(-90)+1e-12)return;
     const lat=Carto.latitude(r);
     return {lat,lon:Carto.inverse(lat,Math.atan2(...hit)/RAD)};
   }
@@ -228,13 +231,14 @@ function drawLoadingCells(ctx,v,alpha,phase){
   ctx.restore();
 }
 
-function ringPath(ctx,v,radius,z=0){
+function ringPath(ctx,v,radius,z=0,parallel=false){
   const {tx,ty,D,x0,y0}=v.flight;
   const ca=Math.cos(v.a),sa=Math.sin(v.a),h=z-v.flight.z;
   const across=ca*tx-sa*ty,along=sa*tx+ca*ty;
   let first=true;
   for(const [a,b] of arcSamples){
-    const u=radius*a-across,t=radius*b-along;
+    const r=parallel?Carto.chartRadius(ca*a+sa*b,ca*b-sa*a,radius):radius;
+    const u=r*a-across,t=r*b-along;
     const scale=v.r/Math.max(.003,1-(v.c*t+v.s*h)/D);
     const x=x0+scale*u,y=y0+scale*(v.s*t-v.c*h);
     if(first)ctx.moveTo(x,y);else ctx.lineTo(x,y);
@@ -242,12 +246,11 @@ function ringPath(ctx,v,radius,z=0){
   }
   ctx.closePath();
 }
-function ringStroke(ctx,v,radius,z,style,width){
-  ctx.beginPath();ringPath(ctx,v,radius,z);ctx.lineWidth=width;ctx.strokeStyle=style;ctx.stroke();
+function ringStroke(ctx,v,radius,z,style,width,parallel=false){
+  ctx.beginPath();ringPath(ctx,v,radius,z,parallel);ctx.lineWidth=width;ctx.strokeStyle=style;ctx.stroke();
 }
 // Carry the irregular Antarctic socket into the near-view sky layer.
-// The cubic radial falloff matches innerCap. Survey lines and orbits
-// remain in the original geographic projection.
+// The cubic radial falloff matches innerCap. Keep orbital paths circular.
 function skyRim(o,x,y,s){
   return o.outer&&o.iceAnchor?1+s*s*(Hive.firstRadius(x,y)/OUTER_RATIO-1):1;
 }
@@ -396,7 +399,7 @@ function grid(ctx,v,o){
   if(o.grid&&!v.flight?.blend){
     ctx.save();
     for(let i=1;i<12;i++)
-      ringStroke(ctx,v,v.adjusted?Carto.radius(90-i*15):i/12,0,i===6?'#90fff6e3':'#e0f7ff6b',i===6?1.4:.75);
+      ringStroke(ctx,v,v.adjusted?Carto.radius(90-i*15):i/12,0,i===6?'#90fff6e3':'#e0f7ff6b',i===6?1.4:.75,v.adjusted);
     ctx.beginPath();
     for(let i=0;i<24;i++){
       ctx.moveTo(...projectXY(v,0,0));

@@ -169,8 +169,12 @@ function overHive(){
 function resolution(capture=false){
   // Canvas warps the hive in strips. Limit that work to one sample per
   // CSS pixel during gestures, independent of GPU timing feedback.
-  const refine=!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
-  const adaptive=(activeDraw||playbackDraw)&&!capture;
+  // Standard and High keep the same drawing buffer through a gesture,
+  // a flight and playback. On overload drop stale poses before rendering.
+  // Only Eco and the Canvas fallback trade pixel count for cadence.
+  const fixed=gpu&&o.quality>=1;
+  const refine=!fixed&&!capture&&(settling&&o.quality<=1||!gpu&&activeDraw);
+  const adaptive=!fixed&&(activeDraw||playbackDraw)&&!capture;
   // Over the hive the same scene keeps animating between gestures.
   // Keep a proven playback size on press, and don't force an overloaded
   // GPU back up to the playback floor on release.
@@ -251,7 +255,7 @@ function renderFrame(ctx,output){
   if(CityCatalog.pending&&v.adjusted&&(v.flight?.scale>=16||goal.zoom>64))void CityCatalog.ready;
   const sky=Sky.at(time);
   o.moving=!output&&(activeDraw||settling);
-  o.lowMotion=!output&&(activeDraw||playbackDraw)&&pacing.preview;
+  o.lowMotion=!output&&(!gpu||o.quality<1)&&(activeDraw||playbackDraw)&&pacing.preview;
   o.cloudShift=cloudShift;
   o.fogTime=mistClock;o.waveTime=elapsed;
   if(stars.chart!==!o.outer)starfield(stars);
@@ -289,7 +293,7 @@ function renderFrame(ctx,output){
   scene.streetOnly=!!renderer.districts?.covers(v,scene,o.atlas?v.flight.scale:0);
   if(!output&&pacing.streetOnly(scene.streetOnly)&&(activeDraw||playbackDraw)){
     resolution();
-    scene.lowMotion=pacing.preview;
+    scene.lowMotion=(!gpu||o.quality<1)&&pacing.preview;
     scene.playbackPreview=o.playbackPreview;
   }
   const target=output||earth,d=target.width/innerWidth;

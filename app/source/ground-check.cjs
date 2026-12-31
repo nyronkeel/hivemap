@@ -258,11 +258,18 @@ function testTerrainCeilings(){
   for(const [lat,lon] of [[46,8],[40,10],[72,179.999],[72,-179.999],[27,0],[55,-160]]){
     const {view,win}=fixture(lat,lon);
     const radii=[1000,3000,8000];
-    if(lat===40||lat===46){
-      view.flight.alt=14/metres;
-      radii.push(48000);
-    }
+    if(lat===40||lat===46)radii.push(48000);
     for(const [band,radius] of radii.entries()){
+      checkCircle(band,radius);
+      if(band===3){
+        // A ray descending to sea level over 48 km of slant range
+        // traverses a smaller disc. Check off-axis peaks along it too.
+        for(const drop of [22000,45000]){
+          checkCircle(band,Math.sqrt(radius*radius-drop*drop));
+        }
+      }
+    }
+    function checkCircle(band,radius){
       for(let i=0;i<16;i++){
         const [x,y]=probe(view,win,radius-.01,i*TAU/16);
         for(let dx=0;dx<2;dx++)for(let dy=0;dy<2;dy++){
@@ -270,6 +277,7 @@ function testTerrainCeilings(){
           terrainCeilings(out,bytes,win,view,atlas);
           assert(out[band]>=211/255*(1+.306*.049),'missed '+[lat,lon,band,i,x+dx,y+dy]);
           assert(out[0]<=out[1]&&out[1]<=out[2]);
+          if(band===3)assert(out[2]<=out[3]);
           peak(x+dx,y+dy,0);
         }
       }

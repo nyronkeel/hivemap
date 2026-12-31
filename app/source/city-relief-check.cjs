@@ -1161,6 +1161,12 @@ async function test(){
   firstInset(true);assert.equal(hidden(),540,'opaque inset can fade over solid streets');
   district.cutouts[8]=1<<8;
   assert.equal(hidden(),0,'an opaque inset cannot hide a base cutout during the fade');
+  district.coast=true;
+  assert.equal(hidden(),540,'the district shader fills a known sea cutout with water');
+  delete district.coast;
+  replacing.dry=new Uint8Array(169).fill(1);
+  assert.equal(hidden(),540,'a known dry cutout renders opaque land');
+  delete replacing.dry;
   district.cutouts[8]=0;
   overhead.flight.ox=1.55;above(220);
   assert.notEqual(stale,firstInset);

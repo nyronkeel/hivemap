@@ -598,7 +598,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       float left=first;
       float start=max(0.,first-.00015);
       float stride=terrainMarch.x,growth=terrainMarch.y;
-      float ripple=0.,strength=0.,clearance=0.;
+      float ripple=0.,strength=0.,clearance=0.,farClear=0.;
       if(groundFrame.w>0.){
         float eyeLevel=ro.z*METRES-groundFrame.z;
         strength=smoothstep(.15,7.,eyeLevel)*(.74+min(3.,length(groundDetail.xy)*14.));
@@ -622,10 +622,17 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
         vec3 drop=(ro.z-2./METRES)-frustum.x*demCeilings.xyz;
         vec3 safe=min(vec3(1000.,3000.,8000.)/METRES,drop/max(.00001,-rd.z));
         float clearTo=max(safe.x,max(safe.y,safe.z));
+        // At altitude the first possible hit can be beyond the 8 km
+        // band. Bound the same ray against the cached 48 km disc.
+        if(demCeilings.w>0.&&rd.z<0.)
+          farClear=min(48000./METRES,(ro.z-2./METRES-frustum.x*demCeilings.w)/max(.00001,-rd.z));
         if(groundFrame.w>0.){
           float margin=groundFrame.z-strength*(6.84-ripple)-.03;
           float localSafe=margin/max(.00001,dot(groundDetail.xy,rd.xy)-rd.z);
-          if(localSafe<1650.)clearTo=min(clearTo,localSafe/METRES);
+          if(localSafe<1650.){
+            clearTo=min(clearTo,localSafe/METRES);
+            farClear=min(farClear,localSafe/METRES);
+          }
         }
         clearance=max(clearance,clearTo);
       }
@@ -653,7 +660,9 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
           // still intersect its near edge even when the end is clear.
           if(rd.z>0.&&ro.z+rd.z*left>escape&&
              (groundFrame.w==0.||left*METRES>=1650.))return cap;
-          if(at<clearance&&at<last){left=at;continue;}
+          // Retain the sample before the outer boundary. Its DEM cell
+          // is the starting point for the next exact ridge test.
+          if((at<clearance||at+stride<farClear)&&at<last){left=at;continue;}
         }else at=(left+right)*.5;
         marchCell=vec2(-1.);
         float gap=rayGap(ro,rd,at,ripple,strength);
@@ -967,37 +976,43 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
           float grain=noise(xy*72000.)-.5;
           terrain*=1.+(.42*ridge+.10*grain)*frustum.y;
       #else
-          // High frequency detail is generated in equal world units on both axes.
-          const float d=.000053;
-          const vec2 taps[4]=vec2[4](vec2(d,0.),vec2(-d,0.),vec2(0.,d),vec2(0.,-d));
-          vec2 slopeXY=vec2(0.);
-          for(int i=0;i<min(4,terrainSteps);++i)slopeXY+=taps[i]*chartHeightAt(xy+taps[i]);
-          vec3 normal=normalize(vec3(-slopeXY,2.*d*d));
-          float diffuse=max(.0,dot(normal,light));
           float ridge=fbm(xy*5600.+fbm(xy*450.)*2.)-.49;
           float grit=noise(xy*72000.)-.5;
-          // Cross-fade two rock scales. Keep individual scree grains stationary
-          // on the slope while the lighting changes with the viewing angle.
-          vec2 face=xy*21000.+3.3*vec2(ridge,noise(xy*8200.));
-          float crags=abs(fbm(face)-.5);
-          float scree=fbm(mat2(.73,.64,-.64,.73)*face*3.)-.49;
-          float steep=smoothstep(.015,.28,1.-normal.z);
-          float fissure=1.-smoothstep(.0,.045,crags);
-          float forests=fbm(xy*48000.+ridge*3.)-.46;
-          float shadow=clamp(1.+.82*(diffuse-max(0.,light.z))+.39*ridge+.11*grit,.42,1.66);
-          vec3 bed=mix(terrain,mix(terrain,vec3(.35,.32,.276),.35),steep);
-          vec3 rock=bed*shadow*(1.+.31*scree+.21*forests+.06*grit-.125*fissure*steep);
-          rock+=vec3(.02,.022,.008)*forests*max(0.,normal.z);
-          float alpine=smoothstep(.53,.87,h+ridge*.19);
-          float strata=textureLod(iceMap,foldUV(xy*vec2(4.8,6.4)+ridge*.008),0.).r;
-          float flake=textureLod(iceMap,foldUV(xy.yx*vec2(29.,39.)+scree*.002),0.).r;
-          float ledge=steep+.66*ridge+.34*scree+.52*(.6-strata);
-          vec3 snow=vec3(.78,.845,.91)*(.63+.44*strata+.20*flake);
-          vec3 stone=vec3(.286,.251,.23)*(.58+.67*strata+.24*flake+.7*scree);
-          vec3 alpineStone=mix(snow,stone,smoothstep(.26,.88,ledge));
-          rock=mix(rock,alpineStone*shadow,.88*alpine);
-          vec3 ocean=terrain*(.99+.12*ridge+.044*grit);
-          terrain=mix(terrain,mix(ocean,rock,land),frustum.y);
+          vec3 reliefColor=terrain*(.99+.12*ridge+.044*grit);
+          // Skip the height stencil only on pure water. All fractional
+          // shoreline samples retain both materials and use explicit LOD.
+          if(land>0.){
+            const float d=.000053;
+            const vec2 taps[4]=vec2[4](vec2(d,0.),vec2(-d,0.),vec2(0.,d),vec2(0.,-d));
+            vec2 slopeXY=vec2(0.);
+            for(int i=0;i<min(4,terrainSteps);++i)slopeXY+=taps[i]*chartHeightAt(xy+taps[i]);
+            vec3 normal=normalize(vec3(-slopeXY,2.*d*d));
+            float diffuse=max(.0,dot(normal,light));
+            // Cross-fade two rock scales. Keep individual scree grains stationary
+            // on the slope while the lighting changes with the viewing angle.
+            vec2 face=xy*21000.+3.3*vec2(ridge,noise(xy*8200.));
+            float crags=abs(fbm(face)-.5);
+            float scree=fbm(mat2(.73,.64,-.64,.73)*face*3.)-.49;
+            float steep=smoothstep(.015,.28,1.-normal.z);
+            float fissure=1.-smoothstep(.0,.045,crags);
+            float forests=fbm(xy*48000.+ridge*3.)-.46;
+            float shadow=clamp(1.+.82*(diffuse-max(0.,light.z))+.39*ridge+.11*grit,.42,1.66);
+            vec3 bed=mix(terrain,mix(terrain,vec3(.35,.32,.276),.35),steep);
+            vec3 rock=bed*shadow*(1.+.31*scree+.21*forests+.06*grit-.125*fissure*steep);
+            rock+=vec3(.02,.022,.008)*forests*max(0.,normal.z);
+            float alpine=smoothstep(.53,.87,h+ridge*.19);
+            if(alpine>0.){
+              float strata=textureLod(iceMap,foldUV(xy*vec2(4.8,6.4)+ridge*.008),0.).r;
+              float flake=textureLod(iceMap,foldUV(xy.yx*vec2(29.,39.)+scree*.002),0.).r;
+              float ledge=steep+.66*ridge+.34*scree+.52*(.6-strata);
+              vec3 snow=vec3(.78,.845,.91)*(.63+.44*strata+.20*flake);
+              vec3 stone=vec3(.286,.251,.23)*(.58+.67*strata+.24*flake+.7*scree);
+              vec3 alpineStone=mix(snow,stone,smoothstep(.26,.88,ledge));
+              rock=mix(rock,alpineStone*shadow,.88*alpine);
+            }
+            reliefColor=mix(reliefColor,rock,land);
+          }
+          terrain=mix(terrain,reliefColor,frustum.y);
       #endif
         }
       #endif
@@ -1842,10 +1857,15 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       if(reflect){gl.activeTexture(gl.TEXTURE13);gl.bindTexture(gl.TEXTURE_2D,closeTexture)}
     }
     probe?.begin('city');
+    // At low altitude the district pass can cover most of the world.
+    // Admit the next interactive pose once its predecessor reaches this
+    // pass, never while an older frame is still ahead of it.
+    const marker=o.moving&&!inHive&&o.districts&&v.flight.D*2e7<=700?
+      gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0):null;
     districts.draw(v,o,sky,scale,canopy&&insertCanopy);
     if(canopy)insertCanopy();
     probe?.end();
-    submit();
+    submit(marker);
   }
   function insertCanopy(anchor,pages,terrain){
     canopy(anchor,pages,terrain);

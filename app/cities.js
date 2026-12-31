@@ -13,7 +13,7 @@ const CityGeo=(()=>{
   const tile=(lat,lon)=>[(lon/360+.5)*n,(1-Math.asinh(Math.tan(lat*d))/Math.PI)*n*.5];
   const geo=(x,y)=>[Math.atan(Math.sinh(Math.PI*(1-2*y/n)))/d,x/n*360-180];
   const fromDisk=(x,y)=>{
-    const lat=Carto.latitude(Math.hypot(x,y));
+    const lat=Carto.latitude(Carto.chartRadius(x,y,Math.hypot(x,y),true));
     return [lat,Carto.inverse(lat,Math.atan2(x,y)/d)];
   };
   const seeds=new Set(),extensions=new Set();
@@ -97,7 +97,8 @@ const CityGeo=(()=>{
   }
   function frame(f){
     const [lat,lon]=fromDisk(f.tx,f.ty);
-    if(Math.abs(lat)>84)return;
+    // Inverting the rim can put a point on the limit a few ulps past it.
+    if(Math.abs(lat)>84+1e-10)return;
     const [x,y]=tile(lat,lon),left=Math.floor(x)-1,top=Math.floor(y)-1;
     const p=Carto.xy(...geo(x+.001,y)),q=Carto.xy(...geo(x,y+.001));
     const a=(p[0]-f.tx)*2e10,b=(p[1]-f.ty)*2e10,c=(q[0]-f.tx)*2e10,e=(q[1]-f.ty)*2e10;

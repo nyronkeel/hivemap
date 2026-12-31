@@ -338,7 +338,7 @@ function createMeadow(gl,main,preload=false){
     gl.uniform4f(u.basis,Math.cos(v.a),-Math.sin(v.a),v.s,v.c);
     const n=innerWidth<700||navigator.deviceMemory<=4?70:112;
     gl.uniform4f(u.weather,o.waveTime,f.gain*20000000,f.gain>0?f.floor/f.gain:0,n);
-    const lat=Carto.latitude(Math.min(.99,Math.hypot(f.ex,f.ey)));
+    const lat=Carto.latitude(Math.min(.99,Carto.chartRadius(f.ex,f.ey,Math.hypot(f.ex,f.ey),true)));
     const lon=Carto.inverse(lat,Math.atan2(f.ex,f.ey)/RAD);
     const {east,south,alt}=districtLight(sky.sun,lat*RAD,lon);
     const day=o.shading?ease01((alt+.19)/.44):1;

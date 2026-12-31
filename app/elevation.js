@@ -38,8 +38,10 @@ function elevationPatch(renderer,refresh){
   function region(v,minScale){
     if(!v?.adjusted)return null;
     const {tx,ty,scale}=v.flight;
-    if(scale<minScale||Math.hypot(tx,ty)>.87)return null;
-    const lat=Carto.latitude(Math.hypot(tx,ty));
+    if(scale<minScale)return null;
+    const r=Carto.chartRadius(tx,ty,Math.hypot(tx,ty),true);
+    if(r>.87)return null;
+    const lat=Carto.latitude(r);
     const lon=Carto.inverse(lat,Math.atan2(tx,ty)/RAD);
     // Both sides of the date line address the same 35/0 column pair.
     const x=(Math.round(18+lon/10)+35)%36,y=clamp(Math.round(9-lat/10)-1,0,16);
