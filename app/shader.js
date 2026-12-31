@@ -35,27 +35,37 @@ function releaseMapArray(){this.array=null}
 // At most one map frame in flight. Query without a driver wait before
 // preparing a new camera pose, uploading tiles or starting any passes.
 function mapFrameQueue(gl,draw){
-  let pending=null;
+  let pending=null,progress=null,waitForEnd=false;
   function release(){
     if(pending)gl.deleteSync(pending);
-    pending=null;
+    if(progress)gl.deleteSync(progress);
+    pending=progress=null;
+    waitForEnd=false;
   }
-  draw.busy=()=>{
+  draw.busy=(interactive=false)=>{
     if(!pending)return false;
-    if(gl.clientWaitSync(pending,0,0)===gl.TIMEOUT_EXPIRED)return true;
+    if(gl.clientWaitSync(pending,0,0)===gl.TIMEOUT_EXPIRED){
+      // Permit one fresh camera sample only once this frame has reached
+      // the forest pass. Its marker is after *all* older submissions.
+      // Never spin on a fence or accumulate a queue of obsolete poses.
+      return !interactive||waitForEnd||!progress||
+        gl.clientWaitSync(progress,0,0)===gl.TIMEOUT_EXPIRED;
+    }
     release();
     return false;
   };
   draw.lastFrameReady=()=>{
+    waitForEnd=true;
     const fence=pending;
     return ()=>fence!==pending||!draw.busy();
   };
   return {
-    finish(){
+    finish(marker=null){
       // An explicit snapshot may render outside RAF. A later fence
       // includes every preceding command on this context.
       release();
       pending=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+      progress=marker;
       // The end of RAF already submits an interactive WebGL frame.
       if(!activeDraw)gl.flush();
     },

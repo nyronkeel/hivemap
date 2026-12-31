@@ -430,7 +430,7 @@ function tick(t){
   if(document.hidden||(!playing&&!dirty&&!interactive&&!activeDraw&&!playbackDraw)){last=t;nextTick();return}
   // Input updates the target independently. Leave last untouched on a
   // busy refresh so the first free frame uses all elapsed time once.
-  if(renderer.busy?.()){fenceBlocked=true;return nextTick()}
+  if(renderer.busy?.(interactive||dirty)){fenceBlocked=true;return nextTick()}
   // Latch the first free RAF. Intentional waits between 5 or 30 Hz clock
   // updates are not GPU work and must not suppress detail recovery.
   if(!firstReady)firstReady=t;

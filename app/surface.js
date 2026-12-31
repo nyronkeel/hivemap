@@ -1810,12 +1810,22 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     if(o.streetOnly){
       draw.regionalWater=false;
       history.clear();
-      // The street pass owns the horizon. Never trace the same street
-      // through the globe-scale elevation map or allocate a grass pass.
+      // Skip tracing a second landscape, but keep the vegetation pass
+      // alive on the same road mesh as we cross the horizon threshold.
+      const street=terrainCamera(v);
+      const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
+      if(meadow.visible(street.flight,fields,o.woods)){
+        coastFrame(axes,street.flight,demWindow);
+        canopy=meadow.draw(street,o,sky,patch,fields,axes);
+      }
       gl.clearColor(.17,.24,.31,1);gl.clear(gl.COLOR_BUFFER_BIT);
       gl.clearColor(0,0,0,0);
-      probe?.begin('city');districts.draw(v,o,sky,scale);probe?.end();
-      submit();
+      probe?.begin('city');
+      const marker=o.woods?gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0):null;
+      districts.draw(v,o,sky,scale,canopy&&insertCanopy);
+      if(canopy)insertCanopy();
+      probe?.end();
+      submit(marker);
       return;
     }
     const inHive=loaded&&o.hive;
@@ -1837,8 +1847,8 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     probe?.end();
     submit();
   }
-  function insertCanopy(anchor,pages,fade){
-    canopy(anchor,pages,fade);
+  function insertCanopy(anchor,pages,terrain){
+    canopy(anchor,pages,terrain);
     canopy=null;
   }
   function drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe){
@@ -2073,7 +2083,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       probe?.end();
     }
   }
-  function submit(){
+  function submit(marker){
     if(catalogTexture){
       gl.activeTexture(gl.TEXTURE5);
       gl.bindTexture(gl.TEXTURE_2D,realmsTexture);
@@ -2083,7 +2093,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       antialias(dayTexture);
       draw.probe?.end();
     }
-    queue.finish();
+    queue.finish(marker);
   };
 }
 

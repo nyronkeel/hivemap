@@ -244,6 +244,9 @@ with tmp.open('w') as stream:
             path.with_suffix('.js').write_text("globalThis.groundAsset='"+uri+"';\n")
             asset(stream,prefix+name,uri)
     for js in scripts:
+        if js=='forest.js':
+            # Keep the original model license in portable copies too.
+            stream.write('<script>\n'+(root/'terrain/base/tree-models.js').read_text()+'\n</script>\n')
         if js=='app.js':
             asset(stream,'lines',base64.b64encode((blobs/'base'/'lines.bin').read_bytes()).decode('ascii'))
             write_tiles(stream,True)

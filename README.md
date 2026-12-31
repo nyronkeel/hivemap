@@ -101,8 +101,8 @@ Read [AGENTS.md](AGENTS.md) for a guide to the code, data generators, translatio
 | Implementation | What it does | Reference |
 | --- | --- | --- |
 | [City models](app/source/model_geometry.py) | Pack the original geometry in Python and export optional OBJ files for inspection. | [Sculta](https://github.com/wrong-nebula/sculta) |
-| [Tree geometry](app/meadow.js) | Render tapered trunks and branch sprays near the viewer. Reuse side and overhead projections for distant trees and district instances. | [Sculta trunk](app/source/trunk.sculta), [woodland generator](app/source/woodland.cpp) and [shared atlas loader](app/forest.js) |
-| [Tree visibility](app/city-draw.js) | Cull spatial groups of instances with room for wind. Keep offscreen shadow casters. | [ProcThreeTree](https://github.com/SamG-Coder/ProcThreeTree/blob/v2.27.0/src/forest/distance.js) and [NVIDIA forest implementation notes](https://github.com/nvpro-samples/vk_forest_ray_tracing/blob/main/IMPLEMENTATION_NOTES.md) |
+| [Tree geometry](app/forest.js) | Share three mesh resolutions for map and meadow trees. Bake small branches into fixed, depth-separated sections. Distant crowns use [woodland silhouettes](app/source/woodland.cpp) and a ground mask derived from the same roots. | [NVIDIA models](https://github.com/nvpro-samples/vk_forest_ray_tracing#getting-the-assets), [model converter](app/source/tree-import.py) and [Sculta trunk](app/source/trunk.sculta) |
+| [Tree visibility](app/city-draw.js) | Group roots in 128 m zones, select detail by projected height and upload only changed instance ranges. Retain offscreen shadow casters. | [ProcThreeTree](https://github.com/SamG-Coder/ProcThreeTree/blob/v2.27.0/src/forest/distance.js) and [NVIDIA forest implementation notes](https://github.com/nvpro-samples/vk_forest_ray_tracing/blob/main/IMPLEMENTATION_NOTES.md) |
 | [Terrain](app/surface.js) | Keep the first terrain hit stable through motion. Blend survey heights in the same coordinates for the camera, surface and shoreline. | [NVIDIA terrain and material sampling](https://github.com/nvpro-samples/vk_forest_ray_tracing/blob/main/IMPLEMENTATION_NOTES.md#terrain-module-srcterrain) |
 | [Cloud sampling](app/atmosphere.js) | Preserve the spacing of samples along each ray. Skip wind phases with zero weight. | [Cloud Lab ray marcher](https://github.com/lovisdotio/cloud-lab/blob/ca81df11147cdfc32b9a65cac83fc8c7dc6e5ba3/engine/trace.glsl) |
 | [Film export](app/source/cinematic.cjs) | Combine four scene samples per output pixel when supersampling is enabled. | [C++ 3D Styles](https://github.com/petergpt/cpp-3d-styles/blob/main/skills/code-to-video-cpp/library/source/126c/src/126/main.cpp) |
@@ -137,6 +137,18 @@ The [0BSD license](LICENSE) covers the project's original code. The libraries, f
 | Building roofs and courtyards | [Earcut](https://github.com/mapbox/earcut) © 2026 Mapbox. The ISC notice is in [city-mesh.js](app/city-mesh.js). |
 | Star positions, magnitudes and constellation outlines | XHIP, E. Anderson and Ch. Francis (2012), prepared by Olaf Frohn for [d3-celestial](https://github.com/ofrohn/d3-celestial/tree/7e720a3de062059d4c5400a379146a601d9010e0/data). The project selects 2,565 stars, normalizes right ascension and encodes constellation lines as pairs of HIP identifiers. The [BSD 3-Clause](https://github.com/ofrohn/d3-celestial/blob/7e720a3de062059d4c5400a379146a601d9010e0/LICENSE) notice is in [catalog.js](app/catalog.js). |
 | Inter, Latin and Cyrillic WOFF2 subsets | © 2016 [The Inter Project Authors](https://github.com/rsms/inter). [SIL Open Font License 1.1](app/fonts/OFL.txt). |
+
+### Tree models
+
+The [maple and pine bundle](app/terrain/base/tree-models.js) contains adaptations of SM_Maple_A1_5 and SM_Pine_A1_1 from the [NVIDIA forest assets](https://github.com/nvpro-samples/vk_forest_ray_tracing#getting-the-assets) dated 2026-11-12. © 2025–2026 NVIDIA CORPORATION & AFFILIATES, MIT. The bundle includes the full notice and works offline. WebGL 2 uses instanced rasterization and cached shadows. The Vulkan ray tracing and DLSS components are specific to the NVIDIA sample.
+
+The [NVIDIA group and instance passes](https://github.com/nvpro-samples/vk_forest_ray_tracing/blob/main/IMPLEMENTATION_NOTES.md#forest-module-srcforest) inform three stages here.
+
+- The city worker records a canopy mask at the same positions as the tree roots. It blends into the ground colour when the district geometry fades. It never changes the elevation under a road or building.
+- For nearby zones, JavaScript checks visibility and chooses a mesh by projected height. The GPU draws multiple copies with shared geometry and textures. The vertex shader anchors each trunk to the local terrain triangle and bends the tips in the wind.
+- Beyond the mesh range, a shared set of fixed silhouettes and a raised crown replace the individual branches. The shadow pass retains trees outside the camera view. The camera never controls branch orientation.
+
+To reproduce the bundle, place the six model and texture files listed in [tree-import.py](app/source/tree-import.py) and their LICENSE in one directory. The converter verifies the inputs and requires Python 3.10+, NumPy, Pillow with WebP, a C++17 compiler and [Sculta 0.6.0](https://github.com/wrong-nebula/sculta/releases/tag/v0.6.0) on `PATH`. Sculta builds the trunk and branch sections offline from [trunk.sculta](app/source/trunk.sculta). The converter fits their side walls to the NVIDIA skeleton and omits the internal caps. Run `python3 -B app/source/tree-import.py INPUT_DIR OUTPUT.js` from the repository root.
 
 ### Maps, elevation and city data
 
