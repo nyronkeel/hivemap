@@ -291,7 +291,7 @@ const {palette,roadLights,riverEdges,streetProps,buildingGroups,finish,markRoad}
 }
 const inland=Buffer.from(palette.water.slice(1),'hex');
 const shore=new Uint8ClampedArray([0,0,0,0,82,125,130,127,...inland,255,100,102,105,255]);
-assert.equal(roadLights(shore,[],100,2),false,'a coast needs the world underneath');
+assert.equal(roadLights(shore,[],100,2),false,'a coast keeps its marine cutout mask');
 const fringe=new Uint8ClampedArray(16).fill(255);
 fringe[15]=254;
 assert.equal(roadLights(fringe,[],100,2),false,'even one partially covered edge texel matters');
@@ -313,11 +313,43 @@ let accept,discard,terrain,ranges,shadowRanges,viewLens,holdingTerrain,flushes=0
 let waitForCentre=false,centreReadyAt;
 let now=500,eye,upload,allocated=0,stale,patched,solar,drift,shade,casts=0,inset,insetScale,weather,compiles=0,updates=0;
 const clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
+{
+  // Evaluate the fragment's material and fade expressions against actual
+  // worker pixels. No wave displacements or WebGL context are needed here.
+  const districtCoast=Function(source+';return districtCoast')();
+  const body=source.match(/if\(available<\.006\)discard;[\s\S]*?float sea=smoothstep[^;]+;/)[0]
+    .replace(/\bfloat\b/g,'const').replace(/discard;/g,'return [0,0,0];')
+    .replace(/data\.rgb=vec3\(([^)]+)\)\/255\.;/,'[data.r,data.g,data.b]=[$1].map(x=>x/255);');
+  const blend=source.match(/a=mix\(a,available,[^;]+;[\s\S]*?(?=rgb=data\.rgb;)/)[0];
+  const smoothstep=(a,b,x)=>{const u=clamp((x-a)/(b-a),0,1);return u*u*(3-2*u)};
+  const probe=Function('smoothstep','mix','coast','coverage','data','weather','a','available',
+    body+blend+'return [a,wet,sea];').bind(null,smoothstep,(a,b,t)=>a*(1-t)+b*t);
+  const sample=(tile,[r,g,b,a],sky=0,fade=1)=>probe(districtCoast(tile),Math.min(1,a/128),
+    {r:r/255,g:g/255,b:b/255},{w:sky},fade,fade);
+  const dry=new Uint8Array(169).fill(1),empty=new Uint8ClampedArray(16);
+  roadLights(empty,[],100,2,{dry});
+  const port={counts:{coast:true,water:true},dry,water:false};
+  assert.equal(districtCoast(port),1,'a surveyed port overrides coarse dry land');
+  for(const tile of [port,{counts:{water:true}},{dry:new Uint8Array(169)},{water:true}]){
+    for(const sky of [0,.25,1])for(const fade of [.3,1])
+      assert.deepEqual(sample(tile,shore,sky,fade),[fade,1,1],'the sea occludes land throughout the sky transition');
+    assert.deepEqual(sample(tile,[57,103,121,128]),[1,1,0],'inland waves stay distinct');
+    assert.deepEqual(sample(tile,[102,102,102,128]),[1,0,0],'do not flood a pier');
+    const [opacity,wet]=sample(tile,[63,85.5,100.5,64]);
+    assert.ok(opacity===1&&wet>0&&wet<1,'filter the bank without a transparent seam');
+  }
+  for(const pixel of [empty,shore,[120,131,96,8],[161,153,101,20],[66,102,71,32]])
+    assert.deepEqual(sample({dry},pixel),[1,0,0],'an empty inland tile never starts marine shading');
+  assert.deepEqual(sample({},shore),[0,0,0],'unknown coverage preserves the atlas');
+  assert.deepEqual(sample({},shore,1),[1,0,0],'a standalone camera still has ground');
+}
 const chunks=new Set(),neighbors=new Map(),diagonals=new Map(),banks=new Map();
 let activeProgram,kind,cloudFlow,cloudUnit;
 let chunk,waterTap,chunkAlpha,casterAlpha,focus,windowTop,shelter,foundation,aerial;
 function resource(){allocated++;return {}}
 function remove(){allocated--}
+const foliageCache=new WeakMap();
+let plantTile;
 const gl=new Proxy({
   createTexture:resource,createFramebuffer:resource,
   deleteTexture:remove,deleteFramebuffer:remove,
@@ -331,6 +363,7 @@ const gl=new Proxy({
     }
   },
   uniform1f:(key,v)=>{if(key==='shelter')shelter=v;if(key==='aerial')aerial=v;if(key==='insetScale')insetScale=v},
+  uniform2f:(key,...v)=>{if(key==='tile'&&activeProgram==='district-forest')plantTile=v},
   uniform3f:(key,...v)=>{if(key==='focus')focus=v},
   uniform4f:(key,...v)=>{
     if(key==='cloudFlow')cloudFlow=v;
@@ -374,7 +407,8 @@ let foliageReveal=0,foliageBinds=0;
 const creation=vm.runInNewContext(source+'\ncreateDistricts',{
   THREE,mapEngines:new Map([[gl,{triangle,materials}]]),
   releaseMapArray:Function(fs.readFileSync(__dirname+'/../shader.js','utf8')+';return releaseMapArray')(),
-  foliageGLSL:'',districtEdgeGLSL:'',
+  treeZones:Function(fs.readFileSync(__dirname+'/../forest.js','utf8')+';return treeZones')(),
+  foliageGLSL:'',districtEdgeGLSL:'',districtHeightGLSL:'',treeShapeGLSL:'',treeSurfaceGLSL:'',foliageCache,
   bindFoliage(context,location,unit){
     assert.equal(context,gl);
     assert.equal(activeProgram,'districts');
@@ -549,12 +583,17 @@ async function test(){
   delete options.approach;creation.stop();
   seeds.clear();seeds.add('14/1/2');pose.flight.D=140/2e7;options.moving=false;
 
+  waitForCentre=true;
   draw();await new Promise(resolve=>setImmediate(resolve));now+=120;draw();
+  assert.equal(creation.current(),null,'a window without elevations cannot draw the previous or a flat grid');
+  waitForCentre=false;draw();
   options.waterTap={layer:'city',x:1.75,y:1.25,at:14.75,radius:8};
   draw();assert.deepEqual(waterTap,[1750,1250,.25,8]);
   pose.flight.left++;draw();assert.deepEqual(waterTap,[750,1250,.25,8]);
   pose.flight.left--;delete options.waterTap;draw();assert.deepEqual(waterTap,[0,0,0,0]);
-  assert.equal(eye[3],0);stale();assert(creation.stats().street);
+  assert.equal(eye[3],1,'the first painted frame already uses the full DEM');
+  assert(Math.abs(eye[2]-reference(1.5,1.5)-1.75)<1e-6,'eye and ground start at the same elevation');
+  stale();assert(creation.stats().street);
   now+=500;
   pose.flight.ox+=.05;draw();stale();draw();
   assert.equal(inset[3],1,'50 m recenter must retain street sharpness');
@@ -694,12 +733,15 @@ async function test(){
   // Both positions have the same snapped shadow bounds. Only the tree
   // draw distance changes, so the cached caster mask must be invalidated.
   options.woods=true;
-  const edge={slot:2,x:0,y:1,born:1,counts:{}};
+  const edge={slot:2,x:0,y:1,span:1000,born:1,counts:{}};
   accept(edge,{pixels,mesh:new Float32Array(),trees:new Float32Array([.6,.5,8,.35,.99,.5,18,.75])});
   creation.tiles.set('edge',edge);
   assert(edge.trees.isInstancedBufferGeometry&&edge.trees.attributes.pos.isInstancedBufferAttribute);
   assert.equal(edge.trees.attributes.corner,edge.trees.attributes.extra);
-  assert.deepEqual([...edge.trees.index.array],[0,1,2,2,1,3]);
+  const profiles=edge.trees.index.array;
+  assert.deepEqual([...profiles.slice(0,12)],[0,1,2,2,1,3,4,5,6,6,5,7]);
+  assert.deepEqual([...edge.trees.attributes.corner.array.slice(24)],[.5,.5]);
+  assert.deepEqual([...profiles.slice(12)],[8,9,12,9,11,12,11,10,12,10,8,12]);
   assert.equal(creation.stats().trees,2);
   Object.assign(pose.flight,{x:1.69,y:1.5,ox:1.69,oy:1.5,span:2000});
   assert.equal(foliageBinds,0);
@@ -732,6 +774,32 @@ async function test(){
   }
   pose.flight.x=pose.flight.ox=1+1400.02/2000;
   draws.clear();draw();assert(!draws.get('districts')?.has(edge.trees));
+  // The near and far batches must use the same local tile origin. A
+  // crown height passed as a row moves every solid tree outside the map.
+  const approachForest={...pose.flight};
+  const previousTerrain=options.terrain;
+  options.terrain=1;
+  creation.tiles.delete('centre');
+  creation.tiles.set('14/1/1',centre);
+  Object.assign(pose.flight,{x:1.02,ox:1.02,m:[0,1000,-1000,0],D:30/2e7,
+    street:{weight:1,tilt:0,focal:600,height:1.8}});
+  const closeTrees=[];
+  foliageCache.set(gl,{models:{
+    bind(){},finish(){},
+    plant(_,x,y,h,seed,d2,focal,height,opacity){closeTrees.push({x,y,height,opacity})}
+  }});
+  draw();
+  assert.deepEqual(plantTile,[0,1]);
+  assert.equal(closeTrees.length,1);
+  assert(closeTrees[0].opacity>0&&Number.isFinite(closeTrees[0].height));
+  assert.equal(edge.trees.profiles.instanceCount,1);
+  assert.equal(edge.trees.instanceCount,2,'keep the complete shadow buffer');
+  foliageCache.delete(gl);
+  creation.tiles.delete('14/1/1');
+  creation.tiles.set('centre',centre);
+  options.terrain=previousTerrain;
+  delete pose.flight.street;
+  Object.assign(pose.flight,approachForest);
   // The standalone sky must cover every pixel before the world is skipped.
   let released=0;
   for(const g of [centre.blocks,edge.trees])g.addEventListener('dispose',()=>released++);
@@ -866,7 +934,7 @@ async function test(){
   pose.flight.ox=pose.flight.x=1.005;
   chunks.clear();draw();assert(!chunks.has('0/1'));
   const west=creation.tiles.get('14/0/1');
-  west.slot=1;west.counts.tallest=50;
+  west.span=1600;west.slot=1;west.counts.tallest=50;
   accept(west,{pixels,mesh:new Float32Array(24),trees:new Float32Array([.6,.5,8,.35,.9999,.5,23,.5])});
   draw();assert(draws.get('districts').has(west.trees));
   // Keep the western tile and its casters, but skip its two trees once
@@ -889,7 +957,9 @@ async function test(){
   grove.set([.9999,.99,23,.8],4096*4);
   accept(west,{pixels,mesh:new Float32Array(),trees:grove});
   const roots=west.trees.attributes.pos.data;
-  assert(roots.isInstancedInterleavedBuffer&&roots.array===grove);
+  assert(roots.isInstancedInterleavedBuffer);
+  const planted=roots.array;
+  assert.equal(planted.length,grove.length);
   pose.flight.ox=pose.flight.x=1.005;
   let visibleTrees,disposed=false;
   for(const [y,index] of [[1.50,2111],[1.25,1087],[1.99,4096],[1.50,2111]]){
@@ -899,11 +969,13 @@ async function test(){
     assert.equal(batches.length,1);
     const [batch]=batches,start=batch.attributes.pos.offset/4;
     assert(batch.instanceCount<=512,'skip roots above and below the visible strip');
-    assert(start<=index&&index<start+batch.instanceCount&&start+batch.instanceCount<=4097);
+    const sorted=planted.findIndex((x,i)=>i%4===0&&x===grove[4*index]&&planted[i+1]===grove[4*index+1])/4;
+    assert(start<=sorted&&sorted<start+batch.instanceCount&&start+batch.instanceCount<=4097);
     assert.equal(batch.attributes.pos.data,roots);
     assert.equal(batch.index,west.trees.index);
     assert(draws.get('district-shadow').has(west.trees));
     assert.equal(west.trees.instanceCount,4097);
+    assert.equal(west.trees.drawRange.count,west.trees.index.count,'restore the entire canopy after shadow rendering');
     if(!visibleTrees){
       visibleTrees=batch;visibleTrees.addEventListener('dispose',()=>disposed=true);
       roots.onUploadCallback();assert.equal(roots.array,null);
@@ -990,6 +1062,21 @@ async function test(){
     draw();assert(!covers());assert.equal(weather[3],0,'an isolated farmhouse must keep the terrain');
     pose.flight.street=lens;
     draw();assert(!covers());assert.equal(weather[3],0,'the street lens must keep the same countryside');
+    const base={trees:centre.trees,crowns:centre.crowns,span:centre.span,dry:centre.dry};
+    const roots=new Float32Array(110*4);
+    for(let i=0;i<110;i++)roots.set([.48+i%11*.004,.48+(i/11|0)*.004,15,.3],4*i);
+    Object.assign(centre,{trees:{zones:[{x0:.48,y0:.48,x1:.52,y1:.52,roots}]},crowns:true,span:1600});
+    pose.flight.street={...lens,height:1.8};
+    assert(covers(),'a loaded, dense forest can use the local skyline at ground level');
+    pose.flight.street.weight=.35;
+    assert(covers(),'pinch must not trace a second landscape beneath a resident forest');
+    pose.flight.street.weight=1;
+    centre.dry=new Uint8Array(13*13);
+    assert(!covers(),'preserve the underlying sea on the shore');
+    centre.dry=base.dry;
+    pose.flight.street.height=70;
+    assert(!covers(),'the world is still visible above the canopy');
+    Object.assign(centre,base);
     delete pose.flight.street;
     centre.occupied=saved;
     draw();assert(covers(),'a continuous built-up area still replaces the horizon');
@@ -1046,6 +1133,11 @@ async function test(){
   assert.equal(eye[2],4316);assert.equal(aerial,0);assert.equal(hidden(),540);
   above(1875);assert(Math.abs(aerial-.5)<1e-8);
   above(3200);assert.equal(aerial,1);
+  // At altitude the same radial range applies to a building, its road
+  // and the land underneath, inside the otherwise rectangular 3x3 grid.
+  const wide={...overhead,flight:{...overhead.flight,D:1600/2e7,alt:900/2e7}};
+  creation.draw(wide,options,{sun:{lat:0,lon:0}},53000);
+  assert(Math.abs(focus[2]-1/1.16**2)<1e-8,'bound the visible district at altitude');
   terrain(new Uint8Array(pixels.length).fill(128));above(220);
   // The inset and the base tile must independently cover the ground.
   overhead.flight.D=235/2e7;above(220);
@@ -1124,6 +1216,10 @@ async function test(){
   };
   assert.equal(opacity(9592.86781268),0,'keep the water pass during a coastal turn');
   assert(!covers());
+  pose.flight.street={...lens,height:1.75,weight:1};
+  assert.equal(opacity(9592.86781268),0,'a dense port does not replace the sea in street view');
+  assert.equal(opacity(9592.5),1,'keep the local sky once inland');
+  delete pose.flight.street;
   assert.equal(opacity(9593.001),0);
   assert.equal(opacity(9592.9999,11),0);
   assert.equal(opacity(9593.0001,11),0);

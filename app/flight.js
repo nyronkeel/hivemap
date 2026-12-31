@@ -57,6 +57,10 @@ async function heightChannel(img){
     return data;
   }finally{stripe.canvas.width=1}
 }
+function heightRadius(x,y,d){
+  if(d<=.835||d*OUTER_RATIO>=1)return d;
+  return Hive.chartRadius(x,y,d*OUTER_RATIO,true)/OUTER_RATIO;
+}
 async function readElevation(img,relief){
   const n=relief.width,rim=await heightChannel(relief);
   function iceHeight(x,y,d){
@@ -75,12 +79,14 @@ async function readElevation(img,relief){
   }
   const w=img.width,h=img.height,a=await heightChannel(img);
   return (x,y,lat,lon,source)=>{
-    let d=Math.hypot(x,y);
+    const radius=Math.hypot(x,y),d=heightRadius(x,y,radius);
     // Match chartPoint in the surface shader. Keep the surveyed latitudes
     // untouched and resolve both height fields in the same source frame.
-    if(d>.835&&d*OUTER_RATIO<1){
-      const scale=Hive.chartRadius(x,y,d*OUTER_RATIO,true)/(d*OUTER_RATIO);
-      x*=scale;y*=scale;d*=scale;
+    if(d!==radius){
+      x*=d/radius;y*=d/radius;
+      // The district and skyline can supply coordinates from before the
+      // chart warp. Sample the same physical point as the camera instead.
+      lat=lon=undefined;
     }
     if(d>=.87){
       if(d>=shelfEnd)return iceHeight(x,y,d);
@@ -141,7 +147,18 @@ function viewFrame(camera,base,ratio,x0,y0,s,c){
     s=rise/length;c=run/length;D=length/ratio;
   }
   // The target follows the DEM. Lift the eye on steep slopes before intersecting terrain.
-  const gain=.00104*o.terrain/100*blend*ease01((scale-4)/13)*ease01(c*8);
+  // Finish the handoff before the first district appears at 22 km.
+  // Its fallback, the skyline and the approach then read 25 m per DEM
+  // level, including at the vertical lens. Keep the outer shelves and
+  // distant overview on their own exaggerated scale.
+  const strength=o.terrain*.01;
+  const overview=.00104*strength*ease01((scale-4)/13)*ease01(c*8);
+  const metric=255*25/metres*clamp(strength,0,1);
+  // The actual coastline stretches with the rim. Only switch back to
+  // the ice scale in the flat strip between the last DEM and the shelf.
+  const localWeight=D*metres<64000?ease01((64000-D*metres)/42000)*
+    (1-ease01((heightRadius(tx,ty,Math.hypot(tx,ty))-.85)/.02)):0;
+  const gain=blend*(overview+localWeight*(metric-overview));
   const tz=gain?heightAt(tx,ty)*gain:0;
   const ex=tx+sa*D*c,ey=ty+ca*D*c;
   const floor=gain?heightAt(ex,ey)*gain:0;

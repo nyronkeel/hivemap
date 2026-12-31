@@ -8,6 +8,15 @@ function districtLight(body,phi,lon){
     alt:Math.sin(phi)*Math.sin(dec)+Math.cos(phi)*meridian};
 }
 
+// The worker pads both ocean cutouts and unknown blank pixels with the
+// same RGB. Prefer a mapped shoreline, including harbours missed by the
+// coarse dry mask. t.water already caches the mask test when available.
+function districtCoast(t){
+  if(t.counts?.coast)return 1;
+  if(t.counts?.water||(t.water??t.dry?.includes(0)))return 0;
+  return t.dry?-1:-2;
+}
+
 // The district meshes share the map renderer. Array texture targets keep the
 // terrain samplers bound and allocate storage only on approach.
 function cityProgram(gl,batch){
@@ -40,34 +49,34 @@ function cityProgram(gl,batch){
     a*=1.-(1.-weather.w)*smoothstep(.56,1.,r2*focus.z);
     available=a;
     float outskirts=smoothstep(.29,1.86,r2);
-    return a*(1.-aerial*(.07+.93*outskirts));
+    return a*(1.-aerial*outskirts);
+  }`;
+  const gust=`
+  float wind(vec4 pos){
+    float phase=pos.w*19.+dot(pos.xy,vec2(12.,17.));
+    float gust=sin(swell.x*1.65+phase)+.36*sin(swell.x*3.1+phase*.6);
+    return .013*min(1.25,swell.y)*gust;
+  }`;
+  const sunlight=`
+  float sunlight(){
+    return smoothstep(.0,.18,solar.z)*(1.-.56*weather.x);
   }`;
   const vertex=ground=>`#version 300 es
   precision highp float;
   layout(location=0) in vec4 pos;
   layout(location=1) in vec4 extra;
-  uniform highp sampler2DArray heights;
+  ${districtHeightGLSL}
   uniform vec4 lens,basis,eye,swell;
   ${visibility}
   uniform vec2 tileSpan;
   uniform mat2 frame;
+  ${gust}
   ${ground?'const highp int kind=0;':'uniform highp int kind;'}
   out vec4 meta;
   out vec4 coord;
   out vec3 local;
   out float column;
   flat out vec4 facadeData;
-  float heightAt(ivec2 p){return texelFetch(heights,ivec3(min(p,ivec2(192)),0),0).r;}
-  float elevation(vec2 p){
-    // Interpolate on the same triangle as the road, including at the eye.
-    vec2 g=clamp(p*64.,0.,192.);
-    ivec2 i=ivec2(g);vec2 uv=fract(g);
-    float z=heightAt(i);
-    if(kind==0&&all(equal(uv,vec2(0.))))return z;
-    float m=min(uv.x,uv.y);
-    return z*(1.-max(uv.x,uv.y))+m*heightAt(i+1)
-           +abs(uv.x-uv.y)*heightAt(i+(uv.x>uv.y?ivec2(1,0):ivec2(0,1)));
-  }
   void main(){
     vec2 uv=pos.xy;
     vec2 terrainUV=uv;
@@ -119,36 +128,46 @@ function cityProgram(gl,batch){
       h=pos.z;coord.zw=extra.xy;meta.x=extra.w;
       facadeData.x=pos.w;
     }else if(kind==2){
-      vec2 corner=extra.xy;
       float tall=pos.z;
-      // Vertical profiles stay exactly rooted, even beside the eye.
-      // A steep descent gradually tilts the quad through the crown.
-      float top=smoothstep(.46,.93,basis.z);
-      offset=(right*(corner.x-.5)+along*(.5-corner.y)*basis.z*top)*tall;
-      // Two wind frequencies, pinned at the roots. Share the existing
-      // weather clock and vary the phase per planted tree.
-      float phase=pos.w*19.+dot(pos.xy,vec2(12.,17.));
-      float gust=sin(swell.x*1.65+phase)+.36*sin(swell.x*3.1+phase*.6);
-      float sway=mix(corner.y,.68,top);
-      offset+=vec2(.73,.41)*(.013*tall*sway*min(1.25,swell.y)*gust);
-      h=tall*mix(corner.y,.59+(corner.y-.5)*basis.w,top);
-      // Reuse the flat wall parameters to keep the crown seed identical
-      // across both triangles while the camera and wind move the quad.
+      float sway=wind(pos);
       float species=pos.w<.72?floor(pos.w*(3./.72)):3.+floor((pos.w-.72)*(3./.28));
-      facadeData=vec4(min(5.,species),fract(phase*.753),0.,top);
-      // All four corners use the root UV. Pass its tile fade flat so the
-      // fragment shader only has to resolve the leaves and trunk.
       float available;
-      facadeData.z=tileAlpha(uv,uv+chunk.xy,available);
-      if(any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.))))facadeData.z=0.;
-      coord.zw=corner;meta.zw=normalize(mix(vec2(0.,1.),basis.zw,top));
-      meta.xy=normalize(vec2(dot(right,frame[0]),dot(right,frame[1])));
+      float alpha=tileAlpha(uv,uv+chunk.xy,available);
+      if(alpha<.006||any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.)))){
+        gl_Position=vec4(2.,2.,2.,1.);return;
+      }
+      facadeData=vec4(min(5.,species),pos.w,alpha,0.);
+      {
+        // The last LOD keeps a raised centre above two fixed profiles.
+        // Never rotate the transects or change their height with the lens.
+        int slice=min(2,gl_VertexID/4);
+        float a=43.89*pos.w+float(slice)*1.57079633;
+        vec2 axis=vec2(cos(a),sin(a));
+        vec2 side=vec2(-axis.y,axis.x);
+        vec2 p=extra.xy-.5;
+        float level=slice==2?(gl_VertexID==12?.99:.65):extra.y;
+        offset=tall*(axis*p.x+(slice==2?side*p.y:vec2(0.))+vec2(.73,.41)*(sway*level*level));
+        h=tall*(level-.015);
+        meta.xyz=slice==2?vec3(0.,0.,1.):vec3(side,0.);
+        coord.zw=extra.xy;
+        if(slice==2)facadeData.x+=6.;
+      }
     }
     coord.xy=uv;
     vec2 st=uv+chunk.xy;
     vec2 delta=frame*(st-eye.xy)+offset;
     // The camera height above the DEM is constant across the whole pass.
     float ground=kind==3?extra.z:elevation(terrainUV+chunk.xy);
+    if(kind==1&&pos.z==0.&&eye.w>0.){
+      // A straight footing between two high corners can bridge the low
+      // diagonal of a terrain cell. Extend only ground-floor walls down
+      // to the lowest post. The terrain depth clips the buried masonry.
+      ivec2 i=ivec2(clamp(st*64.,0.,191.));
+      float low=min(min(heightAt(i),heightAt(i+ivec2(1,0))),
+                    min(heightAt(i+ivec2(0,1)),heightAt(i+1)));
+      h-=max(0.,ground-low)*eye.w;
+      coord.w=h;
+    }
     float z=ground*eye.w+h-eye.z;
     if(kind==3)meta.z=z;
     if(kind==0){coord.zw=st-eye.xy;meta.xy=vec2(z,ground);}
@@ -186,7 +205,7 @@ function cityProgram(gl,batch){
   uniform highp sampler2DArray street,roadAtlas,aggregate;
   uniform vec4 roadNear,roadFar;
   uniform highp sampler2DArray occlusion,foundations;
-  uniform float shelter;
+  uniform float shelter,crowns;
   uniform mat2 frame;
   ${visibility}
   uniform vec4 inset,shadowMap,solar;
@@ -238,9 +257,7 @@ function cityProgram(gl,batch){
     return mix(lo,hi,(a-.5)/max(.0001,a-b));
   }
   #else
-  float sunlight(){
-    return smoothstep(.0,.18,solar.z)*(1.-.56*weather.x);
-  }
+  ${sunlight}
   vec3 roofFinish(float r){
     vec3 base=r<.32?vec3(.265,.302,.341):r<.49?vec3(.434,.496,.478):
               r<.70?vec3(.552,.378,.283):vec3(.694,.323,.196);
@@ -682,45 +699,19 @@ function cityProgram(gl,batch){
     return wall*ao+(reflection+vec3(1.,.72,.42)*shopLight)*window*(1.-.84*bar*resolved);
   }
   vec3 tree(inout float opacity){
-    // One instance, one depth sample. Only the oblique transition needs
-    // both projections. Keep the overhead crown fixed to the map axes.
-    float species=facadeData.x,variation=facadeData.y,top=facadeData.w;
-    vec2 p=coord.zw-.5;
-    vec4 leaf=vec4(0.);
-    if(top<1.){
-      vec2 uv=coord.zw;
-      if(variation<.5)uv.x=1.-uv.x;
-      leaf=foliageSample(species,uv);
-      leaf.rgb*=leaf.a;
-    }
-    if(top>0.){
-      vec2 uv=mat2(meta.xy,vec2(meta.y,-meta.x))*p;
-      if(variation<.5)uv.x=-uv.x;
-      if(fract(4.*variation)<.5)uv.y=-uv.y;
-      vec4 crown=foliageSample(species+6.,uv+.5);
-      crown.a*=float(max(abs(uv.x),abs(uv.y))<=.5);
-      leaf=mix(leaf,vec4(crown.rgb*crown.a,crown.a),top);
-    }
-    // Mips integrate the tiny gaps between sprays. As the tree recedes
-    // lower the cutout threshold while keeping the canopy core opaque.
-    vec2 footprint=fwidth(p);
+    float variation=facadeData.y;
+    vec2 uv=coord.zw;
+    if(variation<.5)uv.x=1.-uv.x;
+    vec4 leaf=foliageSample(facadeData.x,uv);
+    vec2 footprint=fwidth(uv);
     float distant=smoothstep(.02,.23,max(footprint.x,footprint.y));
     float edge=mix(.36,.14,distant);
     float aa=clamp(.42*fwidth(leaf.a),.045,.16);
     if(leaf.a<=max(.025,edge-aa))discard;
     opacity*=smoothstep(edge-aa,edge+aa,leaf.a);
-    vec3 albedo=leaf.rgb/leaf.a;
-    // The atlas supplies branch occlusion. Modulate only the broad
-    // sun-facing side, preserving the baked detail under overcast skies.
-    float back=dot(vec2(-meta.y,meta.x),solar.xy);
-    vec3 sun=vec3(dot(meta.xy,solar.xy),solar.z*meta.w-back*meta.z,back*meta.w+solar.z*meta.z);
-    vec2 slope=vec2(p.x,p.y-.10*meta.w)*2.;
-    float incidence=dot(normalize(vec3(slope,.58)),sun);
-    float direct=sunlight();
-    float diffuse=mix(.91,.70+.39*max(0.,incidence),direct);
-    float rim=max(0.,-incidence)*smoothstep(.42,.90,length(slope))*direct;
+    float incidence=abs(dot(meta.xyz,solar.xyz));
     vec3 tint=mix(vec3(.91,.96,1.),vec3(1.09,1.04,.91),variation);
-    return albedo*tint*(diffuse+vec3(.21,.16,.045)*rim);
+    return leaf.rgb*tint*mix(.91,.70+.36*incidence,sunlight());
   }
   // Metric coordinates along/across the span keep the paint and timber
   // attached to the deck while the elevation layer comes into focus.
@@ -871,13 +862,21 @@ function cityProgram(gl,batch){
           coverage+=fill;
         }
       }
-      // In flight, unpainted sea reveals the world pass, at any zoom.
-      // The standalone street camera renders its own waves beneath sky.
-      if(coverage==0.&&weather.w==0.)discard;
-      float night=1.-smoothstep(-.18,.03,weather.y);
+      // Zero alpha is a material mask. A measured harbour replaces the
+      // lower-resolution world shoreline even while the sky is in flight.
+      // Without any water data, never start the marine pass on an empty
+      // inland tile. Unknown terrain keeps the atlas until the sky takes over.
+      if(available<.006)discard;
+      if(coast<0.&&coverage==0.&&data.b-data.r>=.29){
+        if(coast< -1.){
+          if(weather.w==0.)discard;
+          a*=weather.w;
+        }
+        data.rgb=vec3(97.,115.,72.)/255.;
+      }
+      float blue=data.b-data.r;
       // Only water in the worker palette has a strong blue excess. Its
       // bank stroke, river fill and sea cutout have B-R of 48, 64 and 75.
-      float blue=data.b-data.r;
       float wet=smoothstep(.094,.188,blue);
       float sea=smoothstep(.26,.29,blue);
       vec3 breaker=vec3(0.);
@@ -929,16 +928,9 @@ function cityProgram(gl,batch){
           }
         }
       }
-      // Measured channels are narrower than the global coast cells.
-      // Show their water before fading in the surrounding roads, retaining
-      // the shared, continuous alpha at the edge of a loaded section.
-      a=mix(a,available,wet*coverage);
-      // Tints of open land should give way to the continuous landscape
-      // well before the rectangular edge of the streamed window.
-      vec2 offset=st-focus.xy;
-      float tint=(1.-smoothstep(.28,.5,coverage))*smoothstep(.035,.09,data.g-data.b);
-      coverage*=1.-tint*smoothstep(.04,1.,dot(offset,offset));
-      a*=mix(coverage+coverage*(1.-coverage)*night,1.,weather.w);
+      // Filter the *colour* between bank and water below. Both sides
+      // occlude the atlas and retain the same stream and distance fades.
+      a=mix(a,available,wet);
       rgb=data.rgb;
       if(wet>0.){
         vec3 point=vec3(coord.zw*light.w,meta.x);
@@ -1111,6 +1103,14 @@ function cityProgram(gl,batch){
       }
       // End samples lie on the exact shared boundary. Unlike cast
       // shadows, this term also attenuates the skylight on cloudy days.
+      // Preserve the registered canopy pattern after the 3D stand fades.
+      // Keep the road paint and water visible through the gaps.
+      if(crowns>0.&&wet<1.){
+        vec2 point=uv+(.5-uv)/float(textureSize(foundations,0).x);
+        float mask=texture(foundations,vec3(point,9.+chunk.z)).r;
+        float soil=smoothstep(.03,.095,data.g-data.b);
+        rgb=mix(rgb,vec3(.18,.31,.14)*(.82+.21*mask),mask*soil*(1.-wet)*crowns);
+      }
       if(shelter>0.&&wet<1.){
         vec2 point=uv+(.5-uv)/float(textureSize(foundations,0).x);
         float contact=texture(foundations,vec3(point,chunk.z)).r;
@@ -1137,6 +1137,48 @@ function cityProgram(gl,batch){
     return job.program;
   }
   const grid=layer('district-grid',true),mesh=layer('districts',false);
+  // The lens test already sampled each trunk on its ground triangle.
+  // A separate program keeps height fetches, facade varyings and branches
+  // for unrelated materials out of the dense canopy pass.
+  const stand=batch.begin('district-forest',{...coverage,depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth});
+  stand.shader(gl.VERTEX_SHADER,`#version 300 es
+  precision highp float;
+  layout(location=0) in vec4 pos;
+  layout(location=1) in vec4 extra;
+  layout(location=3) in vec4 site;
+  uniform vec4 lens,basis,swell,eye;
+  uniform vec2 tile;
+  uniform mat2 frame;
+  out vec3 normal,leaf;
+  flat out vec2 tint;
+  ${treeShapeGLSL}
+  ${gust}
+  void main(){
+    vec3 part=treeBranch(extra,sprig,pos.w,wind(pos),site.zw,normal);
+    vec2 delta=frame*(pos.xy+tile-eye.xy)+pos.z*part.xy;
+    float z=site.x+pos.z*part.z-eye.z;
+    float back=dot(delta,vec2(-basis.y,basis.x));
+    float w=-basis.w*back-basis.z*z;
+    vec2 screen=vec2(dot(delta,basis.xy),-basis.z*back+basis.w*z);
+    gl_Position=vec4(screen*lens.xy+lens.zw*w,w*.99999-.42,w);
+    leaf=vec3(extra.w,sprig.w,w);
+    tint=vec2(pos.w,site.y);
+  }`);
+  stand.shader(gl.FRAGMENT_SHADER,`#version 300 es
+  precision highp float;
+  uniform vec4 light,weather,solar;
+  uniform highp sampler2D foliage;
+  in vec3 normal,leaf;
+  flat in vec2 tint;
+  out vec4 color;
+  ${treeSurfaceGLSL}
+  ${sunlight}
+  void main(){
+    vec3 rgb=treeSurface(leaf.xy,normal,solar.xyz,tint.x,sunlight());
+    // Inside 230 m aerial is zero. Keep the same street haze as the grid.
+    float haze=(1.-exp2(-max(0.,leaf.z-65.)*.00055))*(.68+.26*weather.x);
+    color=vec4(mix(rgb,vec3(.60,.715,.814),haze)*light.xyz,tint.y);
+  }`);
   // Compile the optional sky separately. The street mesh path has only
   // attribute-based vertices, the sky has no samplers or geometry inputs.
   const air=batch.begin('district-sky',coverage);
@@ -1149,7 +1191,8 @@ function cityProgram(gl,batch){
     vec2 ray=(at-lens.zw)/lens.xy;
     vec2 along=vec2(-basis.y,basis.x);
     local=vec3(basis.xy*ray.x-along*(basis.w+basis.z*ray.y),basis.w*ray.y-basis.z);
-    gl_Position=vec4(at,0.,1.);
+    // Opaque branches may already be in the depth buffer.
+    gl_Position=vec4(at,1.,1.);
   }`);
   air.shader(gl.FRAGMENT_SHADER,`#version 300 es
   precision highp float;
@@ -1260,7 +1303,7 @@ function cityProgram(gl,batch){
     color=vec4(tile.w*opacity);
   }`);
   const props=streetProgram(gl,batch,{...coverage,depthTest:true,depthWrite:true,depthFunc:THREE.LessDepth});
-  return {grid,mesh,sky:air.program,cast:cast.program,props};
+  return {grid,mesh,stand:stand.program,sky:air.program,cast:cast.program,props};
 }
 // Four probes per DEM cell use the actual river paint. Exclude the
 // transparent sea cutout, narrow roadside strokes and bridge decks.
@@ -1492,7 +1535,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   let paint,foundations,height,grid,program,pending=false,u,size,demBorn=0,visible=null,failed=false,relief,activeKey='',since;
   let street,patch,request,samples,lowest=0,highest=0;
   let roadAtlas,roadView,roadSize,aggregate;
-  let canopyPages;
+  let canopyPages,canopyHoles;
   const pages=new Map();
   function releaseRoads(){
     if(roadAtlas)gl.deleteTexture(roadAtlas);
@@ -1552,7 +1595,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       gl.texSubImage3D(target,0,0,0,slot*2+i,roadSize,roadSize,1,gl.RGBA,gl.UNSIGNED_BYTE,rasters[i].pixels);
     pages.set(t,{slot,bands,born:previous?.born??performance.now(),opaque:rasters.every(b=>b.opaque)});
   }
-  let riverWork,riverPending=false,gridLeft=0,gridTop=0,outliers=[];
+  let riverWork,riverPending=false,gridLeft=0,gridTop=0,outliers=[],heightRevision=0;
   let caster,castU,mask,buffer,shadow,streetFleet,propProgram,objects,hall;
   function arrayTexture(unit,w,n,format=gl.RGBA8){
     gl.activeTexture(gl.TEXTURE0+unit);
@@ -1576,10 +1619,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     g.bytes=data.byteLength+(groups?.bounds.byteLength||0);
     return g;
   }
-  // In camera axes the quad extends up to .5 h and wind adds < .02 h.
-  const treePad=.52;
-  function trees(data){
-    if(!data.length)return;
+  // Include rotated crown corners and moving branches in the lens test.
+  const treePad=.76;
+  function trees(roots,span){
+    if(!roots.length)return;
+    const {zones,sorted:data}=treeZones(roots,span);
     const g=new THREE.InstancedBufferGeometry();
     // The worker plants in rows. Keep a tight box per run in dense groves,
     // using the actual roots (reservoir samples can be out of row order).
@@ -1600,6 +1644,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       x0=Math.min(x0,a);x1=Math.max(x1,c);y0=Math.min(y0,b);y1=Math.max(y1,d);
       h=Math.max(h,tall);
     }
+    g.zones=zones;
     g.treeBounds={x0,y0,x1,y1,h,pad:treePad*h};
     if(bounds){
       const roots=new THREE.InstancedInterleavedBuffer(data,4).onUpload(releaseMapArray);
@@ -1612,10 +1657,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       g.addEventListener('dispose',()=>g.groves.view?.dispose());
     }else g.setAttribute('pos',new THREE.InstancedBufferAttribute(data,4).onUpload(releaseMapArray));
     // Both shaders use the same corners under different attribute names.
-    const corners=new THREE.Float32BufferAttribute([0,0,1,0,0,1,1,1],2);
+    const corners=new THREE.Float32BufferAttribute([...Array(3).fill([0,0,1,0,0,1,1,1]).flat(),.5,.5],2);
     g.setAttribute('extra',corners);
     g.setAttribute('corner',corners);
-    g.setIndex([0,1,2,2,1,3]);
+    g.setIndex([0,1,2,2,1,3,4,5,6,6,5,7,8,9,12,9,11,12,11,10,12,10,8,12]);
     g.instanceCount=n;
     g.bytes=data.byteLength+corners.array.byteLength+g.index.array.byteLength+(bounds?.byteLength||0);
     return g;
@@ -1642,6 +1687,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // ready mesh from zero would briefly expose the coarse world instead.
     t.atStartup=!activeKey;
     setBlocks(t,data.mesh,data.contact,data.groups);
+    t.crowns=!!data.crowns;
+    if(t.crowns)gl.texSubImage3D(target,0,0,0,9+t.slot,size>>1,size>>1,1,gl.RED,gl.UNSIGNED_BYTE,data.crowns);
     gl.activeTexture(gl.TEXTURE2);gl.bindTexture(target,paint);
     gl.texSubImage3D(target,0,0,0,t.slot,size,size,1,gl.RGBA,gl.UNSIGNED_BYTE,data.pixels);
     t.route=data.route;
@@ -1658,7 +1705,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     }
     if(!riverPending&&cityRoadTerrain(t,data.counts,stream.tiles,gridLeft,gridTop,outliers))riverPending=true;
     t.occupied=occupied(data.mesh);
-    t.trees=trees(data.trees);
+    t.trees=trees(data.trees,t.span);
   },t=>{shadow=null;pages.delete(t);t.blocks?.dispose();t.trees?.dispose();t.bridges?.dispose()},(pixels,readyAt)=>{
     samples??=new Float32Array(192*192);
     lowest=Infinity;highest=-Infinity;
@@ -1714,9 +1761,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     gl.texSubImage3D(target,0,0,0,0,193,193,1,gl.RED,gl.FLOAT,nodes);
     if(!relief)demBorn=activeKey?(readyAt??performance.now()):-Infinity;
     relief=nodes;
+    heightRevision++;
     for(const t of stream.tiles.values())setBridges(t);
   }
-  let skyProgram,skyU,meshProgram,meshU,disposed=false;
+  let skyProgram,skyU,meshProgram,meshU,standProgram,standU,disposed=false;
   async function prepare(){
     pending=true;
     try{
@@ -1736,9 +1784,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         'light','weather','solar','aerial','swell','tileSpan'];
       const uniforms=(pass,keys)=>Object.fromEntries(keys.map(k=>[k,gl.getUniformLocation(pass,k)]));
       u=uniforms(p,[...common,'paint','spectrum','street','inset','roadAtlas','roadNear','roadFar','aggregate','banks','coast','shadowMap','occlusion',
-        'foundations','shelter','insetScale','waterOrigin','waterBend','waterPhase','waterTap','tracks[0]','curvature']);
+        'foundations','shelter','crowns','insetScale','waterOrigin','waterBend','waterPhase','waterTap','tracks[0]','curvature']);
       meshProgram=pair.mesh;
       meshU=uniforms(meshProgram,[...common,'kind','foliage']);
+      standProgram=pair.stand;
+      standU=uniforms(standProgram,['lens','basis','frame','eye','light','weather','solar','swell','tile','foliage']);
       program=p;dirty=true;
     }catch(error){failed=true;stop();console.warn(error);dirty=true}
   }
@@ -1755,7 +1805,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     aggregate=arrayTexture(10,128,1,gl.R8);
     for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(target,axis,gl.REPEAT);
     gl.texSubImage3D(target,0,0,0,0,128,128,1,gl.RED,gl.UNSIGNED_BYTE,grain);
-    foundations=arrayTexture(8,size>>1,9,gl.R8);
+    foundations=arrayTexture(8,size>>1,18,gl.R8);
     paint=arrayTexture(2,size,9);height=arrayTexture(3,193,1,gl.R32F);
     const points=[],indices=[];
     for(let y=0;y<=64;y++)for(let x=0;x<=64;x++){
@@ -1797,7 +1847,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   function tileOpacity(t,now){
     if(!t?.born||t.error)return 0;
     if(t.atStartup&&!revealAt)return 1;
-    return ease01((now-Math.max(revealAt,t.born))/330);
+    return ease01((now-Math.max(revealAt,t.born,demBorn))/330);
   }
   function localWindow({left,top}){
     for(let i=left;i<left+3;i++)for(let j=top;j<top+3;j++)
@@ -1823,6 +1873,26 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       }
     }
     return weight;
+  }
+  // Inside a continuous mapped forest the district ground and skyline
+  // can take over just as they do between buildings. Count actual roots
+  // inside the walking radius, smoothly across zone and tile boundaries.
+  function woodlandAmount(t,u,v){
+    if(!t.trees||!t.crowns||!t.span)return 0;
+    const r=96/t.span,r2=r*r;
+    if(u< -r||u>1+r||v< -r||v>1+r)return 0;
+    let count=0;
+    for(const z of t.trees.zones){
+      if(u<z.x0-r||u>z.x1+r||v<z.y0-r||v>z.y1+r)continue;
+      const a=z.roots;
+      for(let i=0;i<a.length;i+=4){
+        const d2=(u-a[i])**2+(v-a[i+1])**2;
+        if(d2>=r2)continue;
+        count+=ease01((1-d2/r2)*1.5);
+        if(count>=100)return 100;
+      }
+    }
+    return count;
   }
   function landWeight(t,u,v){
     if(!t?.dry)return 1;
@@ -1853,8 +1923,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const altitude=(lens?.height??f.alt*2e7)+drop;
     return altitude*Math.hypot(rx,c+s*ry)/(down*a.span);
   }
-  function districtReach(D,sky,cosine){
-    return D*2.7+Math.max(90,(1150+sky*1100)*cosine);
+  function districtReach(D,sky,cosine,span,altitude){
+    const reach=D*2.7+Math.max(90,(1150+sky*1100)*cosine);
+    // At altitude the rectangular stream boundary fits in the lens.
+    // Round off the whole layer there, including its buildings and roads.
+    // Leave the long, low street sight lines unchanged.
+    const rim=ease01((altitude-120)/390);
+    return rim>0?Math.min(reach,1.16*span/Math.sqrt(rim)):reach;
   }
   // Invert the horizontal part of the actual lens, including the polar
   // projection's local east/south axes. At a shallow tilt every screen ray
@@ -1912,7 +1987,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const {ox,oy,left,top,span}=a,now=performance.now();
     // Inside sqrt(.56) of the smallest draw range, the radial fade is zero.
     const focus=Math.hypot(a.x-left-ox,a.y-top-oy);
-    let radius=Math.min(.74*districtReach(D,0,v.c)/span-focus,ox-.32,oy-.32,2.68-ox,2.68-oy);
+    let radius=Math.min(.74*districtReach(D,0,v.c,span,altitude)/span-focus,ox-.32,oy-.32,2.68-ox,2.68-oy);
     for(let i=0;i<3;i++)for(let j=0;j<3;j++){
       if(radius<=.005)return 0;
       const x=ox-i,y=oy-j;
@@ -1975,7 +2050,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(!stream.demReady()||stream.tiles.size!==9)return 0;
     if(!f.street&&f.D*2e7>525)return 0;
     const x=a.left+a.ox,y=a.top+a.oy;
-    let ready=ease01((now-demBorn)/330),near=0,dense=0,reach;
+    const low=1-ease01(((f.street?.height??f.alt*2e7)-18)/28);
+    let ready=ease01((now-demBorn)/330),near=0,dense=0,wood=0,reach;
     for(const t of stream.tiles.values()){
       // A stream slot is not evidence that its ground has been uploaded.
       // Allow for the fragment shader's .32-tile feather at a missing edge.
@@ -1990,6 +2066,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(!fade)continue;
       }
       if(near>=8&&(f.street||dense===1))continue;
+      if(low>0&&near<8&&wood<100)wood+=woodlandAmount(t,x-t.x,y-t.y);
       const w=districtAmount(t,x-t.x,y-t.y);
       near+=w;
       dense=Math.max(dense,Math.min(1,w/8)*ease01(Math.min((t.counts.buildings-1)/23,(t.counts.roads-1)/11)));
@@ -1997,13 +2074,19 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // A single farmstead can straddle four occupancy cells. Accumulate
     // neighbours across seams before deciding to replace the landscape.
     near=ease01((near-4)/4);
-    if(f.street)return f.street.weight*ready*near;
-    if(!near)return 0;
     const i=Math.floor(x),j=Math.floor(y);
     const ground=landWeight(stream.tiles.get(tileKey(i,j)),x-i,y-j);
-    const extent=38+(clamp(.19*a.span,38,320)-38)*dense;
+    const canopy=low*ease01((wood-48)/52);
+    near=Math.max(near,canopy);
+    if(!near)return 0;
+    // Wheel and pinch interpolate the lens even while the eye is still
+    // under the same opaque canopy. Preserve the local horizon throughout
+    // the measured stand, with the same shoreline and readiness checks.
+    const extent=38+(clamp(.19*a.span,38,320)-38)*Math.max(dense,canopy);
     const blend=Math.max(72,.64*extent);
-    return ground*near*ready*ease01((extent+blend-f.D*2e7)/blend);
+    const orbit=ease01((extent+blend-f.D*2e7)/blend);
+    const horizon=f.street?Math.max(f.street.weight,low*orbit):orbit;
+    return ground*near*ready*horizon;
   }
   function tileDistance(t,{x,y,span}){
     return Math.hypot(Math.max(0,Math.abs(t.x+.5-x)-.5),Math.max(0,Math.abs(t.y+.5-y)-.5))*span;
@@ -2109,7 +2192,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         t.shadowFade=t.treeFade;
         gl.uniform4f(castU.tile,tx,ty,1/half,fade*.74*t.treeFade);
         gl.uniform4f(castU.drift,dx/span,dy/span,1/span,1);
+        t.trees.setDrawRange(0,6);
         renderMapMesh(gl,t.trees,material);
+        t.trees.setDrawRange(0,t.trees.index.count);
       }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
@@ -2245,6 +2330,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(ahead){
       setLanding(destination,anchor);return;
     }
+    // The texture may still hold samples from the previous window.
+    // Keep the landscape until geometry and its grid share an origin.
+    if(!stream.demReady()){visible=null;return}
     if(!program)return; // The compiler and tile worker can overlap.
     visible={...anchor,D,amount};
     if(!amount)return;
@@ -2287,7 +2375,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       releaseRoads();
       street=patch=request=null;
     }
-    const level=stream.demReady()?ease01((now-demBorn)/440)*Math.min(1,o.terrain*.01):0;
+    // Fade materials via tileOpacity. Never animate the elevation itself.
+    const level=clamp(o.terrain*.01,0,1);
     visible.level=level;
     const sun=o.shading?districtLight(sky.sun,lat*RAD,lon):{east:-.38,south:-.54,alt:.75};
     const {east,south,alt}=sun,b=o.brightness*.01;
@@ -2341,6 +2430,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       gl.uniform4f(loc.eye,ox,oy,eyeHeight,level);gl.uniformMatrix2fv(loc.frame,false,m);
     }
     setDistrict(u);
+    const deferSky=fadeSky===1&&o.woods&&altitude<230&&foliageCache.get(gl)?.models;
+    function paintSky(behindTrees){
+      const skyMaterial=materials.get(skyProgram);
+      skyMaterial.depthTest=behindTrees;
+      renderMapMesh(gl,triangle,skyMaterial);
+      gl.useProgram(program);
+    }
     if(fadeSky>0){
       gl.useProgram(skyProgram);expose(skyU);
       const direction=(visible.weather.direction||0)*RAD;
@@ -2378,7 +2474,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       visible.horizon=!!line;
       gl.bindTexture(target,rim||height);gl.uniform1i(skyU.horizon,7);
       gl.uniform2f(skyU.terrain,Math.atan2(f.tx,f.ty),line?peak:0);
-      renderMapMesh(gl,triangle,materials.get(skyProgram));gl.useProgram(program);
+      if(deferSky)gl.useProgram(program);
+      else paintSky(false);
     }
     // The mask may be reused across frames, but never across the tree cut-off.
     // Keep off-screen casters within range so their shadows can enter the view.
@@ -2420,7 +2517,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(cast)gl.uniform4f(u.shadowMap,cast.cx,cast.cy,.5/cast.half,shadowAmount);
     else gl.uniform4f(u.shadowMap,0,0,0,0);
     let material=materials.get(program);
-    let changing=stream.demReady()&&now-demBorn<450||patch&&now-patch.born<250||
+    let changing=now-demBorn<330||patch&&now-patch.born<250||
       visible.horizon&&skyline.changing();
     const list=[];
     // Test each clip plane against the full relief and building prism.
@@ -2428,7 +2525,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // UVs in the fragment shader, and shadows already have a separate pass.
     const floor=lowest*level-eyeHeight-2,groundTop=highest*level-eyeHeight;
     // Lens planes in tile coordinates. Test the support corner of each
-    // box, including the full relief and a billboard margin, against each
+    // box, including the full relief and crown radius, against each
     // plane. Behind-camera boxes already fail the two side planes.
     const backU=m[0]*sin+m[1]*cos,backV=m[2]*sin+m[3]*cos;
     const rightU=(m[0]*cos-m[1]*sin)*focal,rightV=(m[2]*cos-m[3]*sin)*focal;
@@ -2443,6 +2540,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       // Check the opposite corner once before walking thousands of boxes.
       const low=(z>0?floor:groundTop)*z+Math.min(x,0)+Math.min(y,0);
       test.contains=(u,v,h)=>u*x+v*y+low+(z<0?z*h:0)>=0;
+      // Once a zone survives the broad phase, bound each tree by its
+      // measured foot and crown instead of the full mountain height.
+      test.plant=(u,v,base,h,margin)=>u*x+v*y+z*base+height*h+margin*pad>=0;
       return test;
     }
     const leftPlane=plane(1,0,f.x0),rightPlane=plane(-1,0,innerWidth-f.x0);
@@ -2480,6 +2580,94 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       view.instanceCount=Math.min(g.instanceCount,(last/5+1)*step)-start;
       return view;
     }
+    // Cull on the root's metric distance, using the same eye and tile
+    // transform as the vertex shader. Zoom gestures never change species.
+    const forest=treeSlots&&volume&&altitude<230?foliageCache.get(gl):null;
+    const models=forest?.models;
+    const reach3D=models?230:0;
+    function drawTrees(t,g,fade,opacity,early=false){
+      const high=altitude*altitude;
+      if(!models)return renderMapMesh(gl,g,material);
+      if(!early&&(opaqueSlots&(1<<t.slot))){
+        const far=t.trees.profiles;
+        if(far.instanceCount)renderMapMesh(gl,far,material);
+        return;
+      }
+      // Compact only the colour pass. Keep every original root in the
+      // static shadow buffer, including casters behind the eye.
+      const source=t.trees;
+      if(!source.profiles){
+        const attr=new THREE.InstancedBufferAttribute(new Float32Array(source.instanceCount*4),4);
+        attr.setUsage(THREE.DynamicDrawUsage);
+        source.profiles=new THREE.InstancedBufferGeometry().setIndex(source.index)
+          .setAttribute('extra',source.attributes.extra).setAttribute('pos',attr);
+        source.bytes+=attr.array.byteLength;
+        source.addEventListener('dispose',()=>source.profiles.dispose());
+      }
+      const {zones,profiles}=source,attr=profiles.attributes.pos,far=attr.array;
+      let n=0;
+      const u=t.x-left-ox,v=t.y-top-oy;
+      let drawing=false;
+      for(const b of zones){
+        if(!inLens(u,v,b.x0,b.y0,b.x1,b.y1,b.h,.1+treePad*b.h))continue;
+        const {roots}=b;
+        // Rotation and zoom alter the frustum, never the triangle under
+        // a root. Invalidate on every height upload, including a rebase,
+        // river adjustment or parent replacement in the same texture.
+        if(b.revision!==heightRevision){
+          if(!b.elevations){
+            b.elevations=new Float32Array(roots.length/4);
+            source.bytes+=b.elevations.byteLength;
+          }
+          for(let i=0;i<roots.length;i+=4)
+            b.elevations[i/4]=terrainRise(t.x-left+roots[i],t.y-top+roots[i+1]);
+          b.revision=heightRevision;
+        }
+        for(let i=0;i<roots.length;i+=4){
+          const x=u+roots[i],y=v+roots[i+1],h=roots[i+2],seed=roots[i+3];
+          const dx=m[0]*x+m[2]*y,dy=m[1]*x+m[3]*y;
+          const d2=dx*dx+dy*dy+high;
+          const ground=b.elevations[i/4]*level;
+          const root=ground-eyeHeight-.02*h,crown=1.04*h,pad=treePad*h+.1;
+          if(!leftPlane.plant(x,y,root,crown,pad)||!rightPlane.plant(x,y,root,crown,pad)||
+             !bottomPlane.plant(x,y,root,crown,pad)||!topPlane.plant(x,y,root,crown,pad))continue;
+          // Classify once in double precision so rounding cannot drop
+          // a tree in the transition between solid and distant geometry.
+          if(d2>=(reach3D*(.84+.16*seed))**2){
+            far[n++]=roots[i];far[n++]=roots[i+1];far[n++]=h;far[n++]=seed;
+            continue;
+          }
+          const alpha=opacity*tileFade(t,fade,roots[i],roots[i+1]);
+          if(alpha<.006)continue;
+          if(!drawing){
+            models.bind();
+            gl.useProgram(standProgram);
+            expose(standU);
+            gl.uniform1i(standU.foliage,12);
+            gl.uniform2f(standU.tile,t.x-left,t.y-top);
+            gl.uniform4f(standU.solar,east,south,alt,night);
+            gl.uniform4f(standU.eye,ox,oy,eyeHeight,level);
+            gl.uniformMatrix2fv(standU.frame,false,m);
+            setWater(gl,standU.swell,o);
+            drawing=true;
+          }
+          models.plant(materials.get(standProgram),roots[i],roots[i+1],h,seed,d2,focal,ground,alpha);
+        }
+      }
+      if(drawing){
+        models.finish(materials.get(standProgram));
+        gl.useProgram(early?program:meshProgram);
+        gl.activeTexture(gl.TEXTURE12);
+        gl.bindTexture(gl.TEXTURE_2D,forest.texture);
+      }
+      profiles.instanceCount=n/4;
+      if(n){
+        attr.clearUpdateRanges();
+        attr.addUpdateRange(0,n);
+        attr.needsUpdate=true;
+        if(!early)renderMapMesh(gl,profiles,material);
+      }
+    }
     function renderBlocks(t,g){
       const u=t.x-left-ox,v=t.y-top-oy;
       const h=t.counts.tallest;
@@ -2492,7 +2680,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // At street height a newly requested row can temporarily disable
     // the local sky. Keep the range of already visible streets stable.
     const localView=Math.max(weight,lens.close*shallow);
-    const reach=districtReach(D,Math.max(fadeSky,localView),vc);
+    const reach=districtReach(D,Math.max(fadeSky,localView),vc,span,altitude);
     const range2=(1-localView)*(span/reach)**2;
     gl.uniform3f(u.focus,x-left,y-top,range2);
     // Pad the 3x3 window with empty neighbors. Include loaded districts
@@ -2500,6 +2688,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(insertCanopy){
       canopyPages??=new Float32Array(2*25);
       canopyPages.fill(0);
+      canopyHoles??=new Array(25);
+      canopyHoles.fill(null);
     }
     for(const t of stream.tiles.values()){
       if(!t.born)continue;
@@ -2510,6 +2700,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(tx>=0&&ty>=0&&tx<3&&ty<3){
           const i=2*(6+tx+5*ty);
           canopyPages[i]=t.slot;canopyPages[i+1]=fade;
+          canopyHoles[i>>1]=t.counts?.wild;
         }
       }
       if((lensPose||fadeSky>0||localView>0||tileDistance(t,anchor)<reach)&&inFront(t))list.push([t,fade]);
@@ -2518,10 +2709,28 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // already be over an unloaded district while the eye is still in town.
     const eye=insertCanopy&&{x:left+ox,y:top+oy,span};
     const shared=insertCanopy&&list.some(([t,fade])=>fade>0&&tileDistance(t,eye)<250);
+    let opaqueSlots=0;
+    if(deferSky&&insertCanopy&&!shared)paintSky(false);
     if(insertCanopy&&!shared)insertCanopy();
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    if(shared)insertCanopy(anchor,canopyPages,fadeSky);
-    if(insertCanopy)gl.useProgram(program);
+    if(insertCanopy&&!shared)gl.useProgram(program);
+    if(deferSky&&(!insertCanopy||shared)){
+      // Only a fully resident centre tile has opaque edges on all sides.
+      // Write these solids first. Depth rejects the hidden cloud rays,
+      // while blended leaves and incoming tiles keep their original order.
+      const t=stream.tiles.get(tileKey(left+1,top+1));
+      if(t?.trees&&(treeSlots&(1<<t.slot))&&amount*volume*t.treeFade===1&&inFront(t)){
+        let solid=true;
+        for(let i=0;i<9;i++){
+          if(tileOpacity(stream.tiles.get(tileKey(left+i%3,top+Math.floor(i/3))),now)!==1){solid=false;break}
+        }
+        if(solid){
+          drawTrees(t,t.trees,1,1,true);
+          opaqueSlots=1<<t.slot;
+        }
+      }
+      paintSky(!!opaqueSlots);
+    }
     function neighbor(x,y,fade){
       const t=stream.tiles.get(tileKey(x,y));
       return Math.min(fade,tileOpacity(t,now));
@@ -2588,7 +2797,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         gl.uniform4f(loc.chunk,t.x-left,t.y-top,t.slot,opacity*fade);
         if(kind!==2)gl.uniform2f(loc.tileSpan,t.span,t.southSpan);
         if(kind===0){
-          gl.uniform1f(u.coast,t.counts?.coast?1:0);
+          const stand=treeSlots&(1<<t.slot)?volume*t.treeFade:0;
+          gl.uniform1f(u.crowns,o.woods&&t.crowns?1-stand:0);
+          gl.uniform1f(u.coast,districtCoast(t));
           const page=pages.get(t);
           if(page){
             const [mid,far]=page.bands;
@@ -2607,7 +2818,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         gl.uniform4f(loc.diagonals,opacity*neighbor(t.x-1,t.y-1,fade),opacity*neighbor(t.x+1,t.y-1,fade),
           opacity*neighbor(t.x-1,t.y+1,fade),opacity*neighbor(t.x+1,t.y+1,fade));
         if(kind===1&&g.groups3D&&D<1850)renderBlocks(t,g);
+        else if(kind===2)drawTrees(t,g,fade,opacity);
         else renderMapMesh(gl,g,material);
+      }
+      // Blended grass and contact shadows need the opaque land first.
+      if(kind===0&&shared){
+        insertCanopy(anchor,canopyPages,{level,eyeHeight,holes:canopyHoles});
+        gl.useProgram(program);
       }
     }
     if(volume&&o.buildings&&groundTop> -200&&list.some(([t])=>t.props?.length)){
@@ -2626,7 +2843,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(changing)requestAnimationFrame(()=>{dirty=true});
   }
   function stats(){
-    let ready=0,errors=0,buildings=0,roads=0,trees=0,props=0,bridges=0,bridgeBytes=0,bytes=paint?size*size*36+9*(size>>1)**2+193*193*4+grid.bytes:0;
+    let ready=0,errors=0,buildings=0,roads=0,trees=0,props=0,bridges=0,bridgeBytes=0,bytes=paint?size*size*36+18*(size>>1)**2+193*193*4+grid.bytes:0;
     for(const t of stream.tiles.values()){
       if(t.error)errors++;
       if(!t.born)continue;
@@ -2635,7 +2852,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       bridges+=t.decks?.length||0;
       bridgeBytes+=t.bridges?.bytes||0;
       bytes+=t.riverCells?.byteLength||0;
-      bytes+=(t.counts.roadCells?.byteLength||0)+(t.counts.bridgeCells?.byteLength||0);
+      bytes+=(t.counts.wild?.byteLength||0)+(t.counts.roadCells?.byteLength||0)+(t.counts.bridgeCells?.byteLength||0);
       bytes+=(t.blocks?.bytes||0)+(t.trees?.bytes||0)+(t.props?.byteLength||0);
     }
     bytes+=bridgeBytes;
@@ -2666,7 +2883,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
   function covers(v,o,scale){
     const f=v.flight;
     if(!program||failed||!o.districts||changingSource(o)||scale<=2100||f.D*2e7>=6800||
-       (f.street?f.street.weight!==1:f.D*2e7>320))return false;
+       (!f.street&&f.D*2e7>320))return false;
     const a=CityGeo.frame(f);
     return !!a&&activeKey===windowKey(a)&&skyAmount(v,a,performance.now())===1;
   }
@@ -2674,6 +2891,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     disposed=true;stop();streetFleet?.release();
     if(program)releaseMapProgram(gl,program);
     if(meshProgram)releaseMapProgram(gl,meshProgram);
+    if(standProgram)releaseMapProgram(gl,standProgram);
     if(skyProgram)releaseMapProgram(gl,skyProgram);
     if(caster)releaseMapProgram(gl,caster);
     if(propProgram)releaseMapProgram(gl,propProgram);

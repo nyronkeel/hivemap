@@ -10,12 +10,36 @@ for(const bad of ['','0,0,0,0,1.8,151','84.9,0,0,0,1,25','0,180.2,0,0,1,25',
   text.replace('01-26','02-31'),text.replace('Z',''),text+',more'])assert.equal(parse(bad),undefined);
 const rad=Math.PI/180;
 // Exercise the real departure, handover and lens-only motion without a GPU.
-Function('Carto','assert','Starlight','StarCatalog',
+Function('Carto','assert','Starlight','StarCatalog','Hive',
   ['scene','flight','street','city-ui','observer'].map(read).join('\n')+`
+  const OUTER_RATIO=Carto.OUTER_RATIO;
   const innerWidth=900,innerHeight=600,maxZoom=()=>33554432,minZoom=()=>1,tiled=()=>true;
   const gpu=true,reduced=false,closePanel=()=>{},stage={focus:()=>{}},matchMode=()=>{},renderer=null;
   let ready=false,dirty=false,v,cam={tx:0,ty:0,zoom:1,tilt:54,yaw:0},goal={...cam},o={terrain:100};
   function getView(p){return viewFrame(p,350,1,450,300,Math.sin(p.tilt*RAD),Math.cos(p.tilt*RAD))}
+  // The regional height channel and the district fallback encode the
+  // same 25 metres per byte step, independent of the viewing angle.
+  heightAt=()=>40/255;
+  for(const terrain of [0,50,100,105,200])for(const tilt of [4,45,90]){
+    o.terrain=terrain;
+    for(const zoom of [1700,24000,33554432]){
+      const {flight:f}=getView({...cam,zoom,tilt,tx:.19,ty:.2});
+      assert(Math.abs(f.floor*2e7-1000*Math.min(terrain/100,1))<1e-6,'regional and local heights agree');
+    }
+  }
+  // The compressed southern chart still contains surveyed terrain.
+  // A rotated camera must not start exaggerating that final strip.
+  for(const angle of [0,1.3,3.8,5.1]){
+    const u=Math.cos(angle),v=Math.sin(angle);
+    const r=Hive.chartRadius(u,v,.844*OUTER_RATIO)/OUTER_RATIO;
+    const tx=u*r,ty=v*r;
+    assert(Math.abs(heightRadius(tx,ty,r)-.844)<1e-10);
+    for(const tilt of [4,90]){
+      const {flight:f}=getView({...cam,tx,ty,tilt,zoom:24000});
+      assert(Math.abs(f.floor*2e7-1000)<1e-6,'physical heights up to the last DEM row');
+    }
+  }
+  o.terrain=100;heightAt=()=>0;
   function frame(){
     Lookout.step(1/30);advanceCamera(1/30);v=getView(cam);streetFrame(v);
     return v.flight.street;
@@ -34,7 +58,7 @@ Function('Carto','assert','Starlight','StarCatalog',
   assert(next.height>1.8&&next.height<32&&streetLens.field>55&&streetLens.field<87);
   for(let i=0;i<20;i++)frame();
   assert(Math.abs(frame().height-32)<1e-6);
-`)(Carto,assert,{points:[]},{lines:[]});
+`)(Carto,assert,{points:[]},{lines:[]},require('../hive.js'));
 for(const [,,lat,lon] of geo.samples){
   assert(geo.bundled(lat,lon));
   const [x,y]=geo.tile(lat,lon).map(Math.floor);

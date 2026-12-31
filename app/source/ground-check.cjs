@@ -528,6 +528,69 @@ async function meadowWarmup(){
     assert.equal(warnings,failures);
   }
 }
+function testTrees(){
+  const THREE=Function(read('vendor/three')+';return THREE')();
+  const data=Function('globalThis',read('terrain/base/tree-models')+';return globalThis.hiveTrees')({});
+  const calls=[];
+  function render(gl,g){
+    calls.push({tri:g.index.count/3,count:g.instanceCount,version:g.attributes.pos.version});
+  }
+  const {treeBatches,treeZones,urbanGround,woodlandRoots,groveTiles}=Function('THREE','renderMapMesh',
+    read('forest')+'\n'+read('meadow')+';return {treeBatches,treeZones,urbanGround,woodlandRoots,groveTiles}')(THREE,render);
+  assert.match(data.atlas,/^data:image\/webp;base64,/);
+  for(const species of data.models){
+    const far=Buffer.from(species.at(-1).vertices,'base64');
+    let up=0;
+    for(let i=0;i<far.length;i+=14){
+      // The top projection must follow the canopy above the horizontal
+      // mid-plane. Four vertices on the side profiles alone cannot do it.
+      if(far[i+9]&&far.readInt16LE(i+4)>32767*.72&&far.readInt8(i+8)>0)up++;
+    }
+    assert(up>4,'distant crowns need a raised upper surface');
+  }
+  const model=treeBatches({isContextLost:()=>true},data,null);
+  assert(model.bytes<24*1024**2);
+  function frame(){
+    calls.length=0;
+    for(const seed of [.25,.75])for(const d of [5,40,155]){
+      model.plant(null,.5,.75,12,seed,d*d,550);
+    }
+    model.finish(null);
+    return calls.map(c=>c.version);
+  }
+  const versions=frame();
+  assert.equal(versions.length,6);
+  assert.deepEqual(frame(),versions,'no upload when the roots are unchanged');
+  for(let i=0;i<2;i++)assert(calls[i].tri>calls[i+2].tri&&calls[i+2].tri>calls[i+4].tri);
+  calls.length=0;
+  for(let i=0;i<260;i++)model.plant(null,i,0,9,.25,1,550);
+  model.finish(null);
+  assert.deepEqual(calls.map(c=>c.count),[128,128,4]);
+  model.dispose();
+  const grove=new Float32Array([.9,.05,12,.2,.01,.05,13,.4,.02,.05,8,.6,1,1,7,.9]);
+  const {zones,sorted}=treeZones(grove,1024);
+  assert.deepEqual(zones.map(z=>z.h),[13,12,7]);
+  assert(zones.every(z=>z.roots.buffer===sorted.buffer));
+  assert.deepEqual(sorted.slice(0,8),grove.slice(4,12));
+  const mask=new Uint32Array(32),holes=new Array(25).fill(mask);
+  const pages=new Float32Array(50).fill(1);
+  const blocked=urbanGround({m:[0,-100,100,0],ox:1.5,oy:1.5},pages,holes);
+  assert(blocked(0,0));mask[15]=1<<16;
+  assert(!blocked(0,0),'include the adjacent texel in the bilinear footprint');
+  assert(blocked(32,0));pages[2*17+1]=.9;
+  assert(!blocked(32,0),'partial district coverage still allows rural trees');
+  const around=rx=>{
+    const tiles=new Float32Array(4*81),roots=new Float32Array(81*196*4);
+    const count=groveTiles(tiles,rx,0,.2,.98,2,false);
+    const n=woodlandRoots(roots,tiles,count,517,144,2,rx,0,.98,.2,1);
+    const near=[];
+    for(let i=0;i<n;i+=4)if(Math.hypot(roots[i],roots[i+1])<70)near.push(...roots.subarray(i,i+4));
+    return near;
+  };
+  const front=around(1);
+  assert(front.length>100);
+  assert.deepEqual(front,around(-1),'turning around cannot reseed nearby trees');
+}
 async function woodland(){
   const pending=[],listeners=new Map(),textures=new Set(),params=new Map();
   const frames=new Map(),uploads=[],signals=[],tick=()=>new Promise(setImmediate);
@@ -666,6 +729,7 @@ async function woodland(){
 }
 (async()=>{
   await meadowWarmup();
+  testTrees();
   await woodland();
   await testCache(1120);await testCache(390,'generated/');
   console.log('OK — '+poses+' near poses, eye clearance, picking, serial decode, cancellation, release and sampler restoration');

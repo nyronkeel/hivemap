@@ -80,6 +80,10 @@ function framePacer(){
     },
     update(ms,backlog=ms>43,budget=1000/30,requireBacklog=false,waited=backlog){
       if(!(ms>0))return false;
+      // Wheel and pinch samples can arrive farther apart than display
+      // refreshes. An idle district GPU must not blur a sharp street or
+      // reallocate the depth buffer to match the input device's cadence.
+      if(terrainLevel!==undefined)requireBacklog=true;
       // Repeated stalls are the strongest signal on slow devices. Limit
       // their weight so a single interruption cannot dominate a flight.
       if(!requireBacklog)trialMs=retryMs=holdMs=0;

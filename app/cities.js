@@ -153,6 +153,54 @@ const CityGeo=(()=>{
   return {tile,geo,fromDisk,frame,blockFrame,seeds,extensions,samples,bundled,available,outline,regions};
 })();
 
+// Transparent pixels and the all-zero Terrarium code (-32768 m) are
+// missing data. Valid sea level is RGB(128,0,0), including on dry land.
+function cityDemSample(bytes,i){
+  return bytes[i+3]?bytes[i]*65536+bytes[i+1]*256+bytes[i+2]:0;
+}
+function fillCityDemGaps(bytes){
+  let missing,count=0;
+  for(let i=0;i<bytes.length;i+=4){
+    if(cityDemSample(bytes,i))continue;
+    (missing??=new Uint8Array(256*256))[i>>2]=1;
+    count++;
+  }
+  if(!count)return true;
+  if(count===missing.length)return false;
+  // Grow in rings so each void reads only closer samples. Visit each
+  // missing pixel once, including long strips on the edge of a parent.
+  const queue=new Uint16Array(count);
+  let end=0;
+  function enqueue(i){
+    missing[i]=2;
+    queue[end++]=i;
+  }
+  for(let i=0;i<missing.length;i++){
+    if(missing[i]&&((i&255)&&!missing[i-1]||(i&255)<255&&!missing[i+1]||
+        i>=256&&!missing[i-256]||i<65280&&!missing[i+256]))enqueue(i);
+  }
+  let sum,n;
+  function neighbor(i){
+    if(!missing[i]){sum+=cityDemSample(bytes,4*i);n++}
+    else if(missing[i]===1)enqueue(i);
+  }
+  for(let start=0,stop;start<end;start=stop){
+    stop=end;
+    for(let k=start;k<stop;k++){
+      const i=queue[k],x=i&255;
+      sum=n=0;
+      if(x)neighbor(i-1);
+      if(x<255)neighbor(i+1);
+      if(i>=256)neighbor(i-256);
+      if(i<65280)neighbor(i+256);
+      const z=Math.round(sum/n),j=4*i;
+      bytes[j]=z>>16;bytes[j+1]=(z>>8)&255;bytes[j+2]=z&255;bytes[j+3]=255;
+    }
+    for(let k=start;k<stop;k++)missing[queue[k]]=0;
+  }
+  return true;
+}
+
 // Terrarium samples are in 1/256 m, offset by 32768 m. A single deep
 // outlier at a river bank can pull a whole roof below the ground. Only
 // repair isolated pits near sea level, never continuous low terrain.
@@ -429,7 +477,11 @@ function cityStream(accept,discard,heights,detail,hidden){
           if(!close)t.error=true;
         }else if(close)detail(close,data);
         else{
-          accept(t,data);t.born=performance.now();t.streets=data.streets;t.labels=data.labels;t.counts=data.counts;t.paths=data.paths;
+          // Decode once, even if the height request is slower. A repeated
+          // neighbour profile closes a seam but cannot support this tile.
+          accept(t,data);t.decoded=true;
+          t.streets=data.streets;t.labels=data.labels;t.counts=data.counts;t.paths=data.paths;
+          if(t.grounded)t.born=performance.now();
         }
         dirty=true;
       }
@@ -673,7 +725,14 @@ function cityStream(accept,discard,heights,detail,hidden){
     }
     const readyAt=partialAt;
     partialAt=undefined;
-    demReady=true;heights(out,readyAt);dirty=true;
+    demReady=true;heights(out,readyAt);
+    // Both measured parents and explicit offline fallbacks are valid.
+    // Publish only these tiles, leaving existing fades intact on a pan.
+    for(const t of available)if(!t.grounded){
+      t.grounded=true;
+      if(t.decoded)t.born=performance.now();
+    }
+    dirty=true;
   }
   function flush(){
     if(partialAt!==undefined)stitch();
@@ -698,14 +757,18 @@ function cityStream(accept,discard,heights,detail,hidden){
       if(large){
         // Average Terrarium heights as integers. Interpolating the RGB
         // channels separately introduces steps at every 256 m carry.
-        const read=i=>bytes[i]*65536+bytes[i+1]*256+bytes[i+2];
+        const read=i=>cityDemSample(bytes,i);
         for(let y=0,d=0;y<512;y+=2)for(let x=0;x<512;x+=2,d+=4){
           const i=4*(512*y+x);
-          const h=(read(i)+read(i+4)+read(i+2048)+read(i+2052)+2)>>2;
+          const a=read(i),b=read(i+4),c=read(i+2048),e=read(i+2052);
+          const count=Number(!!a)+Number(!!b)+Number(!!c)+Number(!!e);
+          const h=count?Math.round((a+b+c+e)/count):0;
           bytes[d]=h>>16;bytes[d+1]=(h>>8)&255;bytes[d+2]=h&255;bytes[d+3]=255;
         }
       }
-      repairCityDem(large?bytes.subarray(0,256*256*4):bytes);
+      const samples=large?bytes.subarray(0,256*256*4):bytes;
+      if(!fillCityDemGaps(samples))fail('decode');
+      repairCityDem(samples);
       const pixels=new Uint32Array(bytes.buffer,bytes.byteOffset,256*256);
       return large?pixels.slice():pixels;
     }finally{bitmap.close()}
@@ -748,7 +811,7 @@ function cityStream(accept,discard,heights,detail,hidden){
       if(vector){
         if(!data&&!t.districts&&CityGeo.seeds.has(t.key)){
           try{data=await bytes(t.key,signal)}
-          catch(error){if(t.born||!anchor.online||signal.aborted)throw error}
+          catch(error){if(t.decoded||!anchor.online||signal.aborted)throw error}
           if(!current())return;
           if(data)keep(t.key,data);
         }
@@ -762,7 +825,7 @@ function cityStream(accept,discard,heights,detail,hidden){
         if(!data)t.districts??=CityGeo.regions(t.x,t.y);
         // Same local supplement in online, file:// and standalone builds.
         // Do not fetch it for a street refinement or another district.
-        if(t.key==='14/4824/6159'&&!t.born&&t.census===undefined){
+        if(t.key==='14/4824/6159'&&!t.decoded&&t.census===undefined){
           const key=t.key+'.trees';
           t.census=recall(key);
           if(!t.census){
@@ -798,7 +861,7 @@ function cityStream(accept,discard,heights,detail,hidden){
     }catch(error){
       if(!current())return;
       t.issue=signal.reason==='timeout'?'timeout':error.issue||'missing';
-      if(anchor.online&&vector&&!t.born){
+      if(anchor.online&&vector&&!t.decoded){
         // A missing supplement must not discard a measured pack or earlier
         // provider. Never put a different street plan over a resident mesh.
         if(!data)t.districts??=CityGeo.regions(t.x,t.y);
@@ -809,7 +872,7 @@ function cityStream(accept,discard,heights,detail,hidden){
         for(const entry of tiles.values())if(entry.parent===t.key)relief(entry);
         scheduleStitch();
       }
-      if(!t.born){
+      if(!t.decoded){
         t.error=true;
         const index=queue.indexOf(t);
         if(index!==-1)queue.splice(index,1);
@@ -847,6 +910,13 @@ function cityStream(accept,discard,heights,detail,hidden){
   }
   function update(f){
     if(grid&&!!anchor.online!==!!f.online)reset();
+    // At the date line the same XYZ addresses move one full revolution
+    // in the unwrapped window. Rebase before testing overlap or cancelling
+    // in-flight work. Mesh coordinates and DEM parents are tile-local.
+    if(grid){
+      const shift=16384*Math.round((f.left-anchor.left)/16384);
+      if(shift)for(const t of tiles.values())t.x+=shift;
+    }
     anchor=f;
     const key=[f.left,f.top].join(':');
     if(grid===key){
@@ -889,7 +959,7 @@ function cityStream(accept,discard,heights,detail,hidden){
         tiles.set(k,t={x,y,slot,key:k,parent});
       }
       if(!t.relief&&(!parents.has(parent)||dem.get(parent)?.error))pendingHeights.push(t);
-      if(!t.born&&!t.error&&t!==active)wanted.push(t);
+      if(!t.decoded&&!t.error&&t!==active)wanted.push(t);
     }
     queue=wanted;prioritize(f);
     for(const [k,t] of dem)if(!parents.has(k)){t.ctrl?.abort();dem.delete(k)}

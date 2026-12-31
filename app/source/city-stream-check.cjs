@@ -13,7 +13,8 @@ function raster(x,y,n,last=n-1){
   const out=Buffer.alloc(n*n*4);
   for(let j=0,k=0;j<n;j++)for(let i=0;i<n;i++,k+=4){
     out.writeUInt16LE((x+Math.min(i,last))&65535,k);
-    out.writeUInt16LE((y+Math.min(j,last))&65535,k+2);
+    // Keep all 192 visible rows distinct, with opaque, non-void codes.
+    out[k+2]=1+(y+Math.min(j,last))%255;out[k+3]=255;
   }
   return out;
 }
@@ -173,6 +174,20 @@ async function test(){
   set(165,74,1.75);set(255,255,1.75);
   set(72,68,1.75);set(72,69,1.75);set(87,41,1.75);set(88,41,1.75);
   assert.equal(corrected.findIndex((v,i)=>v!==dem[i]),-1,'repair isolated coastal pits and retain continuous low terrain');
+  // The missing pixel sits on a 256 m carry. Averaging colours instead
+  // of signed heights would create a new cliff in the repaired slope.
+  for(let y=0;y<256;y++)for(let x=0;x<256;x++)set(x,y,192+x);
+  const voids=dem.slice();
+  for(let y=39;y<=43;y++)voids.fill(0,4*(62+y*256),4*(67+y*256));
+  voids.set([0,0,0,255],0);
+  voids.set([128,153,0,0],4*(84+17*256));
+  assert(ctx.fillCityDemGaps(voids));
+  const height=(x,y)=>{const i=4*(x+y*256);return voids[i]*256+voids[i+1]+voids[i+2]/256-32768};
+  assert.equal(height(64,41),256);
+  assert.equal(height(0,0),192.5,'an edge reads only in-bounds neighbours');
+  assert.equal(height(84,17),276);
+  for(let y=39;y<=43;y++)for(let x=62;x<=66;x++)assert(Math.abs(height(x,y)-256)<=3);
+  assert(!ctx.fillCityDemGaps(new Uint8Array(256*256*4)));
   assert(!/fetch\s*\(/.test(fs.readFileSync(__dirname+'/../city-ui.js','utf8')));
   assert.equal(g.seeds.size,44);
   for(const [name,,lat,lon] of g.samples){
@@ -399,6 +414,20 @@ async function test(){
       assert(t.x>=f.left&&t.x<f.left+3);
     }
   }
+  for(const x of [0,16383]){
+    const retained=[...stream.tiles.values()].filter(t=>t.x===0||t.x===16384||t.x===-1||t.x===16383);
+    const previous=retained.map(t=>t.born);
+    const f=at(x,6004);
+    stream.update(f);
+    assert(stream.demReady(),'crossing the date line retains the rendered height field');
+    assert.equal(retained.length,6);
+    retained.forEach((t,i)=>{
+      assert.equal(stream.tiles.get(t.key),t,'keep resident geometry across the date line');
+      assert.equal(t.born,previous[i]);
+      assert(t.x>=f.left&&t.x<f.left+3);
+    });
+    await next();checkGrid(f);
+  }
   stream.reset();
   assert(peak<=5);assert.equal(vectorPeak,3);assert.equal(maxJobs,1);
   // Measured terrain must meet a lower-resolution neighbour without a
@@ -407,6 +436,16 @@ async function test(){
   ctx.heightAt=()=>6/255;
   OffscreenCanvas.prototype.getImageData=()=>({data:Buffer.alloc(256*256*4,Buffer.from([128,100,0,255]))});
   const z=(x,y)=>maps.at(-1)[(y*192+x)*4+1]+maps.at(-1)[(y*192+x)*4+2]/256;
+  const opaque=OffscreenCanvas.prototype.getImageData;
+  OffscreenCanvas.prototype.getImageData=()=>({data:Buffer.alloc(256*256*4)});
+  g.seeds.add('12/751/1001');
+  stream.update(at(3005,4005));await next();
+  assert(stream.demReady()&&stream.demFailed());
+  assert.equal(z(96,96),150,'a blank parent must fall back to world relief');
+  assert([...stream.tiles.values()].every(t=>t.relief&&t.grounded));
+  stream.reset();
+  g.seeds.delete('12/751/1001');
+  OffscreenCanvas.prototype.getImageData=opaque;
   g.seeds.add('12/750/1000');
   stream.update(mixed);await next();
   for(let y=0;y<192;y++)for(let x=0;x<192;x++){
@@ -447,14 +486,31 @@ async function test(){
     return {data};
   };
   hold=key=>key==='12/1251/1501';
+  const delayed='14/5004/6004',workerCount=()=>accepted.filter(key=>key===delayed).length;
+  const finished=workerCount()+1;
   stream.update(a);await next();
   assert.equal(pending.size,1);
+  // The vector for the southeast tile is decoded ahead of its own DEM.
+  // The provisional edge in the height texture is only a seam, not a
+  // platform for roads, trees and buildings. Keep the decoded mesh on pan.
+  const tile=stream.tiles.get(delayed);
+  assert.equal(workerCount(),finished);
+  assert(!tile.born,'do not publish a mesh on a temporary neighbour profile');
+  const stable=stream.tiles.get('14/5003/6003'),born=stable.born;
+  assert(born,'other ready districts do not wait for all four parents');
   stream.update(b);assert(stream.demReady());
+  await next();
+  assert.equal(stream.tiles.get(delayed),tile);
+  assert(!tile.born);
+  assert.equal(workerCount(),finished,'recentring must retain decoded geometry');
   for(let i=64;i<192;i++){
     assert(Math.abs(z(64,i)-z(63,i))<=.5,'pending DEM must meet its west edge at row '+i);
     assert(Math.abs(z(i,64)-z(i,63))<=.5,'pending DEM must meet its north edge at column '+i);
   }
   [...pending].find(r=>hold(r.key)).release();await next();
+  assert(tile.born,'publish the retained mesh as soon as its heights arrive');
+  assert.equal(stable.born,born,'neighbour data must not restart a visible fade');
+  assert.equal(workerCount(),finished);
   for(let y=0;y<192;y++)for(let x=0;x<192;x++)
     assert.equal(z(x,y),100+(x+y-128)*.5,'measured DEM replaces the entire temporary join');
   stream.reset();

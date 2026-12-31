@@ -895,7 +895,7 @@ function cityWorker(){
     return raster(patch,width,size);
   }
 
-  function finish(pixels,span,size,z,x,y,cutouts,measured){
+  function finish(pixels,span,size,z,x,y,cutouts,measured,wild){
     // Use the *visible* opaque vegetation colours as the planting mask
     // before tinting the ground. Roads, sports fields, courtyards, roofs,
     // water and even the antialiased edges of those features stay clear.
@@ -934,6 +934,9 @@ function cityWorker(){
         // A single translucent texel keeps the underlying terrain visible
         // in this whole cell. Collect the 32-byte mask during the tint pass.
         if(cutouts&&pixels[p+3]<128)cutouts[(j*16/size)|0]|=1<<((i*16/size)|0);
+        // A 32x32 bitset tells the mesh pass where any texel may
+        // admit an unsurveyed tree (coverage <= .10 in the shader).
+        if(wild&&pixels[p+3]<=26)wild[j*32/size|0]|=1<<(i*32/size|0);
         if(!pixels[p+3])continue;
         const rgb=(pixels[p]<<16)|(pixels[p+1]<<8)|pixels[p+2];
         const density=rgb===0x426647?255:rgb===0x819864?106:rgb===0x98a96d?23:
@@ -978,6 +981,33 @@ function cityWorker(){
       buffer[k]=u;buffer[k+1]=v;buffer[k+2]=h;buffer[k+3]=rand();
     }
     return count<budget?buffer.slice(0,(first+count)*4):buffer;
+  }
+
+  // Stamp only the retained roots (including surveyed trees). The R8
+  // canopy shares the foundation grid's endpoints, never its height data.
+  function crownMask(trees,span,size){
+    if(!trees.length)return;
+    const side=size>>1,last=side-1,scale=last/span,mask=new Uint8Array(side*side);
+    for(let i=0;i<trees.length;i+=4){
+      const x=trees[i]*last,y=trees[i+1]*last,seed=trees[i+3];
+      // Match the species and width in forest.js. Pine tapers faster
+      // from its centre than the broad, rounded maple canopy.
+      const maple=seed<.72,width=.87+.26*(Math.fround(seed*Math.fround(17.3))%1);
+      const radius=Math.min(20,trees[i+2]*scale*width*(maple?.31:.21));
+      // Widen subpixel crowns without increasing integrated coverage.
+      const area=1.5*radius*radius,extent2=area+1.5,extent=Math.sqrt(extent2);
+      const peak=255*area/extent2;
+      const left=Math.max(0,Math.ceil(x-extent)),right=Math.min(last,Math.floor(x+extent));
+      const top=Math.max(0,Math.ceil(y-extent)),bottom=Math.min(last,Math.floor(y+extent));
+      for(let v=top;v<=bottom;v++){
+        const dy2=(v-y)*(v-y);
+        for(let u=left,k=v*side+left;u<=right;u++,k++){
+          const t=1-((u-x)*(u-x)+dy2)/extent2;
+          if(t>0)mask[k]=Math.min(255,mask[k]+Math.round(peak*(maple?t:t*t)));
+        }
+      }
+    }
+    return mask;
   }
 
   function names(data,focus){
@@ -1332,7 +1362,9 @@ function cityWorker(){
       const census=job.census;
       const measured=census?.byteLength&&census.byteLength<=30000&&census.byteLength%5===0
         ?streetProps(data,pixels,span,size,x,y,[],census):undefined;
-      const trees=finish(pixels,span,size,z,x,y,counts.cutouts,measured);
+      counts.wild=new Uint32Array(32);
+      const trees=finish(pixels,span,size,z,x,y,counts.cutouts,measured,counts.wild);
+      const crowns=crownMask(trees,span,size);
       const {mesh,contact,groups}=structures(data,span,focus,southSpan,size);
       const {streets,labels}=names(data,focus);
       // Label paths can be simplified or come from a different provider.
@@ -1361,8 +1393,9 @@ function cityWorker(){
         // Discard incomplete coverage on pathologically dense input.
         delete counts.roadCells;delete counts.bridgeCells;
       }
-      self.postMessage({id,mesh,trees,pixels,contact,groups,streets,labels,counts,route,decks:bridges?.decks,paths:lines,props},
-        [mesh.buffer,trees.buffer,pixels.buffer,lines.buffer,props.buffer,contact.buffer,groups.bounds.buffer]);
+      const transfer=[mesh.buffer,trees.buffer,pixels.buffer,lines.buffer,props.buffer,contact.buffer,groups.bounds.buffer];
+      if(crowns)transfer.push(crowns.buffer);
+      self.postMessage({id,mesh,trees,crowns,pixels,contact,groups,streets,labels,counts,route,decks:bridges?.decks,paths:lines,props},transfer);
     }catch(error){street=null;self.postMessage({id,error:String(error.message||error)})}
   };
 }

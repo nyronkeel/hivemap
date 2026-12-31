@@ -51,7 +51,11 @@ class Worker{
 class OffscreenCanvas{
   getContext(){return this}
   drawImage(){}
-  getImageData(){return {data:new Uint8Array(256*256*4)}}
+  getImageData(){
+    const data=new Uint8Array(256*256*4);
+    for(let i=0;i<data.length;i+=4){data[i]=128;data[i+3]=255}
+    return {data};
+  }
 }
 const ctx=vm.createContext({
   fetch,Worker,OffscreenCanvas,performance:{now:()=>nowMs},AbortController,AbortSignal,URL,Blob,atob,dirty:false,
@@ -318,6 +322,9 @@ async function providers(){
     getImageData(){
       const data=new Uint8ClampedArray(512*512*4);
       for(let i=0;i<data.length;i+=8)data.set([127,255,255,255,128,0,1,255],i);
+      // One source pixel is absent in every other pair. Do not mix the
+      // Terrarium no-data value into a valid block during downsampling.
+      for(let i=0;i<data.length;i+=16)data.fill(0,i,i+4);
       return {data};
     }
   };
@@ -338,7 +345,7 @@ async function providers(){
   assert.equal(jobs.filter(t=>t.buildings[0].id==='partial').length,1);
   assert(jobs.every(t=>t.areas.map(a=>a.kind).join(',')==='park,water'));
   assert(jobs.every(t=>t.areas[1].still),'small water polygons stay sheltered after provider fallback');
-  assert.deepEqual(Array.from(maps.at(-1).slice(0,4)),[128,0,0,255]);
+  assert.deepEqual(Array.from(maps.at(-1).slice(0,8)),[128,0,1,255,128,0,0,255]);
   // Only the secondary road request stalls. Its deadline must not erase
   // the primary footprints, including on a later close-up.
   jobs.length=0;

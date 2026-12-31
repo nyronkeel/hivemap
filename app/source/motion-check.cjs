@@ -65,6 +65,21 @@ reducedFade.hold(frame);reducedFade.reveal();
   queue.release();
   queue.finish();queue.finish();assert(draw.busy());queue.release();
   assert.equal(freed.length,5);
+  const marker={ready:false};
+  queue.finish(marker);
+  assert(draw.busy(true));
+  marker.ready=true;
+  assert(!draw.busy(true)&&draw.busy(),'capture must wait for all draws');
+  const tail=current,next={ready:false};
+  queue.finish(next);
+  assert(freed.includes(marker)&&freed.includes(tail));
+  assert(draw.busy(true),'cannot admit a third pose while the GPU is behind');
+  const complete=draw.lastFrameReady();
+  next.ready=true;
+  assert(draw.busy(true)&&!complete(),'a held preview waits for its own tail');
+  current.ready=true;
+  assert(complete()&&!draw.busy());
+  assert.equal(new Set(freed).size,9);
 }
 // Do not reallocate the screen, depth and colour targets to save
 // less than 4% at the viewport ceiling. A clean run restores full size.
@@ -106,6 +121,13 @@ assert(p.pixels<202000);
   street.begin();street.streetOnly(true);
   for(let i=0;i<8;i++)street.update(1000/60,i===1);
   assert.equal(street.pixels,floor,'do not increase resolution with a GPU backlog');
+  const wheel=framePacer();
+  wheel.streetOnly(true);
+  const initial=wheel.pixels;
+  for(let i=0;i<20;i++)wheel.update(48,false);
+  assert(wheel.pixels>=initial,'slow input events do not imply a GPU backlog');
+  for(let i=0;i<20;i++)wheel.update(48,true);
+  assert(wheel.pixels<initial,'a sustained GPU backlog still requires adaptation');
 }
 // A 1080p window bottoms out at 410 kpx. Neither a long GPU backlog
 // nor a prior small viewport should delay the first useful upshift.
