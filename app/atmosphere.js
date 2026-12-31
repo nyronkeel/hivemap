@@ -133,6 +133,11 @@ const cloudDeckGLSL=`
     float blend=smoothstep(.03,.97,phase);
     vec2 front=cloudFront(a.xy+.5*stepRay.xy,shift,blend);
     float overcast=smoothstep(.84,1.,cover);
+    // Warp is filtered UNORM noise minus .5. For cover in [0,1] the
+    // growth test is monotone in both warp components. Skip the ray
+    // only if even its upper bound fails every sample's growth test.
+    if(cover<=1.&&bankStructure(cover,overcast,front,vec3(.501)).y<.002)
+      return vec4(0.,0.,0.,1.);
     vec3 sunStep=vec3(cloudXY(sunDir.xy),sunDir.z/span)*(.19*span);
     float angle=clamp(dot(ray,sunDir),-1.,1.);
     float silver=pow(max(0.,angle),10.);

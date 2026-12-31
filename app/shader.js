@@ -32,7 +32,7 @@ function retireMapContext(canvas){
 // until Three actually uploads it, including meshes initially off screen.
 function releaseMapArray(){this.array=null}
 
-// At most one map frame in flight. Query without a driver wait before
+// At most one unfinished predecessor. Query without a driver wait before
 // preparing a new camera pose, uploading tiles or starting any passes.
 function mapFrameQueue(gl,draw){
   let pending=null,progress=null,waitForEnd=false;
@@ -46,7 +46,7 @@ function mapFrameQueue(gl,draw){
     if(!pending)return false;
     if(gl.clientWaitSync(pending,0,0)===gl.TIMEOUT_EXPIRED){
       // Permit one fresh camera sample only once this frame has reached
-      // the forest pass. Its marker is after *all* older submissions.
+      // the district pass. Its marker is after *all* older submissions.
       // Never spin on a fence or accumulate a queue of obsolete poses.
       return !interactive||waitForEnd||!progress||
         gl.clientWaitSync(progress,0,0)===gl.TIMEOUT_EXPIRED;

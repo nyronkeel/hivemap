@@ -72,9 +72,17 @@ function createProjection(OUTER_RATIO){
     }
     return (lo+hi)*.5;
   }
+  // The atlas and its lookup tables use circular parallels. World positions
+  // follow the actual rim, including the last strip of measured elevation.
+  // Offline cartography runs without Hive and stays in the source chart.
+  function chartRadius(x,y,r,inverse=false){
+    if(r<=.835||r*OUTER_RATIO>=1||typeof Hive==='undefined')return r;
+    return Hive.chartRadius(x,y,r*OUTER_RATIO,inverse)/OUTER_RATIO;
+  }
   function xy(lat,lon){
-    const r=radius(lat),a=forward(lat,lon)*D;
-    return [r*Math.sin(a),r*Math.cos(a)];
+    const a=forward(lat,lon)*D,x=Math.sin(a),y=Math.cos(a);
+    const r=chartRadius(x,y,radius(lat));
+    return [r*x,r*y];
   }
   function grid(){
     const table=new Float32Array(W*H);
@@ -127,7 +135,7 @@ function createProjection(OUTER_RATIO){
     const north=column(h,0,(1-e*e)/Math.pow(d,1.5));
     return {east:Math.hypot(...east),north:Math.hypot(...north),area:Math.abs(east[0]*north[1]-east[1]*north[0])};
   }
-  return {localScale,OUTER_RATIO,W,H,gaps,forward,inverse,grid,textureFields,xy,radius,latitude,q,qp,K,angular,km:6378.137*Math.sqrt(qp/2)/K};
+  return {localScale,OUTER_RATIO,W,H,gaps,forward,inverse,grid,textureFields,xy,chartRadius,radius,latitude,q,qp,K,angular,km:6378.137*Math.sqrt(qp/2)/K};
 }
 const Carto=createProjection(OUTER_RATIO);
 if(typeof module!=='undefined'&&module.exports)module.exports=Carto;

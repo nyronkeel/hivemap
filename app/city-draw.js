@@ -1971,11 +1971,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const f=v.flight,D=f.D*2e7;
     if(f.street||!o.districts||scale<=2100||D>700||!program||failed||!paint||landing||
        !visible||visible.offline||!stream.demReady()||!relief||riverPending||changingSource(o))return 0;
-    // Only the uploaded inset can affect this draw. If every texel is
-    // opaque, both its bilinear footprint and its fade preserve the base
-    // tile's coverage below, even as the next request changes focus.
-    if(patch&&!patch.opaque)return 0;
-    for(const page of pages.values())if(!page.opaque)return 0;
+    // Unknown coastlines can expose the atlas through an inset. On a
+    // surveyed tile even zero-alpha paint selects a material (land or
+    // water) and the fragment keeps its full tile opacity.
+    let insetCutout=patch&&!patch.opaque;
+    for(const page of pages.values())if(!page.opaque)insetCutout=true;
     const a=CityGeo.frame(f);
     if(!a||activeKey!==windowKey(a))return 0;
     const altitude=f.alt*2e7;
@@ -1999,6 +1999,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         radius=Math.min(radius,gap-.32);
         continue;
       }
+      if(districtCoast(t)>=-1)continue;
+      if(insetCutout)return 0;
       for(let k=0;k<16;k++){
         let bits=holes[k];
         if(!bits)continue;
@@ -2432,9 +2434,11 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     setDistrict(u);
     const deferSky=fadeSky===1&&o.woods&&altitude<230&&foliageCache.get(gl)?.models;
     function paintSky(behindTrees){
-      const skyMaterial=materials.get(skyProgram);
+      const skyMaterial=materials.get(skyProgram),blending=skyMaterial.blending;
       skyMaterial.depthTest=behindTrees;
+      if(fadeSky===1)skyMaterial.blending=THREE.NoBlending;
       renderMapMesh(gl,triangle,skyMaterial);
+      skyMaterial.blending=blending;
       gl.useProgram(program);
     }
     if(fadeSky>0){
@@ -2605,11 +2609,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         source.addEventListener('dispose',()=>source.profiles.dispose());
       }
       const {zones,profiles}=source,attr=profiles.attributes.pos,far=attr.array;
+      const stand=materials.get(standProgram),blending=stand.blending;
       let n=0;
       const u=t.x-left-ox,v=t.y-top-oy;
       let drawing=false;
       for(const b of zones){
         if(!inLens(u,v,b.x0,b.y0,b.x1,b.y1,b.h,.1+treePad*b.h))continue;
+        if(outsideFocus(t,b.x0,b.y0,b.x1,b.y1))continue;
         const {roots}=b;
         // Rotation and zoom alter the frustum, never the triangle under
         // a root. Invalidate on every height upload, including a rebase,
@@ -2637,9 +2643,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
             far[n++]=roots[i];far[n++]=roots[i+1];far[n++]=h;far[n++]=seed;
             continue;
           }
-          const alpha=opacity*tileFade(t,fade,roots[i],roots[i+1]);
+          const alpha=early?1:opacity*tileFade(t,fade,roots[i],roots[i+1]);
           if(alpha<.006)continue;
           if(!drawing){
+            if(early)stand.blending=THREE.NoBlending;
             models.bind();
             gl.useProgram(standProgram);
             expose(standU);
@@ -2651,11 +2658,12 @@ function createDistricts(gl,main,sharedFleet,updateSea){
             setWater(gl,standU.swell,o);
             drawing=true;
           }
-          models.plant(materials.get(standProgram),roots[i],roots[i+1],h,seed,d2,focal,ground,alpha);
+          models.plant(stand,roots[i],roots[i+1],h,seed,d2,focal,ground,alpha);
         }
       }
       if(drawing){
-        models.finish(materials.get(standProgram));
+        models.finish(stand);
+        stand.blending=blending;
         gl.useProgram(early?program:meshProgram);
         gl.activeTexture(gl.TEXTURE12);
         gl.bindTexture(gl.TEXTURE_2D,forest.texture);
@@ -2668,12 +2676,21 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(!early)renderMapMesh(gl,profiles,material);
       }
     }
+    // Outside the outer edge of tileAlpha the entire primitive is
+    // discarded. Use the nearest point of each box and leave a guard
+    // for GPU rounding. A local sky extends the range indefinitely.
+    function outsideFocus(t,x0,y0,x1,y1){
+      if(fadeSky||!range2)return false;
+      const dx=Math.max(0,x-t.x-x1,t.x+x0-x),dy=Math.max(0,y-t.y-y1,t.y+y0-y);
+      return (dx*dx+dy*dy)*range2>1.001;
+    }
     function renderBlocks(t,g){
       const u=t.x-left-ox,v=t.y-top-oy;
       const h=t.counts.tallest;
-      if(leftPlane.contains(u,v,h)&&rightPlane.contains(u,v,h)&&
+      if((fadeSky||!range2)&&leftPlane.contains(u,v,h)&&rightPlane.contains(u,v,h)&&
          bottomPlane.contains(u,v,h)&&topPlane.contains(u,v,h))return renderMapMesh(gl,g,material);
-      renderGroups(g,material,(b,i)=>inLens(u,v,b[i],b[i+1],b[i+2],b[i+3],b[i+4],.1));
+      renderGroups(g,material,(b,i)=>!outsideFocus(t,b[i],b[i+1],b[i+2],b[i+3])&&
+        inLens(u,v,b[i],b[i+1],b[i+2],b[i+3],b[i+4],.1));
     }
     // D tracks the orbit, not an explicit camera's altitude or field of view.
     // Use the actual lens test for its nine tiles, including wide overhead shots.
@@ -2715,18 +2732,25 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     gl.clear(gl.DEPTH_BUFFER_BIT);
     if(insertCanopy&&!shared)gl.useProgram(program);
     if(deferSky&&(!insertCanopy||shared)){
-      // Only a fully resident centre tile has opaque edges on all sides.
-      // Write these solids first. Depth rejects the hidden cloud rays,
-      // while blended leaves and incoming tiles keep their original order.
-      const t=stream.tiles.get(tileKey(left+1,top+1));
-      if(t?.trees&&(treeSlots&(1<<t.slot))&&amount*volume*t.treeFade===1&&inFront(t)){
-        let solid=true;
-        for(let i=0;i<9;i++){
-          if(tileOpacity(stream.tiles.get(tileKey(left+i%3,top+Math.floor(i/3))),now)!==1){solid=false;break}
-        }
-        if(solid){
+      // Bound the 3D roots with the row lengths of the inverse of the
+      // same metric transform as drawTrees. Include shear and round out.
+      const det=Math.abs(m[0]*m[3]-m[1]*m[2]);
+      if(models&&det>1&&Number.isFinite(det)){
+        const radius=Math.sqrt(reach3D**2-altitude**2)/det;
+        const rx=radius*Math.hypot(m[3],m[2])+1e-6,ry=radius*Math.hypot(m[1],m[0])+1e-6;
+        for(const [t,fade] of list){
+          if(!t.trees||!(treeSlots&(1<<t.slot))||fade!==1||amount*volume*t.treeFade!==1)continue;
+          const b=t.trees.treeBounds,u=ox-(t.x-left),v=oy-(t.y-top);
+          const x0=Math.max(b.x0,u-rx),x1=Math.min(b.x1,u+rx);
+          const y0=Math.max(b.y0,v-ry),y1=Math.min(b.y1,v+ry);
+          if(x0>x1||y0>y1)continue;
+          // With a fully local sky there is no radial fade. Along either
+          // axis tileFade can only fall towards an edge, so a rectangle
+          // with four opaque corners is solid throughout, even at seams.
+          if(tileFade(t,fade,x0,y0)!==1||tileFade(t,fade,x1,y0)!==1||
+             tileFade(t,fade,x0,y1)!==1||tileFade(t,fade,x1,y1)!==1)continue;
           drawTrees(t,t.trees,1,1,true);
-          opaqueSlots=1<<t.slot;
+          opaqueSlots|=1<<t.slot;
         }
       }
       paintSky(!!opaqueSlots);
@@ -2817,7 +2841,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
           opacity*neighbor(t.x+1,t.y,fade),opacity*neighbor(t.x,t.y+1,fade));
         gl.uniform4f(loc.diagonals,opacity*neighbor(t.x-1,t.y-1,fade),opacity*neighbor(t.x+1,t.y-1,fade),
           opacity*neighbor(t.x-1,t.y+1,fade),opacity*neighbor(t.x+1,t.y+1,fade));
-        if(kind===1&&g.groups3D&&D<1850)renderBlocks(t,g);
+        if(kind===1&&g.groups3D)renderBlocks(t,g);
         else if(kind===2)drawTrees(t,g,fade,opacity);
         else renderMapMesh(gl,g,material);
       }

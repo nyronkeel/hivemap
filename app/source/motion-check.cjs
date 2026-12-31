@@ -338,8 +338,10 @@ const createLoop=Function('framePacer','detailFade','options={}',[
   app.slice(app.indexOf('function tick('),app.indexOf('function play(')),
   `
   const gpu=true,ready=true,reduced=true,innerWidth=options.width||3840,innerHeight=options.height||2160;
-  const dpr=options.dpr||Math.sqrt(2950000/(innerWidth*innerHeight)),cam={zoom:1},earth={},pointers=new Set();
-  const o={quality:1,wind:100},idle=()=>false,document={body:{classList:{toggle:idle}}};
+  // Run adaptive cases in Eco, normalizing DPR to keep the same target pixel count.
+  const quality=options.quality??.7,cam={zoom:1},earth={},pointers=new Set();
+  const dpr=(options.dpr||Math.sqrt(2950000/(innerWidth*innerHeight)))/(options.quality?1:quality);
+  const o={quality,wind:100},idle=()=>false,document={body:{classList:{toggle:idle}}};
   const Telescope={active:idle},Lookout=Telescope,clock=idle,requestAnimationFrame=idle;
   let touring=false,seconds=0,frames=0;
   const followCamera=dt=>{seconds+=dt},CameraTours={active:()=>touring,step:followCamera};
@@ -365,6 +367,17 @@ const createLoop=Function('framePacer','detailFade','options={}',[
   };
   `
 ].join('\n'));
+for(const quality of [1,1.4])for(const hive of [false,true]){
+  const map=createLoop(framePacer,detailFade,{width:1280,height:720,dpr:1,quality});
+  if(hive)map.hive();
+  map.step(10);
+  for(let i=1;i<=60;i++){
+    if(i===41)map.release();
+    map.step(10+50*i,i%3===1);
+    assert.equal(map.pixels,Math.round(1280*quality)*Math.round(720*quality));
+    assert(!map.preview);
+  }
+}
 for(const tour of [true,false]){
   const map=createLoop(framePacer,detailFade);
   if(tour)map.tour();

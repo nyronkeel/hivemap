@@ -310,7 +310,8 @@ function createFleet(gl,job){
   }
   function draw(v,o,sky,urban=false){
     const f=v.flight,angle=Math.atan2(f.ex,f.ey);
-    const lat=Carto.latitude(Math.hypot(f.ex,f.ey)),lon=Carto.inverse(lat,angle/RAD);
+    const lat=Carto.latitude(Carto.chartRadius(f.ex,f.ey,Math.hypot(f.ex,f.ey),true));
+    const lon=Carto.inverse(lat,angle/RAD);
     const a=lat*RAD,b=sky.sun.lat*RAD,h=(sky.sun.lon-lon)*RAD;
     const east=Math.cos(b)*Math.sin(h),south=Math.sin(a)*Math.cos(b)*Math.cos(h)-Math.cos(a)*Math.sin(b);
     const alt=Math.sin(a)*Math.sin(b)+Math.cos(a)*Math.cos(b)*Math.cos(h);
