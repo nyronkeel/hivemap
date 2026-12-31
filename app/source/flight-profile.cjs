@@ -14,19 +14,28 @@
 // Add --touch for one finger in portrait mode.
 const {chromium}=require('playwright'),path=require('node:path');
 const root=path.resolve(__dirname,'..');
-async function fly({tour,movement,short,gestures,portrait,panRoute,descent}){
+async function fly({tour,movement,short,gestures,portrait,panRoute,descent,timing}){
   const gl=sceneCanvas.getContext('webgl2');
   if(!gpu||!gl||reduced)throw Error('Requires WebGL2 and motion enabled');
-  const ext=!movement&&gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  const ext=(!movement||timing)&&gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  if(timing&&!ext)throw Error('GPU timing extension unavailable');
   const dev=gl.getExtension('WEBGL_debug_renderer_info');
   const frames=[],passes={},pending=[];
   let active,previous=0,phase,stageStart=0,peakBytes=0,pass,measure,trackedTile;
   const radius=MODEL_RADIUS_KM*1000;
   const checks={};
+  function startQuery(id){
+    if(!ext)return;
+    const q=pending.length<72&&gl.createQuery();
+    if(q){
+      active=[q,id,v.flight.alt*radius];
+      gl.beginQuery(ext.TIME_ELAPSED_EXT,q);
+    }else if(timing)throw Error('Missing GPU sample for '+id);
+  }
   const probe={
     poll(){
-      if(movement)return;
-      if((tour||activeDraw)&&phase){
+      if(movement&&!timing)return;
+      if(!movement&&(tour||activeDraw)&&phase){
         const t=performance.now();
         const area=cam.zoom<.84?'hive':v.flight.scale<120?'map':v.flight.D*2e7>6000?'land':'city';
         const stats=renderer.cityStats();
@@ -42,16 +51,21 @@ async function fly({tour,movement,short,gestures,portrait,panRoute,descent}){
       }
       if(!ext)return;
       const invalid=gl.getParameter(ext.GPU_DISJOINT_EXT);
+      if(timing&&invalid&&pending.length)throw Error('Disjoint GPU clock during descent');
       while(pending.length){
-        const [q,id]=pending[0];
+        const [q,id,alt]=pending[0];
         if(!invalid&&!gl.getQueryParameter(q,gl.QUERY_RESULT_AVAILABLE))break;
-        if(!invalid)(passes[id]??=[]).push(gl.getQueryParameter(q,gl.QUERY_RESULT)/1e6);
+        if(!invalid){
+          const ms=gl.getQueryParameter(q,gl.QUERY_RESULT)/1e6;
+          (passes[id]??=[]).push(timing?{ms,alt}:ms);
+        }
         gl.deleteQuery(q);pending.shift();
       }
     },
     begin(name){
       if(movement){
         if(phase&&name==='cavern')phase.cavern=true;
+        if(phase&&timing)startQuery(phase.name+'/'+name);
         pass=name;return;
       }
       if(!phase||!tour&&!activeDraw)return;
@@ -66,11 +80,10 @@ async function fly({tour,movement,short,gestures,portrait,panRoute,descent}){
         }
         if(seconds>81&&Math.abs(cam.zoom-.067)<.002)checks.returned=true;
       }
-      if(!ext||pending.length>=72)return;
-      const q=gl.createQuery();
-      if(q){active=[q,frames.at(-1).area+'/'+name];gl.beginQuery(ext.TIME_ELAPSED_EXT,q)}
+      startQuery(frames.at(-1).area+'/'+name);
     },
     end(){
+      if(active){gl.endQuery(ext.TIME_ELAPSED_EXT);pending.push(active);active=null}
       if(movement){
         if(!phase||pass!=='antialias')return;
         // Timestamp the completed submission, including the first one
@@ -110,7 +123,6 @@ async function fly({tour,movement,short,gestures,portrait,panRoute,descent}){
         }
       }
       if(tour&&phase&&pass==='antialias')frames.at(-1).submission=performance.now()-previous;
-      if(active){gl.endQuery(ext.TIME_ELAPSED_EXT);pending.push(active);active=null}
     }
   };
   const wait=async (test,timeout=24000)=>{
@@ -465,8 +477,10 @@ async function fly({tour,movement,short,gestures,portrait,panRoute,descent}){
       phase.end=performance.now();
     }
     phase=false;play(false);
+    const seconds=(performance.now()-departure)/1000;
+    if(timing)await wait(()=>{probe.poll();return !pending.length});
     return {device:dev&&gl.getParameter(dev.UNMASKED_RENDERER_WEBGL),frames,segments,peakBytes,
-      departure:descent?departure:undefined,seconds:(performance.now()-departure)/1000};
+      departure:descent?departure:undefined,seconds,passes:timing?passes:undefined};
   }
 }
 function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs,segments,seconds,departure}){
@@ -490,6 +504,12 @@ function report({device,frames,passes,peakBytes,stats,readyMs,checks,cpuMs,segme
       if(departure){
         const worst=part.reduce((a,b)=>a.ms>b.ms?a:b);
         console.log('  Largest frame gap at',round(worst.alt),'m');
+        if(passes)for(const [id,rows] of Object.entries(passes)){
+          if(!id.startsWith(s.name+'/'))continue;
+          const values=rows.map(r=>r.ms),peak=rows.reduce((a,b)=>a.ms>b.ms?a:b);
+          console.log('  GPU',id,'samples',rows.length,'p50/p95/peak ms',
+            [quantile(values,.5),quantile(values,.95),peak.ms].map(round).join('/'),'peak at',round(peak.alt),'m');
+        }
       }
       if(s.destination)console.log('  Destination tile evictions',s.evictions,'cancellations',s.cancelled,
         'window',s.loaded+'/9',s.resident?'at '+round(s.resident.ms)+' ms, '+round(s.resident.alt)+' m':'');
@@ -578,6 +598,8 @@ async function run(){
   const portrait=process.argv.includes('--touch');
   const panRoute=process.argv.includes('--pan');
   const descent=process.argv.includes('--descent');
+  const timing=process.argv.includes('--gpu');
+  if(timing&&!descent)throw Error('Use --gpu with --descent');
   if(descent&&(panRoute||process.argv.includes('--gestures')||process.argv.includes('--movement')))
     throw Error('Use --descent separately from movement and gesture routes');
   const gestures=!descent&&(panRoute||portrait||process.argv.includes('--gestures'));
@@ -617,7 +639,7 @@ async function run(){
     await page.goto('http://127.0.0.1/index.html?demo=1&lang=en#'+(tour?'city-kyiv':gestures?'':'hive'));
     await page.waitForFunction(()=>typeof ready!=='undefined'&&ready,null,{timeout:60000});
     const readyMs=await page.evaluate(()=>window.atlasStartup().readyMs);
-    const result=await page.evaluate(fly,{tour,movement,short,gestures,portrait,panRoute,descent});
+    const result=await page.evaluate(fly,{tour,movement,short,gestures,portrait,panRoute,descent,timing});
     if(tour)result.cpuMs=1000*((await cpu())-start);
     result.readyMs=readyMs;
     if(recordVideo){

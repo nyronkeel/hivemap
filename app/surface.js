@@ -65,8 +65,13 @@ function terrainCeilings(ceilings,highDEM,demWindow,v,o,shift,cache){
   // 60 cells/degree. Bound longitude by asin(distance/r) and latitude
   // by 226 deg per unit radius. Pad for interpolation and grid rounding.
   const cells=Math.max(.00068,.000173/r);
+  // Above 32 km, most oblique rays have already left the 48 km disc
+  // before they can hit land. Enlarge it only inside the same DEM window.
+  // Even the largest disc stays north of the longitude warp (.36).
+  const range=f.alt>32000/2e7&&f.alt<192000/2e7&&r<.348?
+    Math.min(192000,Math.max(48000,16000*Math.floor((interior-149)/(16000*cells)))):48000;
   for(let i=0;i<4;i++){
-    const radius=Math.ceil(cells*(i===0?1000:i===1?3000:i===2?8000:48000)+2.5);
+    const radius=Math.ceil(cells*(i===0?1000:i===1?3000:i===2?8000:range)+2.5);
     // Keep the entire footprint inside the fully blended window. The
     // far disc stays the same through many frames of a low approach.
     if(interior<radius+146)break;
@@ -84,6 +89,7 @@ function terrainCeilings(ceilings,highDEM,demWindow,v,o,shift,cache){
     ceilings[i]=peak*(1.016/255);
     if(i===3&&cache)Object.assign(cache,{dem:highDEM,x:ix,y:iy,radius,limit:ceilings[i]});
   }
+  return range;
 }
 
 // The vertex shader reconstructs the eye from the tilted target. The ray
@@ -255,6 +261,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     uniform vec4 demOrigin;
     uniform vec2 demShift;
     uniform vec4 demCeilings;
+    uniform float demReach;
     uniform vec4 urbanFrame;
     uniform vec4 world;
     uniform vec4 view, eye, sun, material, air, moonlight;
@@ -457,13 +464,6 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       fade*=smoothstep(.88,1.42,patchInfo.z/samples);
       return vec4(mix(back,c.rgb/max(c.a,1./255.),fade*c.a),1.);
     }
-    // Continuous derivatives across the antimeridian.
-    vec3 tex(sampler2D t,vec2 uv){
-      vec2 dx=dFdx(uv),dy=dFdy(uv);
-      dx.x-=round(dx.x);
-      dy.x-=round(dy.x);
-      return textureGrad(t,uv,dx*.68,dy*.68).rgb;
-    }
     #endif
     ${weatherGLSL}
     ${skyVolumeGLSL}
@@ -622,10 +622,9 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
         vec3 drop=(ro.z-2./METRES)-frustum.x*demCeilings.xyz;
         vec3 safe=min(vec3(1000.,3000.,8000.)/METRES,drop/max(.00001,-rd.z));
         float clearTo=max(safe.x,max(safe.y,safe.z));
-        // At altitude the first possible hit can be beyond the 8 km
-        // band. Bound the same ray against the cached 48 km disc.
+        // Keep the full interval before a possible ridge crossing.
         if(demCeilings.w>0.&&rd.z<0.)
-          farClear=min(48000./METRES,(ro.z-2./METRES-frustum.x*demCeilings.w)/max(.00001,-rd.z));
+          farClear=min(demReach/METRES,(ro.z-2./METRES-frustum.x*demCeilings.w)/max(.00001,-rd.z));
         if(groundFrame.w>0.){
           float margin=groundFrame.z-strength*(6.84-ripple)-.03;
           float localSafe=margin/max(.00001,dot(groundDetail.xy,rd.xy)-rd.z);
@@ -665,7 +664,9 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
           if((at<clearance||at+stride<farClear)&&at<last){left=at;continue;}
         }else at=(left+right)*.5;
         marchCell=vec2(-1.);
-        float gap=rayGap(ro,rd,at,ripple,strength);
+        // Refinement needs only the sign, never the previous DEM cell.
+        // Preserve the bisection lattice but skip queries above the bound.
+        float gap=remaining>0&&at<max(clearance,farClear)?1.:rayGap(ro,rd,at,ripple,strength);
         if(remaining==0&&demOrigin.w==1.&&at*METRES>=1650.&&at*METRES<=48000.){
           if(gap>0.&&previousCell.x>=0.&&marchCell.x>=0.){
             float hit=ridgeCrossing(previousCell,ro.z,rd.z,left,at);
@@ -893,10 +894,18 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       r/=world.x;
       vec2 raised=plane;
       vec2 uv=diskUV(p/world.x,true);
-      float land=tex(landMap,uv).r;
-      vec3 albedo=world.w>.5?vec3(0.):tex(dayMap,uv);
+      // Share continuous derivatives across the antimeridian.
       vec2 ux=dFdx(uv),uy=dFdy(uv);
       ux.x-=round(ux.x);uy.x-=round(uy.x);
+      // At full relief the plate replaces the modern mask throughout
+      // the interior, away from the pole and the ice shelf.
+      #ifdef SURVEY_PASS
+      const bool interior=false;
+      #else
+      bool interior=world.w>.5&&frustum.y==1.&&frustum.x>0.&&r>=.18&&r<.827;
+      #endif
+      float land=interior?0.:textureGrad(landMap,uv,ux*.68,uy*.68).r;
+      vec3 albedo=world.w>.5?vec3(0.):textureGrad(dayMap,uv,ux*.68,uy*.68).rgb;
       float h=textureGrad(heightMap,vec3(uv,0.),ux*.68,uy*.68).r;
       float detail=noise(p/world.x*4800.);
       float l=textureLod(heightMap,vec3(uv-vec2(.00052,.00048),0.),1.).r;
@@ -991,10 +1000,9 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
             // Cross-fade two rock scales. Keep individual scree grains stationary
             // on the slope while the lighting changes with the viewing angle.
             vec2 face=xy*21000.+3.3*vec2(ridge,noise(xy*8200.));
-            float crags=abs(fbm(face)-.5);
             float scree=fbm(mat2(.73,.64,-.64,.73)*face*3.)-.49;
             float steep=smoothstep(.015,.28,1.-normal.z);
-            float fissure=1.-smoothstep(.0,.045,crags);
+            float fissure=steep>0.?1.-smoothstep(.0,.045,abs(fbm(face)-.5)):0.;
             float forests=fbm(xy*48000.+ridge*3.)-.46;
             float shadow=clamp(1.+.82*(diffuse-max(0.,light.z))+.39*ridge+.11*grit,.42,1.66);
             vec3 bed=mix(terrain,mix(terrain,vec3(.35,.32,.276),.35),steep);
@@ -1503,7 +1511,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
   function viewUniforms(p){
     const loc=k=>gl.getUniformLocation(p,k);
     gl.uniform1i(loc('terrainSteps'),terrainRaySteps);
-    return {p,terrainMarch:loc('terrainMarch'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight','localBearing'].map(loc),
+    return {p,terrainMarch:loc('terrainMarch'),demReach:loc('demReach'),locations:['view','eye','sun','material','air','world','solarFoot','moonlight','localBearing'].map(loc),
       cameraLoc:loc('camera'),frustumLoc:loc('terrainLens'),centerLoc:loc('centerPx'),catalogLoc:loc('catalog'),
       homesLoc:loc('homeSources[0]'),strengthLoc:loc('homeStrength'),
       fieldLoc:loc('groundFrame'),detailLoc:loc('groundDetail'),swell:loc('swell'),waterTap:loc('waterTap'),met:loc('met'),
@@ -1846,8 +1854,10 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     const inHive=loaded&&o.hive;
     const reflect=inHive&&probe?.skip!=='ocean'&&ocean.begin(v,o,dayTexture);
     const isolated=loaded&&o.hiveFade===1&&v.flight.blend===0;
+    let marker=null;
     if(!history.reuse(reflect&&isolated&&!probe?.skip,v,o,sky.sun,canvas)){
-      drawWorld(terrainCamera(v),o,sky,scale,inHive,isolated,reflect,probe);
+      marker=drawWorld(terrainCamera(v),o,sky,scale,inHive,isolated,reflect,probe,
+        landing&&scale>0?o.approach.scale:0);
     }
     if(inHive){
       if(reflect){
@@ -1860,8 +1870,8 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     // At low altitude the district pass can cover most of the world.
     // Admit the next interactive pose once its predecessor reaches this
     // pass, never while an older frame is still ahead of it.
-    const marker=o.moving&&!inHive&&o.districts&&v.flight.D*2e7<=700?
-      gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0):null;
+    if(!marker&&o.moving&&!inHive&&o.districts&&v.flight.D*2e7<=700)
+      marker=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
     districts.draw(v,o,sky,scale,canopy&&insertCanopy);
     if(canopy)insertCanopy();
     probe?.end();
@@ -1871,7 +1881,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     canopy(anchor,pages,terrain);
     canopy=null;
   }
-  function drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe){
+  function drawWorld(v,o,sky,scale,inHive,isolated,reflect,probe,destination){
     if(inHive||o.homeSky){
       neighbours??=makeCellSkies();
       const visible=Hive.frustum(v,canvas.width,canvas.height,Hive.lens(v));
@@ -1890,7 +1900,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     // At country scale, avoid enabling full cloud self-shadow and a
     // high-DPI terrain pass in the same frame on small devices.
     const samples=o.volume?(fast?1:transitPass||o.quality<.9||compact||small&&o.quality<=1?3:o.quality>1?8:5):0;
-    const fields=fieldCache.bind(scale,hiveTexture,dayTexture);
+    const fields=fieldCache.bind(scale,hiveTexture,dayTexture,destination);
     const lens=v.flight.scale;
     // Start one octave ahead of the first regional link. Do not make
     // opening the chart or entering the hive pay for a terrain flight.
@@ -1945,7 +1955,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
     const cityMask=urbanCoverage(gl,urbanTexture,v.flight,o);
     draw.regionalWater=urbanCoverage.water;
     if(cityMask[3]>0)CityGeo.blockFrame(blockGrid,v.flight);
-    terrainCeilings(ceilings,highDEM,demWindow,v,o,shift,peakCache);
+    const reach=terrainCeilings(ceilings,highDEM,demWindow,v,o,shift,peakCache);
     coastFrame(axes,v.flight,demWindow);
     function setView({locations,met,cameraLoc,frustumLoc,fieldLoc,detailLoc,centerLoc,catalogLoc},mode){
       const lat=sky.sun.lat*Math.PI/180;
@@ -1978,10 +1988,11 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       gl.uniform2fv(u.demShift,shift);
       if(!u.ray){
         gl.uniform4fv(u.demCeilings,ceilings);
+        gl.uniform1f(u.demReach,reach||0);
         setTerrainMarch(gl,u.terrainMarch,o.quality,fast);
       }
     }
-    let marched=false;
+    let marched=false,marker=null;
     function shade(u,weight=1,depth=false){
       const {p,urbanFrame,locations,swell,waterTap,homesLoc,strengthLoc,coast,blocks}=u;
       const f=v.flight;
@@ -2010,6 +2021,10 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
         setTerrain(r);
         buffer.trace();
         renderMapPass(gl,r.p);
+        // The CPU can prepare one fresh pose while the GPU shades the
+        // current hit buffer. Near streets use the later district marker.
+        if(o.moving&&!inHive&&v.flight.D*2e7>700)
+          marker=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
         buffer.sample();
         gl.useProgram(p);
       }
@@ -2082,6 +2097,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
         probe?.begin('basins');
         basins(v,o,dayTexture,patch,neighbours,reflect?ocean.framebuffer:null);
         probe?.end();
+        if(o.moving)marker=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
       }
       // The fixed rock writes depth before the glass and the ocean pass.
       if(probe?.skip!=='cavern'){
@@ -2102,6 +2118,7 @@ async function createSurface(canvas, base, compact=false,starting=null,prepareCi
       if(inHive)caps(v,o,reflect,neighbours);
       probe?.end();
     }
+    return marker;
   }
   function submit(marker){
     if(catalogTexture){

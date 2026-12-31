@@ -75,9 +75,12 @@ function groundCache(gl,redraw){
     if(progress!==Number(near)&&!raf)raf=requestAnimationFrame(()=>{raf=0;redraw()});
     return layers[0].amount*ease01(progress);
   }
-  function bind(scale,overview,day){
+  function bind(scale,overview,day,destination=0){
     for(const l of layers){
-      l.wanted=scale>=l.entry||(l.wanted&&scale>=.59*l.entry);
+      // Upload during a known descent. Keep the two shared sampler slots
+      // on the overview until we actually cross each detail threshold.
+      l.visible=scale>=l.entry||!!l.visible&&scale>=.59*l.entry;
+      l.wanted=l.visible||destination>=l.entry;
       if(l.wanted&&l.release){clearTimeout(l.release);l.release=0}
       if(!l.wanted&&l.texture&&!l.release)l.release=setTimeout(()=>{
         l.release=0;
@@ -87,14 +90,14 @@ function groundCache(gl,redraw){
         }
       },1800);
       gl.activeTexture(gl.TEXTURE0+l.unit);
-      gl.bindTexture(gl.TEXTURE_2D,l.wanted&&l.texture?l.texture:l.unit?overview:day);
-      l.amount=l.wanted&&l.texture?ease01((performance.now()-l.stamp)/360):0;
-      if(l.wanted&&l.texture&&l.amount<1&&!raf)raf=requestAnimationFrame(()=>{raf=0;redraw()});
+      gl.bindTexture(gl.TEXTURE_2D,l.visible&&l.texture?l.texture:l.unit?overview:day);
+      l.amount=l.visible&&l.texture?ease01((performance.now()-l.stamp)/360):0;
+      if(l.visible&&l.texture&&l.amount<1&&!raf)raf=requestAnimationFrame(()=>{raf=0;redraw()});
     }
     fetchNext();
     return layers;
   }
-  return {bind,blend,needsProgram,stats:()=>({loading,refining:layers.some(l=>l.wanted&&l.texture&&performance.now()-l.stamp<360),
+  return {bind,blend,needsProgram,stats:()=>({loading,refining:layers.some(l=>l.visible&&l.texture&&performance.now()-l.stamp<360),
     bytes:layers[0].bytes+layers[1].bytes,
     ready:layers.every(l=>l.wanted&&l.amount===1),
     resident:layers.filter(l=>l.texture).map(l=>l.name)})};
