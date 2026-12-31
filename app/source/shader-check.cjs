@@ -12,6 +12,9 @@ const check={
         if(!/^#define SURVEY_PASS$/m.test(input))throw Error('Missing survey shader');
         surveys.add(/^#define SURVEY_RAY$/m.test(input));
       }
+      if(stage==='frag'&&name==='inner_survey'&&
+        (!/^#define SURVEY_PASS$/m.test(input)||!/^#define INNER_FLIGHT$/m.test(input)))
+        throw Error('Missing survey interior');
       if(stage==='frag'&&(name==='flight'||name==='inland')){
         if(!/^#define TRANSIT_PASS$/m.test(input)||/^#define INNER_FLIGHT$/m.test(input)!==(name==='inland'))
           throw Error('Wrong flight shader for '+name);
@@ -23,7 +26,11 @@ const check={
       // used without EXT_color_buffer_float. Validate both grid variants.
       const variants=[input];
       if(/^#define PACKED_AIR$/m.test(input))variants.push(input.replace('#define PACKED_AIR',''));
-      if(terrainRanges.includes(name)||['earth','resolve','march'].includes(name))
+      if(stage==='frag'&&(name==='plain_center'||name==='plain_march')&&
+        (!/^#define PLAIN_TERRAIN$/m.test(input)||
+          !(name==='plain_center'?/^#define READ_MARCH$/m:/^#define WRITE_MARCH$/m).test(input)))
+        throw Error('Missing interior specialization '+name);
+      if(terrainRanges.includes(name)||['earth','inner_survey','resolve','march','plain_march','plain_center'].includes(name))
         variants.push(...variants.map(s=>s.replace('#version 300 es','#version 300 es\n#define LINEAR_GRID')));
       for(const source of variants){
         const r=spawnSync('glslangValidator',['--stdin','-S',stage],{input:source,encoding:'utf8'});
@@ -48,6 +55,9 @@ const earth=read('surface').split('  const small=compact||')[0]+`
     terrainProgram(shaders,name,true,true);
   }
   terrainProgram(shaders,'march');
+  terrainProgram(shaders,'plain_march');
+  terrainProgram(shaders,'plain_center',true,true);
+  terrainProgram(shaders,'inner_survey');
   terrainProgram(shaders,'resolve');
   vesselProgram(gl,shaders);
 }`;

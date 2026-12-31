@@ -7,7 +7,7 @@ const lib=Function('Carto',[read('scene'),read('flight'),read('cities'),read('su
   const o={terrain:105},gpu=true,tiled=()=>true;
   heightAt=(x,y)=>.45+.23*Math.sin(x*114)*Math.cos(y*112);
   let innerWidth,innerHeight;
-  return {screenToDisk,projectXY,terrainCamera,terrainCeilings,centralFootprint,innerFlight,coastFrame,setTerrainMarch,terrainRaySteps,make(w,h,c,r){
+  return {screenToDisk,projectXY,terrainCamera,terrainCeilings,centralFootprint,innerFlight,interiorRows,coastFrame,setTerrainMarch,terrainRaySteps,make(w,h,c,r){
     innerWidth=w;innerHeight=h;
     const a=RAD*c.tilt;
     const v=viewFrame(c,w*.42,r,w/2,h/2,Math.sin(a),Math.cos(a));
@@ -92,6 +92,10 @@ function testCentralFootprint(){
       const v=view(limit-.00001);
       assert(lib.centralFootprint(v),'safe chart should not require the rim');
       assert(!lib.centralFootprint(view(limit+.00001)),'keep the float safety margin');
+      const lower=.063+Math.abs(c*D)+Math.max(.065,9*D);
+      assert(!lib.centralFootprint(view(lower-.00001),true),'polar insert must use the full trace');
+      assert(!lib.centralFootprint(view(limit+.00001),true),'ice belt must use the full trace');
+      assert.equal(lib.centralFootprint(v,true),lower<limit,'require the entire segment inside the band');
       // Reconstruct the vertex shader eye and the envelope of possible
       // hits in float precision. The rim starts warping at .835 radii.
       const f=v.flight,reach=F(Math.max(F(.065),F(F(D)*9)));
@@ -151,6 +155,44 @@ function testInnerFlight(){
   }
 }
 testInnerFlight();
+// Independently trace the vertex shader's off-axis rays. Include partial
+// tiles, odd frame sizes, and views whose corners straddle the pole.
+function testInteriorRows(){
+  const cases=new Set();
+  for(const [w,h] of [[391,803],[1280,720]])for(const ratio of [Carto.OUTER_RATIO,1]){
+    const canvas={width:Math.round(w*1.25),height:Math.round(h*1.25)};
+    for(const tilt of [8,30,48,90])for(const yaw of [0,45,180,270])
+    for(const tx of [0,.18,.51,.79])for(const scale of [2,6,32,128]){
+      const zoom=scale*Math.min(w,h)/(w*.42*ratio);
+      const v=lib.make(w,h,{tx,ty:.03,tilt,yaw,zoom},ratio),f=v.flight;
+      v.r*=canvas.width/w/ratio;
+      f.x0=w*.41;f.y0=h*.57;
+      const sa=Math.sin(v.a),ca=Math.cos(v.a);
+      for(const exclude of [false,true]){
+        const rows=lib.interiorRows(v,canvas,exclude);
+        cases.add(rows===0?'empty':rows===canvas.height?'full':'partial');
+        if(rows!==canvas.height)assert.equal(rows%16,0);
+        if(!rows)continue;
+        const focal=v.r*ratio*f.D;
+        for(const x of [0,.25,.5,.75,1])for(const y of [0,.5,1]){
+          const dx=(x*canvas.width-f.x0*canvas.width/w)/focal;
+          const dy=(canvas.height-rows*y-f.y0*canvas.height/h)/focal;
+          const down=v.s+v.c*dy;
+          assert(down>0);
+          const sea=(f.z+v.s*f.D)/down;
+          for(const d of [0,.25,.5,.75,1]){
+            const u=f.ex+sea*d*(ca*dx+sa*(v.s*dy-v.c));
+            const b=f.ey+sea*d*(-sa*dx+ca*(v.s*dy-v.c));
+            assert(Math.hypot(u,b)<.826);
+            if(exclude)assert(Math.hypot(u,b)>.063);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(cases,new Set(['empty','partial','full']));
+}
+testInteriorRows();
 // A low advertised core count does not mean the driver will compile
 // in parallel with a draw. Exercise the actual startup dispatch.
 function testDescentWarmup(){
@@ -305,6 +347,7 @@ function testTerrainCeilings(){
   const cache={};
   terrainCeilings(out,bytes,win,view,atlas,null,cache);
   assert(out[3]>15/255&&out[3]<16/255);
+  assert(!cache.blocks,'a low approach must not build the block index');
   const old=out[3];
   terrainCeilings(out,bytes,win,view,atlas,null,cache);
   assert.equal(out[3],old);
@@ -317,6 +360,30 @@ function testTerrainCeilings(){
   view.flight.alt=64000/metres;
   const partial=terrainCeilings(out,copy,win,view,atlas,[.30,0],cache);
   assert(partial>=48000&&partial<192000,'respect the previous DEM window during a shift');
+  // The 192 km square at 40° has a radius of 134 posts. Slide each
+  // edge past a peak, then cross all block alignments with a warm cache.
+  const reference=new Float32Array(4);
+  function compare(dx,dy,expected){
+    const window=[.5+10/360-(601+dx)/21600,50/180-(601+dy)/10800,1,1];
+    const reach=terrainCeilings(reference,bytes,window,view,atlas);
+    assert.equal(reach,192000);
+    assert.equal(terrainCeilings(out,bytes,window,view,atlas,null,cache),reach);
+    assert.deepEqual(out,reference,'cached maxima differ at '+[dx,dy]);
+    assert.equal(out[3],F(expected*(1.016/255)));
+  }
+  peak(600,600,255);
+  for(let i=0;i<16;i++)compare(i,15-i,255);
+  for(const sign of [-1,1])for(const d of [134,135]){
+    compare(sign*d,0,d===134?255:0);
+    compare(0,sign*d,d===134?255:0);
+  }
+  // setHeight invalidates the existing cache even on a reused byte array.
+  peak(600,600,0);
+  cache.dem=null;
+  compare(0,0,0);
+  compare(1,1,0);
+  terrainCeilings(out,copy,win,view,atlas,null,cache);
+  assert.equal(out[3],F(238*(1.016/255)),'replacement must discard cached empty blocks');
   function disabled(data,window,v=view,o=atlas,shift){
     out.fill(1);
     terrainCeilings(out,data,window,v,o,shift);
@@ -441,9 +508,15 @@ function testAirTarget(march){
   assert.equal(bindings[3],'urban');
   let hit;
   if(march){
-    target.trace();hit=frame;
+    assert(target.trace([1,2,3]));hit=frame;
     assert(buffers.has(hit));
     target.sample();assert(textures.has(bindings[16]));
+    assert(!target.trace([1,2,3]),'identical camera and relief reuse the full hit buffer');
+    assert(target.trace([1,2,3.00000001]),'even a subpixel move needs a new trace');
+    target.invalidate();
+    assert(target.trace([1,2,3.00000001]),'new terrain at the same origin invalidates hits');
+    assert(target.trace(null)&&target.trace(null),'partial draws never reuse hits');
+    assert(target.trace([1,2,3.00000001]),'a partial draw invalidates the previous full trace');
   }
   target.begin();assert(buffers.has(frame)&&frame!==hit);
   assert.deepEqual(attachments,[0,1]);
@@ -467,6 +540,7 @@ function testAirTarget(march){
   assert(!target.prepare('urban',ocean));assert.equal(frame,ocean);
   assert.equal(target.bytes,0);assert.equal(textures.size,0);assert.equal(buffers.size,0);
   valid=true;assert(target.prepare('urban',null));assert.equal(frame,null);
+  if(march)assert(target.trace([1,2,3.00000001]),'new buffers cannot contain a prior trace');
   target.idle();pending.forEach(fn=>fn());
   assert.equal(target.bytes,0);assert.equal(textures.size,0);assert.equal(buffers.size,0);
 }

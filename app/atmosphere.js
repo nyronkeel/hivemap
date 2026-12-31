@@ -118,12 +118,15 @@ const cloudDeckGLSL=`
     float cloud=clamp((.13+.73*mass+.26*crown)*body,0.,1.);
     return mix(ground*(1.-shadow*body*strength*.27),vec3(.93,.966,1.)*light,cloud*strength);
   }
+  // UNORM noise bounds front.x by .875 and anomaly by 1.155. At this
+  // coverage or below, wet < .205 and every step fails the growth test.
+  const float clearBankCover=.04;
   // Share the density field in flight and at street level.
   // RGB is premultiplied in-scattering, A is transmission.
   vec4 marchBank(vec3 start,vec3 ray,float distanceInCloud,vec2 heights,
                  vec2 travel,float phase,float cover,float profile,vec3 sunDir,
                  int steps,float detail,float regional){
-    if(cover<=0.)return vec4(0.,0.,0.,1.);
+    if(cover<=clearBankCover)return vec4(0.,0.,0.,1.);
     float span=heights.y-heights.x;
     vec3 a=vec3(cloudXY(start.xy-travel*phase),(start.z-heights.x)/span);
     vec3 stepRay=vec3(cloudXY(ray.xy),ray.z/span)*distanceInCloud;
@@ -177,9 +180,10 @@ const cloudDeckGLSL=`
       float shape=bank.x+.89*(wet-.77)+.45*warp.z+.14*(profile-.5)*(z-.35);
       if(shape<.12&&sheet<.01&&overcast<.01)continue;
       float width=max(.037,.62*abs(ray.z)*ds*weight);
-      // No tower can contribute at zero bank density. The two bounded
-      // noise octaves give |edge| <= .6725 and ceiling < .24.
-      if(bank.x<=0.&&((overcast==0.&&sheet==0.)||above>.24+width))continue;
+      // smoothstep(0,.15,.005) < .0033, below the .004 density cutoff.
+      // Skip only if the sheet also contributes zero (|edge| <= .6725
+      // puts its ceiling below .24, before widening by the ray step).
+      if(bank.x<=.005&&((overcast==0.&&sheet==0.)||above>.24+width))continue;
       vec4 n=advectedNoise(pos.yzx*vec3(1.33,.64,1.33)+.45*warp,
                            (pos+wind).yzx*vec3(1.33,.64,1.33)+.45*warp,blend)-.5;
       float edge=dot(n,vec4(.41,.25,.16,.10));
@@ -331,15 +335,20 @@ const weatherGLSL=`
     vec2 radial=vec2(sin((uv.x-.5)*TAU),cos((uv.x-.5)*TAU));
     vec2 localWind=chartWind(radial,wind,uv.y);
     float age=t*2400.;
-    vec2 xy=inverseOrbit*(point+.52*slope);
-    vec3 deck=localDeck(xy,localWind,age,blend);
-    float body=deck.x;
     vec2 towardSun=shift.x*vec2(radial.y,-radial.x)+shift.y*radial;
     float lightSide=localDeck(inverseOrbit*point+towardSun*(.48*mapHeight/max(.24,alt)),localWind,age,blend).x;
     shade=deckCover(shade,lightSide);
+    vec3 base=ground*(1.-.33*shade*amount*deckOpacity(lightSide));
+    // An empty column can still receive a shadow. Only oblique multi-step
+    // rays can encounter another weather sample along the line of sight.
+    if(observed==0.&&(steps<=1||eye.x>=.97))return base;
+    float near=smoothstep(82.,680.,view.z*world.x);
+    vec2 xy=inverseOrbit*(point+.52*slope);
+    vec3 deck=localDeck(xy,localWind,age,blend);
+    float body=deck.x;
     if(steps<=1){
       depth=1.56*deckCover(observed,body)*thickness;
-      skyLight=depth*(.83+.24*peak);
+      if(near!=1.)skyLight=depth*(.83+.24*peak);
     }else{
       for(int i=0;i<steps;i++){
         float z=1.-(float(i)+.5)/float(steps);
@@ -359,8 +368,10 @@ const weatherGLSL=`
         float loft=dot(n,vec4(.51,.28,.14,.07));
         float density=deckCover(mask,body+.42*loft)*weight*clamp(1.+1.3*loft,.29,1.56);
         float mass=1.71*density*thickness/float(steps);
-        float light=clamp(.78+.36*z+.54*loft-.21*depth,.40,1.21);
-        skyLight+=mass*light;
+        if(near!=1.){
+          float light=clamp(.78+.36*z+.54*loft-.21*depth,.40,1.21);
+          skyLight+=mass*light;
+        }
         depth+=mass;
         if(depth>4.5)break;
       }
@@ -368,6 +379,14 @@ const weatherGLSL=`
     // Coverage measures covered area. Even a closed deck has thinner
     // veils between its dense cores, particularly over the ocean corridors.
     float alpha=(1.-exp(-depth))*amount*deckOpacity(body);
+    vec3 banks=base;
+    if(near>0.){
+      vec2 incline=inverseOrbit*vec2(0.,eye.y/max(.18,eye.x));
+      // deck.yz already carries the two wind phases, including their wrap.
+      banks=bankOnMap(base,xy*9.6,incline,
+                      vec3(towardSun,alt),1.,deck.yz,min(.97,1.43*alpha),view.z*world.x);
+      if(near==1.)return banks;
+    }
     float edge=pow(1.-eye.x,2.)*.15;
     vec3 sky=mix(vec3(.79,.88,1.),vec3(1.09,1.08,1.04),smoothstep(-.28,.6,alt));
     sky+=vec3(.28,.11,.015)*exp(-abs(alt)*7.)*sun.w+edge;
@@ -375,13 +394,7 @@ const weatherGLSL=`
     float phase=.72*scatter(angle,.57)+.28*scatter(angle,-.23);
     float rim=.21*phase*exp(-depth*1.6);
     vec3 light=sky*(skyLight/max(.001,depth)+rim+clamp(.57*(body-lightSide),-.17,.18));
-    vec3 base=ground*(1.-.33*shade*amount*deckOpacity(lightSide));
-    float near=smoothstep(82.,680.,view.z*world.x);
     if(near==0.)return mix(base,light,alpha);
-    vec2 incline=inverseOrbit*vec2(0.,eye.y/max(.18,eye.x));
-    // deck.yz already carries the two wind phases, including their wrap.
-    vec3 banks=bankOnMap(base,xy*9.6,incline,
-                        vec3(towardSun,alt),1.,deck.yz,min(.97,1.43*alpha),view.z*world.x);
     return mix(mix(base,light,alpha),banks,near);
   }`;
 

@@ -2,8 +2,10 @@
 // The same serialized block and mesh generators as the offline worker.
 const assert=require('node:assert/strict'),fs=require('node:fs');
 const source=name=>fs.readFileSync(__dirname+'/../'+name+'.js','utf8');
-const {cityPlan:plan,finish,blurFootprint}=Function(source('city-worker').replace('self.onmessage=','return {cityPlan,finish,blurFootprint};self.onmessage=')+
-  ';return cityWorker()')();
+const {cityPlan:plan,finish,blurFootprint,compose,regionalWater,inRing}=Function('inlandContours',
+  source('city-worker').replace('self.onmessage=',
+    'return {cityPlan,finish,blurFootprint,compose,regionalWater,inRing};self.onmessage=')+
+  ';return cityWorker()')(encoded=>geo.inlandContours(encoded));
 for(const size of [512,640,768,1024]){
   const pixels=new Uint8ClampedArray(size*size*4).fill(128),holes=new Uint16Array(16);
   pixels[3]=0;
@@ -35,9 +37,23 @@ let queries=0;
 const geo=Function('globalThis','CityCatalog',source('cities')+';return CityGeo')({
   CITY_PACKS:['14/120/545','12/30/136','12/0/9999','../14/1/1','14/1/0.png']
 },{near(){queries++;return towns}});
-assert.equal(geo.seeds.size,46);
+assert.equal(geo.seeds.size,54);
 assert(geo.seeds.has('14/120/545'));
 const [x,y]=geo.tile(35,179.999).map(Math.floor);
+// Reload either side of the date line from both unwrapped 3x3 windows.
+// The same XYZ tile must reproduce its paint and every tree attribute.
+function forestTile(column){
+  const size=64,pixels=new Uint8ClampedArray(size*size*4);
+  for(let i=0;i<pixels.length;i+=4)pixels.set([66,102,71,255],i);
+  const trees=finish(pixels,160,size,14,column,y);
+  assert(trees.length>0);
+  return {pixels,trees};
+}
+const westForest=forestTile(x),eastForest=forestTile(0);
+assert.deepEqual(forestTile(-1),westForest);
+assert.deepEqual(forestTile(x+1),eastForest);
+assert.notDeepEqual(westForest.pixels,eastForest.pixels);
+assert.notDeepEqual(westForest.trees,eastForest.trees);
 const districts=geo.regions(x,y);
 assert.equal(districts.length,1);
 assert(geo.bundled(35,179.999));assert.equal(queries,1);
@@ -206,4 +222,44 @@ state={ready:9,errors:0,demError:true};cityHud({});
 assert.equal(controls['#cityRetry'].hidden,false);
 state.demError=false;cityHud({});
 assert(controls['#cityRetry'].hidden);
-console.log('OK — local coverage, antimeridian, coast, parcels, roofs,',shared,'shared lots,',vertices.length/24,'triangles');
+
+async function checkRegionalWater(){
+  const {cityWater}=Function('globalThis',source('water-data')+';return globalThis')({});
+  // Check an actual bank in every parent with an interior vertex. The worker
+  // must resolve the same point after changing parents and wrapping longitude.
+  for(const [key,encoded] of Object.entries(cityWater)){
+    const [i,j]=key.split('/').map(Number);
+    const polygons=geo.inlandContours(encoded);
+    if(!encoded){assert.equal(polygons.length,0);continue}
+    assert(polygons.length,key);
+    const point=polygons.flatMap(p=>p.rings[0]).find(([u,v])=>u>=0&&u<4096&&v>=0&&v<4096);
+    if(!point)continue;
+    const [u,v]=point,col=32*i+Math.floor(u/128),row=32*j+Math.floor(v/128);
+    const areas=regionalWater({key,encoded},col,row);
+    assert(areas.some(a=>a.rings[0].some(([x,y])=>x===u%128/128&&y===v%128/128)),key);
+    assert.deepEqual(regionalWater({key,encoded},col-16384,row),areas,key);
+  }
+  // Simulate a missing vector tile where the coarse mask is dry everywhere.
+  // The regional Dnipro still crosses the tile, with a small island near
+  // the south-east corner. A dense test district spans both banks.
+  const key='299/172',inland={key,encoded:cityWater[key]};
+  const districts=[{left:-1,right:2,top:-1,bottom:2,x:.5,y:.5,radius:2,
+    population:1000000,ring:[[-1,-1],[2,-1],[2,2],[-1,2]]}];
+  const job={x:9583,y:5524,z:14,span:metres(5524),districts,dry:new Uint8Array(169).fill(1)};
+  const bare=await compose(job),tile=await compose({...job,inland});
+  const water=tile.areas.filter(a=>a.kind==='water');
+  const wet=([u,v])=>water.some(({rings})=>inRing(rings[0],u,v)&&
+    !rings.slice(1).some(r=>inRing(r,u,v)));
+  assert(wet([.12,.95])&&!wet([.925,.95])&&wet([.99,.95]),'Dnipro island');
+  let samples=0;
+  for(let i=0;i<32;i++)for(let j=0;j<32;j++)samples+=wet([(i+.5)/32,(j+.5)/32]);
+  assert.equal(samples,365,'Dnipro channel coverage at 14/9583/5524');
+  for(const [kind,points] of [['buildings',b=>b.rings[0]],['roads',r=>r.path]]){
+    assert(bare[kind].some(o=>points(o).some(wet)),kind+' fixture must cross water');
+    assert(tile[kind].length>0&&tile[kind].length<bare[kind].length,kind);
+    assert(!tile[kind].some(o=>points(o).some(wet)),kind+' on the river');
+  }
+}
+checkRegionalWater().then(()=>{
+  console.log('OK — local coverage, antimeridian, coast, river islands, parcels, roofs,',shared,'shared lots,',vertices.length/24,'triangles');
+}).catch(error=>{console.error(error);process.exitCode=1});

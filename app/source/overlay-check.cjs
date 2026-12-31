@@ -3,7 +3,8 @@
 const fs=require('node:fs'),assert=require('node:assert/strict');
 const app=fs.readFileSync(__dirname+'/../app.js','utf8');
 const read=name=>app.match(new RegExp('function '+name+'\\([^]*?\\n\\}'))[0];
-assert.match(read('render'),/beginOverlay\(ctx,innerWidth,innerHeight\)/);
+assert.match(read('render'),/renderFrame\(ctx\)/);
+assert.match(read('renderFrame'),/beginOverlay\(ctx,innerWidth,innerHeight\)/);
 const {frame,fit}=Function(`
   const stars={},front={},ready=false,starfield=()=>{},resolution=()=>{};
   let innerWidth,innerHeight,devicePixelRatio,dpr,dirty;

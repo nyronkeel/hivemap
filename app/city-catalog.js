@@ -4,6 +4,22 @@
 const CityCatalog=(()=>{
   let bytes,view,rows,textStart,ringsStart,worker,request=0,reply;
   const cells=new Uint32Array(64801),decoder=new TextDecoder();
+  // CityGeo reuses projections within four z14 tiles of the lookup centre.
+  // Latitude spans at most as many degrees as longitude in Mercator.
+  const margin=4*360/16384,fringes=[];
+  function indexFringe(i,offset){
+    let k=ringsStart+offset;
+    const n=bytes[k++];
+    let dx=0,dy=0;
+    for(let j=0;j<n;j++,k+=4){
+      dx=Math.max(dx,Math.abs(view.getInt16(k,true)));
+      dy=Math.max(dy,Math.abs(view.getInt16(k+2,true)));
+    }
+    // At most .3 degrees on each axis plus the window fits inside
+    // the 65 km search disc even at the equator. Keep the others as
+    // bounds only, without expanding any rings or decoding names.
+    if(dx>3000||dy>3000)fringes.push({i,dx:dx/1e4+margin,dy:dy/1e4+margin});
+  }
   // The full index is only needed for a place search or a close approach.
   // An overview, a hive flight and a zoomed-out map use just city-packs.js.
   let loading,pending=true,version,aliases,extra,localized,refresh;
@@ -27,6 +43,7 @@ const CityCatalog=(()=>{
     for(let i=0;i<count;i++){
       const key=Math.floor(rows[i*5]/1e5+90)*360+Math.floor(rows[i*5+1]/1e5+180)%360;
       while(b<=key)cells[b++]=i;
+      if(rows[i*5+4])indexFringe(i,rows[i*5+4]);
     }
     cells.fill(count,b);
   }
@@ -104,6 +121,17 @@ const CityCatalog=(()=>{
           result.push([d,i]);
         }
       }
+    }
+    // Large measured regions can reach far beyond the centre lookup.
+    // Only the block generator needs them. Preserve ordinary proximity
+    // queries and the single copy already included inside the disc.
+    if(forBlocks)for(const area of fringes){
+      const i=area.i,v=rows[i*5]/1e5-lat;
+      if(Math.abs(v)>area.dy||rows[i*5+2]<minPop)continue;
+      const u=(rows[i*5+1]/1e5-lon+540)%360-180;
+      if(Math.abs(u)>area.dx)continue;
+      const x=u*cos,d=x*x+v*v;
+      if(d>radius*radius)result.push([d,i]);
     }
     return result.sort((a,b)=>a[0]-b[0]).slice(0,limit).map(a=>place(a[1]));
   }

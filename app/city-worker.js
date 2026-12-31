@@ -896,6 +896,10 @@ function cityWorker(){
   }
 
   function finish(pixels,span,size,z,x,y,cutouts,measured,wild){
+    // The local window can cross the date line in either direction.
+    // Seed from the physical tile, keeping the unwrapped frame for drawing.
+    const period=2**z;
+    x=(x%period+period)%period;
     // Use the *visible* opaque vegetation colours as the planting mask
     // before tinting the ground. Roads, sports fields, courtyards, roofs,
     // water and even the antialiased edges of those features stay clear.
@@ -920,7 +924,7 @@ function cityWorker(){
       let u=x*(size/step);
       let a=lattice(u,v)*(1-fy)+lattice(u,v+1)*fy;
       for(let p=0;p<size;p+=step){
-        u++;
+        if(++u===period*(size/step))u=0;
         const b=lattice(u,v)*(1-fy)+lattice(u,v+1)*fy;
         for(let i=0;i<step;i++)row[p+i]+=amp*(a+(b-a)*i/step);
         a=b;
@@ -1238,7 +1242,25 @@ function cityWorker(){
 
   // Merge providers by layer, never concatenate two copies of a road
   // network. The secondary tile is only fetched for incomplete coverage.
-  async function compose({z,x,y,bytes,span,districts,infill,dry,layers,canFill}){
+  // The regional atlas and the close-up fallback share the same surveyed
+  // channels. Keep only the last z9 parent per worker. Padded bounds cover
+  // the neighbouring parcels that can extend into the current z14 tile.
+  let inlandParent;
+  function regionalWater(inland,x,y){
+    if(!inland)return [];
+    if(inlandParent?.key!==inland.key){
+      try{inlandParent={key:inland.key,polygons:inlandContours(inland.encoded)}}
+      catch{return []}
+    }
+    const ox=(x&31)*128,oy=(y&31)*128,areas=[];
+    for(const p of inlandParent.polygons){
+      if(p.right<ox-24||p.bottom<oy-24||p.left>ox+152||p.top>oy+152)continue;
+      const rings=p.rings.map(ring=>ring.map(([u,v])=>[(u-ox)/128,(v-oy)/128]));
+      areas.push({kind:'water',rings});
+    }
+    return areas;
+  }
+  async function compose({z,x,y,bytes,span,districts,infill,dry,layers,canFill,inland}){
     const local=districts?null:decodeCity(await unpack(bytes),z,x,y);
     let remote;
     for(const layer of layers||[]){
@@ -1261,12 +1283,23 @@ function cityWorker(){
     if(canFill&&(!remote||(!roads||!buildings)&&
       (regions.length||roads||buildings||!remote.areas.length)))return;
     let data=local||remote,extra;
-    if(!data)return cityPlan(x,y,regions,dry);
+    if(!data){
+      const plan=cityPlan(x,y,regions,dry);
+      const areas=regionalWater(inland,x,y);
+      if(!areas.length)return plan;
+      // Reserve banks before accepting streets, entire buildings and walks.
+      // Explicit bridges and shorelines from finer surveys stay untouched.
+      markStillWater(areas,span);
+      return mergeSurvey({...plan,areas,roads:[],buildings:[]},plan,span);
+    }
     if(local&&remote){
       for(const key of ['roads','streets','rivers','labels'])if(!local[key].length)local[key]=remote[key];
       const ocean=local.areas.some(a=>a.kind==='ocean');
       for(const area of remote.areas)if(!ocean||area.kind!=='ocean')local.areas.push(area);
       extra=remote.buildings;
+    }
+    if(inland&&!local&&!data.rivers.length&&!data.areas.some(a=>a.kind==='water'||a.kind==='ocean')){
+      data.areas.push(...regionalWater(inland,x,y));
     }
     if(data.survey||remote&&regions.length&&(!roads||!buildings)){
       const coast=surveyCoast(data.areas);

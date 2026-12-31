@@ -1,5 +1,5 @@
 'use strict';
-// Run with Node. The two optional real-world checks use only the bundled
+// Run with Node, optionally --all. Real-world checks use only the bundled
 // OpenFreeMap tile snapshots, so an unavailable provider cannot break CI.
 const assert=require('node:assert/strict'),fs=require('node:fs'),zlib=require('node:zlib');
 const root=__dirname+'/../';
@@ -191,6 +191,51 @@ assert(route(palette.water));
 assert.equal(route(palette.still),undefined);
 for(const malformed of [tile.slice(0,-1),Uint8Array.of(26,3,10,4,0),Uint8Array.of(128),Uint8Array.of(3)]){
   assert.throws(()=>decode(malformed,14,0,0),/Invalid vector tile/);
+}
+// Cross the Dnipro, including the turn between the islands and the
+// second crossing to the east bank. Compare interpolated edge intercepts
+// rather than clipped endpoints in the overlapping vector gutters.
+function crossings(data,edge,axis){
+  const lanes=[];
+  for(const {bridge,path,kind} of data.roads)if(bridge){
+    for(let i=1;i<path.length;i++){
+      const a=path[i-1],b=path[i];
+      if((a[axis]<edge)===(b[axis]<edge))continue;
+      const t=(edge-a[axis])/(b[axis]-a[axis]);
+      const u=a[1-axis]+t*(b[1-axis]-a[1-axis]);
+      if(u>=0&&u<1)lanes.push({kind,u});
+    }
+  }
+  return lanes.sort((a,b)=>a.u-b.u);
+}
+const section=(x,y)=>decode(zlib.gunzipSync(fs.readFileSync(root+'terrain/city/14/'+x+'/'+y+'.pbf.gz')),14,x,y);
+const west=section(9582,5525),bend=section(9583,5525),north=section(9583,5524);
+const eastBank=section(9584,5524);
+for(const [a,b] of [[crossings(west,1,0),crossings(bend,0,0)],[crossings(bend,0,1),crossings(north,1,1)],
+  [crossings(north,1,0),crossings(eastBank,0,0)]]){
+  for(const kind of ['primary','transit','path'])assert(a.some(r=>r.kind===kind));
+  assert.deepEqual(a.map(r=>r.kind),b.map(r=>r.kind));
+  for(let i=0;i<a.length;i++)assert(Math.abs(a[i].u-b[i].u)<1/4096,'disconnected bridge');
+}
+if(process.argv.includes('--all')){
+  const index={};
+  Function('globalThis',fs.readFileSync(root+'city-packs.js','utf8'))(index);
+  let count=0,houses=0,roads=0;
+  for(const xyz of index.CITY_PACKS){
+    const [z,x,y]=xyz.split('/').map(Number);
+    if(z!==14)continue;
+    const data=section(x,y);
+    for(const b of data.buildings){
+      assert(Number.isFinite(b.height)&&b.height>b.minHeight&&b.minHeight>=0,xyz);
+      assert(b.rings[0].length>=3,xyz);
+    }
+    for(const road of data.roads){
+      assert(road.path.length>=2&&road.width>0,xyz);
+      for(const [u,v] of road.path)assert(Number.isFinite(u)&&Number.isFinite(v),xyz);
+    }
+    count++;houses+=data.buildings.length;roads+=data.roads.length;
+  }
+  console.log('Checked',count,'vector tiles,',houses,'building records,',roads,'road records');
 }
 let real=0;
 for(const xyz of ['14/9581/5524','12/2074/1409']){

@@ -39,33 +39,84 @@ function ridgesAt(x,y){
 }
 // Keep at most 1 MiB of temporary RGBA pixels per strip, including
 // the optional relief. Lower readback overhead and yield to input.
-async function heightChannel(img){
+async function heightStrips(img,consume){
   const w=img.width,h=img.height,rows=Math.max(1,Math.floor(262144/w));
-  const data=new Uint8Array(w*h),stripe=layer(w,rows,true);
+  const stripe=layer(w,rows,true);
   let slice=performance.now();
   try{
     for(let y=0;y<h;y+=rows){
       const n=Math.min(rows,h-y);
       stripe.clearRect(0,0,w,n);
       stripe.drawImage(img,0,y,w,n,0,0,w,n);
-      const rgba=stripe.getImageData(0,0,w,n).data;
-      for(let i=0;i<n*w;i++)data[y*w+i]=rgba[i*4];
+      consume(stripe.getImageData(0,0,w,n).data,y,n);
       if(y+n<h&&performance.now()-slice>6){
         await yieldToInput();slice=performance.now();
       }
     }
-    return data;
   }finally{stripe.canvas.width=1}
+}
+async function heightChannel(img){
+  const w=img.width,data=new Uint8Array(w*img.height);
+  await heightStrips(img,(rgba,y,n)=>{
+    for(let i=0;i<w*n;i++)data[y*w+i]=rgba[i*4];
+  });
+  return data;
+}
+// hills() uses the outer chart instead of the relief texture beyond
+// the second ring. Keep just its red, blue and alpha channels. Trim
+// transparent ends and leave a two-texel guard around the unused centre.
+async function outerHeights(img){
+  const size=img.width,mid=size>>1,hole=Math.max(0,size*.25*Math.sqrt(.653)-2);
+  const rows=new Array(size*2),offsets=new Int32Array(size*2);
+  await heightStrips(img,(rgba,y,n)=>{
+    for(let j=0;j<n;j++){
+      const dy=y+j+.5-size*.5,skip=Math.floor(Math.sqrt(Math.max(0,hole*hole-dy*dy)));
+      const start=j*size*4;
+      for(let side=0;side<2;side++){
+        let a=side?mid+skip:0,b=side?size:mid-skip;
+        while(a<b&&!rgba[start+a*4+3])a++;
+        while(b>a&&!rgba[start+b*4-1])b--;
+        if(a===b)continue;
+        const index=2*(y+j)+side,row=new Uint8Array(3*(b-a));
+        rows[index]=row;offsets[index]=a;
+        for(let i=start+a*4,k=0;k<row.length;i+=4){
+          row[k++]=rgba[i];row[k++]=rgba[i+2];row[k++]=rgba[i+3];
+        }
+      }
+    }
+  });
+  return {size,mid,rows,offsets};
+}
+function outerWeight({size,mid,rows,offsets},x,y){
+  const u=(.5+.25*x)*size-.5,v=(.5+.25*y)*size-.5;
+  const i=Math.floor(u),j=Math.floor(v),t=u-i,s=v-j;
+  let land=0,alpha=0;
+  // Filter the source channels before the nonlinear shoreline threshold.
+  for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){
+    const col=i+dx,index=2*(j+dy)+(col>=mid?1:0);
+    const row=rows[index],k=3*(col-offsets[index]);
+    if(!row||k<0||k>=row.length)continue;
+    const w=(dx?t:1-t)*(dy?s:1-s);
+    land+=w*(row[k]-.37*row[k+1]);alpha+=w*row[k+2];
+  }
+  return ease01((land/255-.04)/.27)*alpha/255;
 }
 function heightRadius(x,y,d){
   if(d<=.835||d*OUTER_RATIO>=1)return d;
   return Hive.chartRadius(x,y,d*OUTER_RATIO,true)/OUTER_RATIO;
 }
-async function readElevation(img,relief){
+async function readElevation(img,relief,overview){
   const n=relief.width,rim=await heightChannel(relief);
+  const outer=overview?await outerHeights(overview):null;
   function iceHeight(x,y,d){
-    const r=d*OUTER_RATIO,far=r>=1;
-    if(!o.outer||d<=1||far)return 0;
+    if(!o.outer||d<=1)return 0;
+    const r=d*OUTER_RATIO;
+    if(r>=1.82)return 0;
+    if(outer&&r*r>.653){
+      const land=outerWeight(outer,x*OUTER_RATIO,y*OUTER_RATIO);
+      return land?land*(.10+.28*ridgesAt(x,y)):0;
+    }
+    if(r>=1)return 0;
     const data=rim,ratio=OUTER_RATIO;
     const u=clamp(n*(.5+.5*x*ratio)-.5,0,n-1.001);
     const v=clamp(n*(.5+.5*y*ratio)-.5,0,n-1.001);
