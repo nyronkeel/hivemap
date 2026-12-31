@@ -260,11 +260,13 @@ function testTerrainCeilings(){
     const radii=[1000,3000,8000];
     if(lat===40||lat===46)radii.push(48000);
     for(const [band,radius] of radii.entries()){
-      // Both a rising street ray and a descending high-altitude ray
-      // rely on the same cached bound along the outermost circle.
-      for(const height of band===3?[14,22000,45000]:[14]){
-        view.flight.alt=height/metres;
-        checkCircle(band,radius);
+      checkCircle(band,radius);
+      if(band===3){
+        // A ray descending to sea level over 48 km of slant range
+        // traverses a smaller disc. Check off-axis peaks along it too.
+        for(const drop of [22000,45000]){
+          checkCircle(band,Math.sqrt(radius*radius-drop*drop));
+        }
       }
     }
     function checkCircle(band,radius){

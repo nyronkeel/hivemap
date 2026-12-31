@@ -51,7 +51,8 @@ async function measure({from,to,count}){
     draw(view,...args);
     if(!busy)return;
     if(!view.flight||!Number.isFinite(view.flight.alt))throw Error('Missing camera altitude');
-    if(Math.abs(view.flight.alt*2e7-altitude)>.1)return;
+    // Keep every submitted frame, including a change of DEM under the
+    // camera. Outside warm-up an off-target frame invalidates the run.
     buffer.push({start,poseMs,ms:performance.now()-start,h:view.flight.alt*2e7,
       width:gl.drawingBufferWidth,height:gl.drawingBufferHeight});
     frame++;
