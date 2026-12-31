@@ -380,25 +380,12 @@ function urbanGroup(f){
 // where adjoining tiles repeat the same strip along a river.
 function waterPath(key,encoded){
   const [tileX,tileY]=key.split('/').map(Number);
-  const bytes=atob(encoded),path=new Path2D();
-  let i=0,left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
-  function read(){
-    let n=0;
-    for(let shift=0;shift<=28&&i<bytes.length;shift+=7){
-      const b=bytes.charCodeAt(i++);
-      n|=(b&127)<<shift;
-      if(b<128)return n>>>0;
-    }
-    throw Error('Invalid water data');
-  }
-  function delta(){const n=read();return (n>>>1)^-(n&1)}
-  while(i<bytes.length){
-    const count=read();
-    if(count<3||count>(bytes.length-i)/2)throw Error('Invalid shoreline');
-    let u=tileX*4096,v=tileY*4096;
-    for(let j=0;j<count;j++){
-      u+=delta();v+=delta();
-      const [x,y]=Carto.xy(...CityGeo.geo(u/128,v/128));
+  const path=new Path2D();
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+  for(const {rings} of CityGeo.inlandContours(encoded))for(const ring of rings){
+    for(let j=0;j<ring.length;j++){
+      const [u,v]=ring[j];
+      const [x,y]=Carto.xy(...CityGeo.geo(tileX*32+u/128,tileY*32+v/128));
       if(!j)path.moveTo(x,y);else path.lineTo(x,y);
       left=Math.min(x,left);right=Math.max(x,right);
       top=Math.min(y,top);bottom=Math.max(y,bottom);
@@ -416,16 +403,18 @@ const urbanCoverage=(()=>{
   // The destination is known before the city catalogue or the fine
   // mosaics arrive. Only a flight near a bundled city needs the file.
   function prefetch(x,y,margin=0){
-    if(globalThis.cityWater||request)return;
+    if(globalThis.cityWater)return;
     if(!CityGeo.samples?.some(([,,lat,lon])=>{
       const [a,b]=Carto.xy(lat,lon);
       return Math.hypot(x-a,y-b)<margin+180/MODEL_RADIUS_KM;
     }))return;
+    if(request)return request;
     attempts++;
     request=atlasScript('water-data.js').then(()=>{dirty=true}).catch(error=>{
       if(attempts<2)setTimeout(()=>{request=null;last=null;dirty=true},1500);
       else console.warn('Regional water unavailable',error);
     });
+    return request;
   }
   function prepareWater(group){
     data=globalThis.cityWater;

@@ -59,12 +59,13 @@ Function('Carto','assert','Starlight','StarCatalog','Hive',
   for(let i=0;i<20;i++)frame();
   assert(Math.abs(frame().height-32)<1e-6);
 `)(Carto,assert,{points:[]},{lines:[]},require('../hive.js'));
-for(const [,,lat,lon] of geo.samples){
+for(const [name,,lat,lon] of geo.samples){
   assert(geo.bundled(lat,lon));
   const [x,y]=geo.tile(lat,lon).map(Math.floor);
-  for(const delta of [1.99,2.01]){
+  const edge=name==='kyiv'?4:2;
+  for(const delta of new Set([1.99,2.01,edge-.01,edge+.01])){
     const eye=Carto.xy(...geo.geo(x+delta,y+.5));
-    assert.equal(geo.bundled(...geo.fromDisk(...eye)),delta<2,'crossing a bundled street edge');
+    assert.equal(geo.bundled(...geo.fromDisk(...eye)),delta<edge,'crossing a bundled street edge');
   }
 }
 for(const [lat,lon] of [[51.051639,13.739433],[48.137142,11.575653],[43.763209,11.264082],

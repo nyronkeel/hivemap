@@ -1,5 +1,38 @@
 'use strict';
 const citiesText=typeof tr==="function"?tr:String;
+// Regional Shortbread rings in 1/128 of a z14 tile. Use the same signed
+// deltas on the overview and in the worker. A positive exterior can be
+// followed by any number of negative island rings.
+function inlandContours(encoded){
+  const bytes=atob(encoded),polygons=[];
+  let i=0;
+  function read(){
+    let n=0;
+    for(let shift=0;shift<=28&&i<bytes.length;shift+=7){
+      const b=bytes.charCodeAt(i++);
+      n|=(b&127)<<shift;
+      if(b<128)return n>>>0;
+    }
+    throw Error('Invalid water data');
+  }
+  function delta(){const n=read();return (n>>>1)^-(n&1)}
+  while(i<bytes.length){
+    const count=read(),ring=[];
+    if(count<3||count>(bytes.length-i)/2)throw Error('Invalid shoreline');
+    let u=0,v=0,area=0,left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+    for(let j=0;j<count;j++){
+      const x=u+delta(),y=v+delta();
+      area+=u*y-x*v;
+      u=x;v=y;ring.push([x,y]);
+      left=Math.min(left,x);right=Math.max(right,x);
+      top=Math.min(top,y);bottom=Math.max(bottom,y);
+    }
+    area+=u*ring[0][1]-ring[0][0]*v;
+    if(area>0)polygons.push({rings:[ring],left,right,top,bottom});
+    else if(area<0&&polygons.length)polygons.at(-1).rings.push(ring);
+  }
+  return polygons;
+}
 // Web Mercator is only the address of a data tile. Use the actual derivative
 // of the polar projection at the target, in double precision, for rendering.
 const CityGeo=(()=>{
@@ -17,9 +50,12 @@ const CityGeo=(()=>{
     return [lat,Carto.inverse(lat,Math.atan2(x,y)/d)];
   };
   const seeds=new Set(),extensions=new Set();
-  for(const [,,lat,lon] of samples){
+  for(const [name,,lat,lon] of samples){
     const [u,v]=tile(lat,lon).map(Math.floor);
-    for(let i=u-1;i<=u+1;i++)for(let j=v-1;j<=v+1;j++){
+    // Include both Dnipro crossings and the east bank approach. These
+    // are complete vector snapshots, including the roads and waterways.
+    const east=name==='kyiv'?u+3:u+1;
+    for(let i=u-1;i<=east;i++)for(let j=v-1;j<=v+1;j++){
       seeds.add('14/'+i+'/'+j);seeds.add('12/'+(i>>2)+'/'+(j>>2));
     }
   }
@@ -151,7 +187,7 @@ const CityGeo=(()=>{
       out[16+i]=k*(both[i]-right[i]-down[i]);
     }
   }
-  return {tile,geo,fromDisk,frame,blockFrame,seeds,extensions,samples,bundled,available,outline,regions};
+  return {tile,geo,fromDisk,frame,blockFrame,seeds,extensions,samples,bundled,available,outline,regions,inlandContours};
 })();
 
 // Transparent pixels and the all-zero Terrarium code (-32768 m) are
@@ -284,6 +320,7 @@ function cityStream(accept,discard,heights,detail,hidden){
     return id;
   }
   let closeRequest,workerTimeout,cacheBytes=0,stitchPending,partialAt;
+  let waterRequest,waterPack,lastPatch;
   const cooldown=new Map();
   let template,discover,refreshAt=0;
   function forget(key){
@@ -435,7 +472,7 @@ function cityStream(accept,discard,heights,detail,hidden){
     return data;
   }
   function startWorker(){
-    const src=[decodeCity,cityMesh,cityWorker].map(fn=>fn.toString()).join('\n')+'\ncityWorker();';
+    const src=[decodeCity,cityMesh,inlandContours,cityWorker].map(fn=>fn.toString()).join('\n')+'\ncityWorker();';
     const url=URL.createObjectURL(new Blob([src],{type:'text/javascript'}));
     try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
   }
@@ -452,6 +489,7 @@ function cityStream(accept,discard,heights,detail,hidden){
   }
   function reset(){
     grid='';queue.length=pendingHeights.length=0;closeRequest=null;
+    waterRequest=waterPack=lastPatch=undefined;
     stitchPending=partialAt=undefined;
     discover?.ctrl.abort();discover=null;
     for(const entry of tiles.values()){entry.ctrl?.abort();discard(entry)}
@@ -459,8 +497,18 @@ function cityStream(accept,discard,heights,detail,hidden){
     releaseWorker();tiles.clear();dem.clear();demReady=false;
     cache.clear();cacheBytes=0;
   }
+  function regionalWater(t){
+    if(!t.districts||t.counts?.water)return;
+    const key=((t.x&16383)>>5)+'/'+(t.y>>5);
+    const encoded=globalThis.cityWater?.[key];
+    if(encoded)return {key,encoded};
+  }
   function decode(t,close){
     const id=++serial;
+    const replacing=!close&&t.decoded;
+    // A buffered tile may have waited behind another worker job while
+    // the regional script was loading. Use it on the very first decode.
+    if(!close&&!t.inland)t.inland=regionalWater(t);
     active=t;
     const finish=data=>{
       if(id!==serial||active!==t)return;
@@ -475,14 +523,21 @@ function cityStream(accept,discard,heights,detail,hidden){
         }else if(!data||data.error){
           forget(t.key);
           t.issue='decode';
-          if(!close)t.error=true;
-        }else if(close)detail(close,data);
-        else{
-          // Decode once, even if the height request is slower. A repeated
-          // neighbour profile closes a seam but cannot support this tile.
+          if(!close&&!replacing)t.error=true;
+        }else if(close){
+          lastPatch=close;
+          detail(close,data);
+        }else{
+          // Keep the resident geometry until its replacement succeeds.
+          // Clear all GPU objects and road pages, not its slot or DEM.
+          if(replacing){
+            discard(t);
+            t.blocks=t.trees=t.bridges=null;
+            if(lastPatch?.t===t&&!closeRequest)closeRequest=lastPatch;
+          }
           accept(t,data);t.decoded=true;
           t.streets=data.streets;t.labels=data.labels;t.counts=data.counts;t.paths=data.paths;
-          if(t.grounded)t.born=performance.now();
+          if(t.grounded&&!replacing)t.born=performance.now();
         }
         dirty=true;
       }
@@ -521,15 +576,16 @@ function cityStream(accept,discard,heights,detail,hidden){
       // A late coastline, a newly merged provider or a refreshed tile
       // invalidates the prepared street geometry even at the same XYZ.
       const source=close?[t.key,revision(t.districts||t.buffer),revision(t.infill),
-        revision(t.dry),...(t.layers||[]).map(revision)].join(':'):undefined;
+        revision(t.dry),revision(t.inland),...(t.layers||[]).map(revision)].join(':'):undefined;
       worker.postMessage({id,source,bytes:buffer,z:14,x,y,focus,size:anchor.size,span,southSpan:t.southSpan,
         layers:t.layers,canFill:t.canFill&&!close,census:close?undefined:t.census,
-        districts:t.districts,infill:t.infill,dry:t.dry,patch:!!close,width:close?.width,bands:close?.bands,refine},[buffer]);
+        districts:t.districts,infill:t.infill,dry:t.dry,inland:t.inland,patch:!!close,width:close?.width,bands:close?.bands,refine},[buffer]);
     }catch{finish()}
     finally{t.buffer=null}
   }
   function pump(){
     if(!grid)return;
+    waterPack=globalThis.cityWater;
     clearTimeout(workerTimeout);
     if(!active){
       if(closeRequest?.t.buffer){
@@ -537,6 +593,17 @@ function cityStream(accept,discard,heights,detail,hidden){
       }else{
         const i=queue.findIndex(t=>t.buffer);
         if(i!==-1)decode(queue.splice(i,1)[0],null);
+        // A late supplement uses only the current nine slots and their
+        // existing provider snapshots. Leave measured hydrography alone.
+        else if(waterPack&&!closeRequest)for(const t of tiles.values()){
+          if(!t.decoded||t.inland||t.ctrl||t.error)continue;
+          const inland=regionalWater(t);
+          if(!inland)continue;
+          t.inland=inland;
+          t.buffer=new ArrayBuffer(0);
+          decode(t,null);
+          break;
+        }
       }
     }
     let busy=0,ahead=0;
@@ -823,7 +890,19 @@ function cityStream(accept,discard,heights,detail,hidden){
           if(!current())return;
           signal.throwIfAborted();
         }
-        if(!data)t.districts??=CityGeo.regions(t.x,t.y);
+        let water;
+        if(!data){
+          t.districts??=CityGeo.regions(t.x,t.y);
+          if(!t.decoded&&!t.inland&&typeof urbanCoverage!=='undefined'){
+            // A direct street link can skip the overview. Start its local
+            // supplement in parallel, never delay a measured response.
+            water=urbanCoverage.prefetch(...Carto.xy(...CityGeo.geo(t.x+.5,t.y+.5)));
+            if(water&&water!==waterRequest){
+              waterRequest=water;
+              water.then(()=>{if(waterRequest===water&&globalThis.cityWater)pump()},()=>{});
+            }
+          }
+        }
         // Same local supplement in online, file:// and standalone builds.
         // Do not fetch it for a street refinement or another district.
         if(t.key==='14/4824/6159'&&!t.decoded&&t.census===undefined){
@@ -849,6 +928,17 @@ function cityStream(accept,discard,heights,detail,hidden){
         }
         if(anchor.online&&(!data||CityGeo.extensions.has(t.key)))await vectors(t,signal);
         if(!current())return;
+        if(water&&!t.layers?.length){
+          // A stalled optional script must not hold a stream slot.
+          await new Promise(resolve=>{
+            const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve()};
+            const timer=setTimeout(finish,750);
+            signal.addEventListener('abort',finish,{once:true});
+            water.then(finish,finish);
+          });
+          if(!current())return;
+          signal.throwIfAborted();
+        }
         t.buffer=data||new ArrayBuffer(0);
       }else{
         if(!data){
@@ -921,6 +1011,8 @@ function cityStream(accept,discard,heights,detail,hidden){
     anchor=f;
     const key=[f.left,f.top].join(':');
     if(grid===key){
+      // The overview can also finish a retry after our prefetch failed.
+      if(waterPack!==globalThis.cityWater)pump();
       if(queue.length>1&&f.lens)prioritize(f);
       // Spread an invisible approach over the existing camera frames.
       // Finish synchronously if the lens reaches it sooner than expected.
@@ -945,6 +1037,7 @@ function cityStream(accept,discard,heights,detail,hidden){
     for(const [k,t] of tiles){
       if(t.x<f.left||t.y<f.top||t.x>=f.left+3||t.y>=f.top+3){
         if(t===active)releaseWorker();
+        if(lastPatch?.t===t)lastPatch=undefined;
         t.ctrl?.abort();discard(t);tiles.delete(k);
       }else slots.delete(t.slot);
     }

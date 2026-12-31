@@ -1516,7 +1516,7 @@ async function loadScene(id,recover){
   renderer=initial;
   gpu=!!renderer;
   if(gpu){
-    const sample=await readElevation(images.elevation,images.realms).catch(error=>{cancelCity();throw error});
+    const sample=await readElevation(images.elevation,images.realms,images.overview).catch(error=>{cancelCity();throw error});
     if(id===startupId){heightAt=sample;dem=elevationPatch(renderer,()=>dirty=true)}
     if(early){
       // The centre mesh can finish just behind the base texture uploads.

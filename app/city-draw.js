@@ -17,6 +17,22 @@ function districtCoast(t){
   return t.dry?-1:-2;
 }
 
+// The overview and standing meshes use the same material bands.
+const roofPaletteGLSL=`
+  vec3 roofFinish(float r){
+    vec3 base=r<.32?vec3(.265,.302,.341):r<.49?vec3(.434,.496,.478):
+              r<.70?vec3(.552,.378,.283):vec3(.694,.323,.196);
+    return base*(.84+.32*fract(r*13.));
+  }
+  float slabFinish(float surface,float variant){
+    return surface>=2.?floor(surface):variant<.48?2.:variant<.81?3.:4.;
+  }
+  vec3 slabColor(float surface,float finish){
+    vec3 base=finish==4.?vec3(.393,.459,.494):finish==3.?vec3(.595,.573,.518):vec3(.346,.363,.369);
+    return base*(.76+.47*fract(surface*3.1));
+  }
+`;
+
 // The district meshes share the map renderer. Array texture targets keep the
 // terrain samplers bound and allocate storage only on approach.
 function cityProgram(gl,batch){
@@ -67,6 +83,7 @@ function cityProgram(gl,batch){
   layout(location=1) in vec4 extra;
   ${districtHeightGLSL}
   uniform vec4 lens,basis,eye,swell;
+  uniform float canopyLOD;
   ${visibility}
   uniform vec2 tileSpan;
   uniform mat2 frame;
@@ -82,7 +99,7 @@ function cityProgram(gl,batch){
     vec2 terrainUV=uv;
     vec2 right=basis.xy,along=vec2(-right.y,right.x);
     vec2 offset=vec2(0.);
-    float h=0.;
+    float h=0.,treeGround=0.;
     meta=vec4(0.);coord=vec4(0.);column=0.;
     // Keep material seed and height bit-identical across the whole wall.
     // Perspective interpolation of the seed perturbs the window hash.
@@ -137,6 +154,7 @@ function cityProgram(gl,batch){
         gl_Position=vec4(2.,2.,2.,1.);return;
       }
       facadeData=vec4(min(5.,species),pos.w,alpha,0.);
+      treeGround=elevation(uv+chunk.xy);
       {
         // The last LOD keeps a raised centre above two fixed profiles.
         // Never rotate the transects or change their height with the lens.
@@ -145,7 +163,15 @@ function cityProgram(gl,batch){
         vec2 axis=vec2(cos(a),sin(a));
         vec2 side=vec2(-axis.y,axis.x);
         vec2 p=extra.xy-.5;
-        float level=slice==2?(gl_VertexID==12?.99:.65):extra.y;
+        // Contract the two upright slices into the crown as they fade.
+        // Otherwise even a nearly transparent slice can occlude its cap.
+        // Use the clearance at this root so a hillside stays in detail.
+        float level=gl_VertexID==12?.99:.65;
+        if(slice!=2){
+          float blend=canopyLOD*smoothstep(400.,700.,eye.z-treeGround*eye.w);
+          level=mix(extra.y,.65,blend);
+          facadeData.z*=1.-blend;
+        }
         offset=tall*(axis*p.x+(slice==2?side*p.y:vec2(0.))+vec2(.73,.41)*(sway*level*level));
         h=tall*(level-.015);
         meta.xyz=slice==2?vec3(0.,0.,1.):vec3(side,0.);
@@ -157,7 +183,7 @@ function cityProgram(gl,batch){
     vec2 st=uv+chunk.xy;
     vec2 delta=frame*(st-eye.xy)+offset;
     // The camera height above the DEM is constant across the whole pass.
-    float ground=kind==3?extra.z:elevation(terrainUV+chunk.xy);
+    float ground=kind==3?extra.z:kind==2?treeGround:elevation(terrainUV+chunk.xy);
     if(kind==1&&pos.z==0.&&eye.w>0.){
       // A straight footing between two high corners can bridge the low
       // diagonal of a terrain cell. Extend only ground-floor walls down
@@ -258,11 +284,7 @@ function cityProgram(gl,batch){
   }
   #else
   ${sunlight}
-  vec3 roofFinish(float r){
-    vec3 base=r<.32?vec3(.265,.302,.341):r<.49?vec3(.434,.496,.478):
-              r<.70?vec3(.552,.378,.283):vec3(.694,.323,.196);
-    return base*(.84+.32*fract(r*13.));
-  }
+  ${roofPaletteGLSL}
   // Metres per pixel along each roof axis. A diagonal seam should not
   // disappear simply because the camera turned through 45 degrees.
   vec2 roofPixel(vec2 uv){
@@ -327,10 +349,9 @@ function cityProgram(gl,batch){
       // Flat finishes follow the footprint's long axis. Use the surveyed
       // material when available and deterministic variation elsewhere.
       float variant=fract(surface*17.73);
-      float finish=surface>=2.?floor(surface):variant<.48?2.:variant<.81?3.:4.;
+      float finish=slabFinish(surface,variant);
       bool gravel=finish==3.,metal=finish==4.;
-      vec3 roof=metal?vec3(.393,.459,.494):gravel?vec3(.595,.573,.518):vec3(.346,.363,.369);
-      roof*=.76+.47*fract(surface*3.1);
+      vec3 roof=slabColor(surface,finish);
       vec2 fw=roofPixel(uv);
       float pixel=max(fw.x,fw.y);
       // Coping catches the sky above a dark, sheltered inner seam. Fade
@@ -1786,7 +1807,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       u=uniforms(p,[...common,'paint','spectrum','street','inset','roadAtlas','roadNear','roadFar','aggregate','banks','coast','shadowMap','occlusion',
         'foundations','shelter','crowns','insetScale','waterOrigin','waterBend','waterPhase','waterTap','tracks[0]','curvature']);
       meshProgram=pair.mesh;
-      meshU=uniforms(meshProgram,[...common,'kind','foliage']);
+      meshU=uniforms(meshProgram,[...common,'kind','foliage','canopyLOD']);
       standProgram=pair.stand;
       standU=uniforms(standProgram,['lens','basis','frame','eye','light','weather','solar','swell','tile','foliage']);
       program=p;dirty=true;
@@ -2529,6 +2550,16 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // Walls sink 1.6 m into the ground. Buffered roofs are clipped to tile
     // UVs in the fragment shader, and shadows already have a separate pass.
     const floor=lowest*level-eyeHeight-2,groundTop=highest*level-eyeHeight;
+    // Keep silhouettes at grazing angles. Once even the highest DEM post
+    // clears the transition, the twelve leading indices have zero coverage.
+    const canopyLOD=ease01((altitude-500)/400)*ease01((vs-.30)/.27);
+    const capsOnly=canopyLOD===1&&groundTop<=-701;
+    function renderProfiles(g){
+      if(!capsOnly)return renderMapMesh(gl,g,material);
+      g.setDrawRange(12,12);
+      renderMapMesh(gl,g,material);
+      g.setDrawRange(0,g.index.count);
+    }
     // Lens planes in tile coordinates. Test the support corner of each
     // box, including the full relief and crown radius, against each
     // plane. Behind-camera boxes already fail the two side planes.
@@ -2594,13 +2625,19 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const forest=treeSlots&&volume&&altitude<230?foliageCache.get(gl):null;
     const models=forest?.models;
     const reach3D=models?230:0;
+    // The inverse frame encloses the 3D selection even with shear. Reuse
+    // this bound for opaque tiles and entire zones beyond the mesh range.
+    const det=models?Math.abs(m[0]*m[3]-m[1]*m[2]):0;
+    const bounded=det>1&&Number.isFinite(det);
+    const radius=bounded?Math.sqrt(reach3D**2-altitude**2)/det:0;
+    const rx=radius*Math.hypot(m[3],m[2])+1e-6,ry=radius*Math.hypot(m[1],m[0])+1e-6;
     function drawTrees(t,g,fade,opacity,early=false){
       const high=altitude*altitude;
       // Leave small static batches and the loading fallback alone.
-      if(!models&&(altitude<230||!t.trees.groves))return renderMapMesh(gl,g,material);
+      if(!models&&(altitude<230||!t.trees.groves))return renderProfiles(g);
       if(!early&&(opaqueSlots&(1<<t.slot))){
         const far=t.trees.profiles;
-        if(far.instanceCount)renderMapMesh(gl,far,material);
+        if(far.instanceCount)renderProfiles(far);
         return;
       }
       // Compact only the colour pass. Keep every original root in the
@@ -2616,7 +2653,9 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       }
       const {zones,profiles}=source,attr=profiles.attributes.pos,far=attr.array;
       const stand=materials.get(standProgram),blending=stand.blending;
-      let n=0;
+      const previous=profiles.generation||0;
+      profiles.generation=previous+1;
+      let n=0,first=far.length,last=0;
       const u=t.x-left-ox,v=t.y-top-oy;
       let drawing=false;
       for(const b of zones){
@@ -2624,11 +2663,18 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(!inLens(u,v,b.x0,b.y0,b.x1,b.y1,b.h,margin))continue;
         if(outsideFocus(t,b.x0,b.y0,b.x1,b.y1,models?undefined:opacity*fade))continue;
         const {roots}=b;
-        // Above model range keep the original root order, including across
-        // gaps in the middle of a tile. Interior zones need no CPU DEM work.
-        if(!models&&leftPlane.covers(u,v,b,margin)&&rightPlane.covers(u,v,b,margin)&&
+        const near=models&&(!bounded||u+b.x1>=-rx&&u+b.x0<=rx&&v+b.y1>=-ry&&v+b.y0<=ry);
+        // A complete, immutable run needs neither CPU heights nor another
+        // copy if the preceding compaction placed it at the same offset.
+        if(!near&&leftPlane.covers(u,v,b,margin)&&rightPlane.covers(u,v,b,margin)&&
            bottomPlane.covers(u,v,b,margin)&&topPlane.covers(u,v,b,margin)){
-          far.set(roots,n);n+=roots.length;
+          if(b.generation!==previous||b.offset!==n){
+            far.set(roots,n);
+            first=Math.min(first,n);last=n+roots.length;
+            b.offset=n;
+          }
+          b.generation=profiles.generation;
+          n+=roots.length;
           continue;
         }
         // Rotation and zoom alter the frustum, never the triangle under
@@ -2651,10 +2697,17 @@ function createDistricts(gl,main,sharedFleet,updateSea){
              !bottomPlane.plant(x,y,root,crown,pad)||!topPlane.plant(x,y,root,crown,pad))continue;
           // Classify once in double precision so rounding cannot drop
           // a tree in the transition between solid and distant geometry.
-          const dx=m[0]*x+m[2]*y,dy=m[1]*x+m[3]*y;
-          const d2=dx*dx+dy*dy+high;
-          if(!models||d2>=(reach3D*(.84+.16*seed))**2){
-            far[n++]=roots[i];far[n++]=roots[i+1];far[n++]=h;far[n++]=seed;
+          let d2;
+          if(near){
+            const dx=m[0]*x+m[2]*y,dy=m[1]*x+m[3]*y;
+            d2=dx*dx+dy*dy+high;
+          }
+          if(!near||d2>=(reach3D*(.84+.16*seed))**2){
+            if(far[n]!==roots[i]||far[n+1]!==roots[i+1]||far[n+2]!==h||far[n+3]!==seed){
+              far[n]=roots[i];far[n+1]=roots[i+1];far[n+2]=h;far[n+3]=seed;
+              first=Math.min(first,n);last=n+4;
+            }
+            n+=4;
             continue;
           }
           const alpha=early?1:opacity*tileFade(t,fade,roots[i],roots[i+1]);
@@ -2682,14 +2735,21 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         gl.activeTexture(gl.TEXTURE12);
         gl.bindTexture(gl.TEXTURE_2D,forest.texture);
       }
-      if(!models&&n===source.instanceCount*4)return renderMapMesh(gl,source,material);
-      profiles.instanceCount=n/4;
-      if(n){
-        attr.clearUpdateRanges();
-        attr.addUpdateRange(0,n);
+      if(last){
+        // A frame using the full static buffer leaves a dynamic update
+        // pending. Carry that range until Three actually submits the mesh.
+        const pending=attr.updateRanges[0];
+        if(pending){
+          last=Math.max(last,pending.start+pending.count);
+          first=Math.min(first,pending.start);
+          attr.clearUpdateRanges();
+        }
+        attr.addUpdateRange(first,last-first);
         attr.needsUpdate=true;
-        if(!early)renderMapMesh(gl,profiles,material);
       }
+      if(!models&&n===source.instanceCount*4)return renderProfiles(source);
+      profiles.instanceCount=n/4;
+      if(n&&!early)renderProfiles(profiles);
     }
     // Outside the outer edge of tileAlpha the entire primitive is
     // discarded. Use the nearest point of each box and leave a guard
@@ -2752,12 +2812,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     gl.clear(gl.DEPTH_BUFFER_BIT);
     if(insertCanopy&&!shared)gl.useProgram(program);
     if(deferSky&&(!insertCanopy||shared)){
-      // Bound the 3D roots with the row lengths of the inverse of the
-      // same metric transform as drawTrees. Include shear and round out.
-      const det=Math.abs(m[0]*m[3]-m[1]*m[2]);
-      if(models&&det>1&&Number.isFinite(det)){
-        const radius=Math.sqrt(reach3D**2-altitude**2)/det;
-        const rx=radius*Math.hypot(m[3],m[2])+1e-6,ry=radius*Math.hypot(m[1],m[0])+1e-6;
+      if(bounded){
         for(const [t,fade] of list){
           if(!t.trees||!(treeSlots&(1<<t.slot))||fade!==1||amount*volume*t.treeFade!==1)continue;
           const b=t.trees.treeBounds,u=ox-(t.x-left),v=oy-(t.y-top);
@@ -2832,6 +2887,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
           gl.uniform3f(loc.focus,x-left,y-top,range2);
         }
         gl.uniform1i(loc.kind,kind);
+        if(kind===2)gl.uniform1f(loc.canopyLOD,canopyLOD);
       }
       for(const [t,fade] of list){
         if(kind===2&&(!t.trees||!(treeSlots & (1<<t.slot))))continue;
@@ -2842,7 +2898,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         if(kind!==2)gl.uniform2f(loc.tileSpan,t.span,t.southSpan);
         if(kind===0){
           const stand=treeSlots&(1<<t.slot)?volume*t.treeFade:0;
-          gl.uniform1f(u.crowns,o.woods&&t.crowns?1-stand:0);
+          // Fill gaps under raised caps with the registered crown mask.
+          gl.uniform1f(u.crowns,o.woods&&t.crowns?1-stand*(1-.38*canopyLOD):0);
           gl.uniform1f(u.coast,districtCoast(t));
           const page=pages.get(t);
           if(page){

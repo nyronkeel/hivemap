@@ -14,11 +14,10 @@ const solarGLSL=`
     return vec2(uv.x,clamp(uv.y,0.,1.));
   }
 
-  vec3 flightSun(vec2 xy) {
+  vec3 flightSun(vec2 xy, vec2 uv) {
     vec3 outside=normalize(vec3(-.65,-.45,.61));
     float edge=smoothstep(.969*.969,1.08*1.08,dot(xy,xy));
     if(edge>=1.)return outside;
-    vec2 uv = flightUV(xy);
     float lat = PI*(.5-uv.y);
     vec2 radial = dot(xy,xy)>1.e-16?normalize(xy):vec2(0.,1.);
     vec2 meridian=lightMeridian(radial,uv);
@@ -31,6 +30,9 @@ const solarGLSL=`
     // Keep an unambiguous direction when the two lights face one another.
     vec3 bend=max(0.,-dot(localLight,outside)-.8)*vec3(.45,-.65,0.);
     return normalize(mix(localLight,outside,edge)+bend*4.*edge*(1.-edge));
+  }
+  vec3 flightSun(vec2 xy){
+    return flightSun(xy,dot(xy,xy)<1.08*1.08?flightUV(xy):vec2(0.));
   }
 
 `;
@@ -72,7 +74,7 @@ const skyVolumeGLSL = `
     vec2 flow;
     float mask;
   };
-  FlightCloud flightCloudAt(vec2 xy, float age, float blend) {
+  FlightCloud flightCloudAt(vec2 xy, vec2 uv, float age, float blend) {
     float r2=dot(xy,xy);
     float edge=smoothstep(.94*.94,1.,r2);
     FlightCloud outside=FlightCloud(vec3(.25,.47,.28),vec2(.0000012,-.0000005),0.);
@@ -85,7 +87,7 @@ const skyVolumeGLSL = `
       }
       if(edge>=1.)return outside;
     }
-    vec2 uv = flightUV(xy), g = forecastUV(uv);
+    vec2 g = forecastUV(uv);
     vec4 levels = textureLod(profileMap,g,0.);
     vec2 wind = textureLod(windMap,g,0.).rg*255.-128.;
     // At a pole all longitudes share a single value and wind has no
@@ -149,24 +151,32 @@ const skyVolumeGLSL = `
       float offset = max(0.,bottom+.27*span-endPoint.z);
       vec2 caster = endPoint.xy+slope*offset;
       if(sunlit > .001 && dot(caster,caster) < radius2) {
-        FlightCloud shadow = flightCloudAt(caster,age,blend);
-        if(shadow.mask>.002){
+        vec2 uv=dot(caster,caster)<1.?flightUV(caster):vec2(0.);
+        FlightCloud shadow = flightCloudAt(caster,uv,age,blend);
+        // A sheet may still cast a shadow below clearBankCover. At .03,
+        // wet <= .150 and .26*front.y + .34*warp.z <= .404, so neither
+        // the sheet (.58) nor tower growth (.22 wet) can be active.
+        if(shadow.mask>.03){
           vec2 pos=cloudXY(caster-shadow.flow*age),shift=cloudXY(shadow.flow*2400.);
           vec4 field=bankWarp(pos,bankSheet(shift),blend);
           vec3 warp=field.xyz;
           float closed=smoothstep(.84,1.,shadow.mask);
           vec3 structure=bankStructure(shadow.mask,closed,cloudFront(pos,shift,blend),warp);
-          // Correct the first estimate of the caster along the sun ray
-          // using the same moving base and depth as the flight volume.
           vec2 levels=bankLevels(field,span);
           float floorZ=bottom+levels.x*span;
-          float centre=floorZ+mix(.30*levels.y,.115,.72*structure.z)*span;
-          pos+=cloudXY(slope*(max(0.,centre-endPoint.z)-offset));
-          vec3 q=vec3(bankFootprint(pos,warp,shift,blend),.5/64.);
-          float mass=bankSample(vec3(pos,0.),q,warp,shift,blend,regional).r;
           float height=(endPoint.z-floorZ)/span;
-          float towers=mass*structure.y*(1.-smoothstep(.06,levels.y,height));
           float sheet=max(.22*closed,.74*structure.z)*(1.-smoothstep(.06,.18,height));
+          float towers=0.,falloff=1.-smoothstep(.06,levels.y,height);
+          // Both bank masses are bounded by one. Keep a rounding margin
+          // for interpolation before letting the sheet alone set the shadow.
+          if(1.00001*structure.y*falloff>sheet){
+            float centre=floorZ+mix(.30*levels.y,.115,.72*structure.z)*span;
+            pos+=cloudXY(slope*(max(0.,centre-endPoint.z)-offset));
+            vec3 q=vec3(0.,0.,.5/64.);
+            if(regional<1.)q.xy=bankFootprint(pos,warp,shift,blend);
+            float mass=bankSample(vec3(pos,0.),q,warp,shift,blend,regional).r;
+            towers=mass*structure.y*falloff;
+          }
           base *= 1.-.47*shadow.mask*max(towers,sheet)*sunlit*amount;
         }
       }
@@ -184,17 +194,23 @@ const skyVolumeGLSL = `
     float distanceInCloud=min(leave-enter,4.5*span);
     vec3 first=origin+direction*enter;
     vec3 middle=first+direction*(.5*distanceInCloud);
-    FlightCloud skyField=flightCloudAt(middle.xy,age,blend);
-    if(world.x<.9&&dot(middle.xy,middle.xy)>1.)
+    // Both forecast and solar bearing use the same projected column.
+    // The solar transition extends slightly beyond the forecast rim.
+    float r2=dot(middle.xy,middle.xy);
+    vec2 uv=r2<1.08*1.08?flightUV(middle.xy):vec2(0.);
+    FlightCloud skyField=flightCloudAt(middle.xy,uv,age,blend);
+    if(world.x<.9&&r2>1.)
       skyField.mask=max(skyField.mask,vortex(middle.xy*world.x));
-    if(skyField.mask<.002)return base;
-    vec3 light=flightSun(middle.xy);
-    if(sun.w<.5)light=normalize(vec3(-.38,-.54,.75));
+    if(skyField.mask<=clearBankCover)return base;
+    vec3 light=sun.w<.5?normalize(vec3(-.38,-.54,.75)):flightSun(middle.xy,uv);
     float day=mix(1.,smoothstep(-.18,.12,light.z),sun.w);
+    // Fixed across the moving view to avoid bands of changing sample
+    // count. marchBank scales both extinction and sheet width by step size.
+    const int travelSteps=9;
     #ifdef TRANSIT_PASS
-    const int steps=12;
+    const int steps=travelSteps;
     #else
-    int steps=met.w<0.||met.z<=1.?12:(met.z<=3.?18:(met.z<=5.?36:48));
+    int steps=met.w<0.?travelSteps:(met.z<=1.?12:(met.z<=3.?18:(met.z<=5.?36:48)));
     #endif
     vec4 cloud=marchBank(first,direction,distanceInCloud,vec2(bottom,top),
                          skyField.flow*2400.,age/2400.,skyField.mask,skyField.profile.z,

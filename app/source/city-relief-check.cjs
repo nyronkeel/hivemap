@@ -364,6 +364,8 @@ let chunk,waterTap,chunkAlpha,casterAlpha,focus,windowTop,shelter,foundation,aer
 function resource(){allocated++;return {}}
 function remove(){allocated--}
 const foliageCache=new WeakMap();
+const profileDraws=new WeakMap();
+let canopyLOD;
 let plantTile;
 const gl=new Proxy({
   createTexture:resource,createFramebuffer:resource,
@@ -377,7 +379,12 @@ const gl=new Proxy({
       kind=v;
     }
   },
-  uniform1f:(key,v)=>{if(key==='shelter')shelter=v;if(key==='aerial')aerial=v;if(key==='insetScale')insetScale=v},
+  uniform1f(key,v){
+    if(key==='shelter')shelter=v;
+    if(key==='aerial')aerial=v;
+    if(key==='insetScale')insetScale=v;
+    if(key==='canopyLOD')canopyLOD=v;
+  },
   uniform2f:(key,...v)=>{if(key==='tile'&&activeProgram==='district-forest')plantTile=v},
   uniform3f:(key,...v)=>{if(key==='focus')focus=v},
   uniform4f:(key,...v)=>{
@@ -458,7 +465,10 @@ const creation=vm.runInNewContext(source+'\ncreateDistricts',{
         assert.equal(g.attributes.pos.itemSize,2);
         if(chunk==='1/1')roadAlpha=chunkAlpha;
       }else if(g===deckProbe){assert.equal(kind,3);deckAlpha=chunkAlpha}
-      else assert.equal(kind,g.isInstancedBufferGeometry?2:1);
+      else if(g.isInstancedBufferGeometry){
+        assert.equal(kind,2);
+        profileDraws.set(g,[canopyLOD,g.drawRange.start,Math.min(g.drawRange.count,g.index.count)]);
+      }else assert.equal(kind,1);
     }
     if(!draws.has(material.name))draws.set(material.name,new Set());
     draws.get(material.name).add(g);
@@ -809,6 +819,29 @@ async function test(){
   assert(closeTrees[0].opacity>0&&Number.isFinite(closeTrees[0].height));
   assert.equal(edge.trees.profiles.instanceCount,1);
   assert.equal(edge.trees.instanceCount,2,'keep the complete shadow buffer');
+  const farRoots=edge.trees.profiles.attributes.pos;
+  assert.equal(farRoots.array[0],Math.fround(.6));
+  const farVersion=farRoots.version;
+  draw();
+  assert.equal(farRoots.version,farVersion,'an unchanged distant neighbour needs no upload');
+  assert.equal(closeTrees.length,2,'the near mesh must still be submitted');
+  // At 100 m the .75 seed has a 220.8 m mesh radius. With shear the
+  // .99 root's offset of (-.21,.04) tiles maps to (-56,-186,-100) m
+  // in the distance test. Moving 10 m makes it (-56,-196,-100) m.
+  // Both roots stay in view. Check against the original planting positions.
+  Object.assign(pose.flight,{y:1.46,oy:1.46,m:[0,1000,-1400,600],
+    street:{weight:1,tilt:.3,focal:600,height:100}});
+  const outer=[Math.fround(.6),.5],inner=[Math.fround(.99),.5];
+  for(const [x,near,far] of [[1.20,[inner],[outer]],[1.21,[],[outer,inner]],[1.20,[inner],[outer]]]){
+    pose.flight.x=pose.flight.ox=x;
+    closeTrees.length=0;
+    draws.clear();draw();
+    const batch=edge.trees.profiles;
+    assert(draws.get('districts').has(batch));
+    assert.deepEqual(closeTrees.map(p=>[p.x,p.y]),near,'solid roots at '+x);
+    assert.deepEqual(Array.from({length:batch.instanceCount},(_,i)=>
+      [farRoots.array[i*4],farRoots.array[i*4+1]]),far,'distant roots at '+x);
+  }
   foliageCache.delete(gl);
   creation.tiles.delete('14/1/1');
   creation.tiles.set('centre',centre);
@@ -949,9 +982,21 @@ async function test(){
   pose.flight.ox=pose.flight.x=1.005;
   chunks.clear();draw();assert(!chunks.has('0/1'));
   const west=creation.tiles.get('14/0/1');
-  west.span=1600;west.slot=1;west.counts.tallest=50;
+  // Keep the unique slot assigned above. Slot 1 belongs to the northern tile.
+  west.span=1600;west.counts.tallest=50;
   accept(west,{pixels,mesh:new Float32Array(24),trees:new Float32Array([.6,.5,8,.35,.9999,.5,23,.5])});
   draw();assert(draws.get('districts').has(west.trees));
+  // The cap alone suffices when looking down from high above the DEM.
+  // Both upright transects remain until the end of the fade, then come
+  // back on descent. Read the range at submission, before it is restored.
+  for(const [height,lod] of [[100,0],[700,.5],[900,1],[1400,1],[700,.5],[15,0]]){
+    pose.flight.street.height=height;
+    profileDraws.delete(west.trees);
+    draw();
+    assert.deepEqual(profileDraws.get(west.trees),lod===1?[1,12,12]:[lod,0,24]);
+    assert.equal(west.trees.drawRange.start,0);
+    assert.equal(west.trees.instanceCount,2);
+  }
   // Keep the western tile and its casters, but skip its two trees once
   // both crowns leave the narrow lens. Return after the roots are uploaded.
   west.trees.attributes.pos.onUploadCallback();
@@ -996,6 +1041,24 @@ async function test(){
       roots.onUploadCallback();assert.equal(roots.array,null);
     }else assert.equal(batch,visibleTrees);
   }
+  // Follow the dynamic profile buffer through pans and a return. Mirror
+  // only the ranges sent to the GPU, including after an unchanged frame.
+  const uploaded=new Float32Array(grove.length);
+  pose.flight.street.height=330;
+  for(const y of [1.50,1.25,1.99,1.50]){
+    pose.flight.oy=pose.flight.y=y;
+    draws.clear();draw(45);
+    const batch=west.trees.profiles,attr=batch.attributes.pos,n=4*batch.instanceCount;
+    assert(draws.get('districts').has(batch)&&n>0&&n<grove.length);
+    for(const {start,count} of attr.updateRanges)uploaded.set(attr.array.subarray(start,start+count),start);
+    attr.clearUpdateRanges();
+    assert(uploaded.subarray(0,n).every((value,i)=>value===attr.array[i]),'all changed roots reached the GPU');
+    const version=attr.version;
+    draw(45);
+    assert.equal(attr.version,version,'unchanged profile selection');
+    assert.equal(west.trees.instanceCount,4097);
+  }
+  pose.flight.street.height=15;
   discard(west);delete west.trees;assert(disposed);
   pose.flight.ox=pose.flight.x=1.1;
   // Detail is shared across the full window. At the western seam, both

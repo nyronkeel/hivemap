@@ -154,7 +154,7 @@ async function check(browser,mode){
     if(mode!=='cpu'){
       const early=await page.evaluate(()=>Array.from(
         mapEngines.get(sceneCanvas.getContext('webgl2')).materials.values(),m=>m.name));
-      assert(early.includes('earth')&&!early.some(name=>['flight','ground','detail','center','rim','resolve','march'].includes(name)),
+      assert(early.includes('earth')&&!early.some(name=>['flight','ground','detail','center','plain_center','rim','resolve','march','plain_march'].includes(name)),
         'Deep terrain must not block first map paint');
     }
     await page.evaluate(()=>{play(false);o.wind=0;elapsed=mistClock=cloudShift=o.airtime=0;dirty=true});
@@ -200,7 +200,7 @@ async function check(browser,mode){
           gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)>16;
         const passes=[],restore=[];
         for(const m of mapEngines.get(gl).materials.values()){
-          if(!['march','center','earth','detail','resolve'].includes(m.name))continue;
+          if(!['march','plain_march','center','plain_center','earth','detail','resolve'].includes(m.name))continue;
           const before=m.onBeforeRender;
           restore.push(()=>{m.onBeforeRender=before});
           m.onBeforeRender=function(...args){passes.push(m.name);return before.apply(this,args)};
@@ -224,12 +224,14 @@ async function check(browser,mode){
         // Count actual draws on a settled mountain frame. Counting linked
         // programs alone would miss a duplicate or absent ray pass.
         let traces=0;
-        const pass=Array.from(mapEngines.get(gl).materials.values()).find(m=>m.name==='march');
-        if(pass){
+        const restore=[];
+        for(const pass of mapEngines.get(gl).materials.values()){
+          if(!['march','plain_march'].includes(pass.name))continue;
           const saved=pass.onBeforeRender;
           pass.onBeforeRender=function(...args){traces++;return saved.apply(this,args)};
-          try{render()}finally{pass.onBeforeRender=saved}
+          restore.push(()=>{pass.onBeforeRender=saved});
         }
+        try{render()}finally{for(const reset of restore)reset()}
         const bytes=renderer.groundStats().airBytes;
         const minimum=Math.ceil(gl.drawingBufferWidth/64)*Math.ceil(gl.drawingBufferHeight/64)*4096;
         return {available,shared,traces,bytes,minimum};

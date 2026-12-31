@@ -51,13 +51,14 @@ const api=Function('module','Hive','Image','parents','jobs','clock','canvas','fe
   const polarRelief={sample:()=>0};
   layer=()=>canvas;
   heightChannel=async img=>img.bytes;
-  dem=elevationPatch({setHeight(){},setHeightBlend(){}},()=>{});
-  return {Carto,CityGeo,dem,viewFrame,project,pickPoint,heightRadius,
+  let uploaded;
+  dem=elevationPatch({setHeight(data){uploaded=data},setHeightBlend(){}},()=>{});
+  return {Carto,CityGeo,dem,viewFrame,project,pickPoint,heightRadius,get packed(){return uploaded},
     cityStream,fillCityDemGaps,repairCityDem,
     async install(img){heightAt=await readElevation(img,{width:2,bytes:new Uint8Array(4)});return heightAt}};
 `)(undefined,Hive,Image,parents,jobs,()=>now,canvas,()=>assert.fail('network disabled'));
 const {Carto,CityGeo:geo,dem}=api;
-let positions=0,probes=0,joins=0,children=0;
+let positions=0,probes=0,joins=0,children=0,heights=0;
 function coordinates(){
   // Check all whole-degree cells including the antimeridian and both
   // ends of the district latitude range. At the pole only radius is unique.
@@ -175,6 +176,25 @@ function regional(heightAt,lat,lon){
   while(jobs.length)jobs.shift()();
   for(let i=0;i<8;i++){now+=60;dem.update(view)}
   assert.equal(dem.reliefSource(),x+'/'+y);
+  // Compare every available bilinear footprint in the actual upload with
+  // its four source pixels. Include neighbours across the dateline.
+  const rgba=api.packed;
+  assert.equal(rgba.length,1200*1200*4);
+  for(let j=0;j<1200;j++){
+    const row=(j%600)*1800,left=tiles.get(id(0,+(j>=600))),right=tiles.get(id(1,+(j>=600)));
+    const next=(j+1)%600*1800;
+    const belowLeft=j===599?tiles.get(id(0,1)):left,belowRight=j===599?tiles.get(id(1,1)):right;
+    for(let i=0,k=j*4800;i<1200;i++,k+=4){
+      const col=i%600*3,east=(i+1)%600*3;
+      if(rgba[k]!== (i<600?left:right)[row+col]||
+        i<1199&&rgba[k+1]!== (i<599?left:right)[row+east]||
+        j<1199&&(rgba[k+2]!== (i<600?belowLeft:belowRight)[next+col]||
+          i<1199&&rgba[k+3]!== (i<599?belowLeft:belowRight)[next+east])){
+        assert.fail('height mismatch in '+dem.reliefSource()+' at '+i+','+j);
+      }
+    }
+  }
+  heights+=1200*1200;
   function texel(i,j){
     const src=tiles.get(id(i>=600?1:0,j>=600?1:0));
     return src[3*((j%600)*600+i%600)];
@@ -220,5 +240,5 @@ function regional(heightAt,lat,lon){
   }
   assert.equal(seen.size,sample?8:648);
   dem.dispose();
-  console.log(`OK — ${positions} positions, ${seen.size} regional tiles, ${probes} elevation samples, ${parents.size} Terrarium parents, ${children} children, ${joins} fallback joins`);
+  console.log(`OK — ${positions} positions, ${seen.size} regional tiles, ${heights} packed heights, ${probes} elevation samples, ${parents.size} Terrarium parents, ${children} children, ${joins} fallback joins`);
 })().catch(err=>{console.error(err);process.exitCode=1});

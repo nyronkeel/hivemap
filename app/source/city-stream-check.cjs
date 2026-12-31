@@ -46,9 +46,9 @@ function fetch(url,{signal,credentials}){
 class Worker{
   constructor(){workers++}
   terminate(){workers--}
-  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry,bands,refine,width,source}){
+  postMessage({id,bytes,x,y,z,patch,focus,size,census,dry,bands,refine,width,source,inland}){
     const key=Buffer.from(bytes).subarray(0,32).toString().replace(/\0+$/,'');
-    jobs.push({key,x,y,z,patch,focus,size,census,dry,bands,refine,width,source});
+    jobs.push({key,x,y,z,patch,focus,size,census,dry,bands,refine,width,source,inland});
     structuredClone(bytes,{transfer:[bytes]});
     maxJobs=Math.max(maxJobs,++running);
     queueMicrotask(()=>{running--;this.onmessage({data:{id,pixels:new Uint8Array(4)}})});
@@ -189,7 +189,7 @@ async function test(){
   for(let y=39;y<=43;y++)for(let x=62;x<=66;x++)assert(Math.abs(height(x,y)-256)<=3);
   assert(!ctx.fillCityDemGaps(new Uint8Array(256*256*4)));
   assert(!/fetch\s*\(/.test(fs.readFileSync(__dirname+'/../city-ui.js','utf8')));
-  assert.equal(g.seeds.size,44);
+  assert.equal(g.seeds.size,52);
   for(const [name,,lat,lon] of g.samples){
     // The New York pack borders procedural ocean tiles. The view must
     // retain the same shore test while crossing into measured coverage.
@@ -221,6 +221,10 @@ async function test(){
       delete ctx.CityCatalog;
     }
   }
+  assert.equal(requests.length,0);
+  const crossing=at(9583,5524);
+  stream.update(crossing);await next();
+  checkGrid(crossing);
   assert.equal(requests.length,0);
   assert.deepEqual(new Set(local),new Set([...g.seeds].map(k=>'city-'+k)));
   assert.equal(workers,1);
@@ -339,7 +343,21 @@ async function test(){
   // without any network requests, including on a fine street inset.
   // Start without a base DEM, as on a direct link with a missing parent.
   ctx.heightAt=()=>0;
+  // A direct street link must wait for the local water mask even when
+  // the user never opened the urban overview. All three passes share it.
+  let releaseMask;
+  const mask=new Promise(resolve=>{releaseMask=resolve});
+  const initialJobs=jobs.length;
+  ctx.urbanCoverage={prefetch:()=>ctx.cityWater?undefined:mask};
   stream.update(at(3141,5926));await next();
+  assert.equal(jobs.length,initialJobs,'defer procedural streets until the mask arrives');
+  ctx.cityWater={'98/185':'fixture'};
+  releaseMask();await next();
+  const inland=jobs[initialJobs].inland;
+  assert.equal(jobs[initialJobs].x,3141);
+  assert.equal(jobs[initialJobs].y,5926);
+  assert.equal(inland.key,'98/185');
+  assert.equal(inland.encoded,'fixture');
   assert.equal(maps.at(-1)[1],0);
   ctx.dem={reliefSource:()=>''};
   ctx.heightAt=()=>.005;
@@ -348,13 +366,45 @@ async function test(){
   assert.deepEqual([...maps.at(-1).slice(0,4)],[128,31,224,255]); // .005 × 6375 m
   assert([...stream.tiles.values()].every(t=>t.born&&!t.error));
   assert(stream.refine(3141.5,5926.5,194));await next();
+  assert.equal(jobs.at(-1).inland,inland);
   assert(jobs.at(-1).patch);assert.equal(jobs.at(-1).key,'');
   const districtSource=jobs.at(-1).source;
   assert(stream.extend(stream.tiles.get('14/3141/5926'),bands));await next();
+  assert.equal(jobs.at(-1).inland,inland);
+  delete ctx.cityWater;delete ctx.urbanCoverage;
   assert(districtSource&&districtSource===jobs.at(-1).source,'a fresh empty buffer preserves the district');
   assert.equal(jobs.at(-1).key,'');assert.deepEqual(jobs.at(-1).bands,bands);
   assert.equal(requests.length,count,'generated streets stay offline at every distance');
   stream.reset();
+  // Expire the optional 750 ms wait without wall-clock sleeps. Pan one
+  // column across the z9 boundary and refine a street before water arrives.
+  const slowMask=new Promise(resolve=>{releaseMask=resolve});
+  const timer=ctx.setTimeout;
+  ctx.setTimeout=(fn,ms)=>ms===750?queueMicrotask(fn):timer(fn,ms);
+  ctx.urbanCoverage={prefetch:()=>ctx.cityWater?undefined:slowMask};
+  stream.update(at(3135,5926));await next();
+  const retained=stream.tiles.get('14/3135/5926'),waterBorn=retained.born;
+  assert(waterBorn&&!retained.inland);
+  stream.update(at(3136,5926));await next();
+  ctx.setTimeout=timer;
+  stream.tiles.get('14/3135/5925').counts={water:true}; // provider supplied hydrography
+  stream.tiles.get('14/3135/5927').districts=undefined; // measured z14 pack
+  assert(stream.refine(3135.5,5926.5,194));await next();
+  const beforeWater=jobs.length,oldPatch=jobs.at(-1);
+  assert(oldPatch.patch&&!oldPatch.inland);
+  ctx.cityWater={'97/185':'late'};
+  releaseMask();await next();
+  stream.update(at(3136,5926));await next();
+  const rebuilt=jobs.slice(beforeWater);
+  assert.deepEqual(rebuilt.map(j=>[j.x,j.y,j.patch,j.inland?.encoded]),
+    [[3135,5926,false,'late'],[3135,5926,true,'late']]);
+  assert.notEqual(rebuilt[1].source,oldPatch.source);
+  assert.equal(stream.tiles.get(retained.key),retained);
+  assert.equal(retained.born,waterBorn);
+  assert.equal(requests.length,count);
+  assert(!stream.loading());
+  stream.reset();
+  delete ctx.cityWater;delete ctx.urbanCoverage;
   // Loading a distant city must not build all nine reliefs in the
   // first frame, nor publish a partially stitched height field.
   const expected=Buffer.from(maps.at(-1)),start=maps.length;
@@ -514,6 +564,6 @@ async function test(){
   for(let y=0;y<192;y++)for(let x=0;x<192;x++)
     assert.equal(z(x,y),100+(x+y-128)*.5,'measured DEM replaces the entire temporary join');
   stream.reset();
-  console.log('OK — city projection, 44 seeds, DEM seams, priority, cache, cancellation, offline mode');
+  console.log('OK — city projection, 52 seeds, DEM seams, priority, cache, cancellation, offline mode');
 }
 test().catch(error=>{console.error(error);process.exitCode=1});

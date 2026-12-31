@@ -32,10 +32,10 @@ async function loadAsset(file){
 const catalogSource=source('city-catalog').replace('return {get ready()',
   'return {audit:()=>({rows,extra,rowLabel,expand,matches,place,localized}),'+
   'async language(code){localized=await names("city-locales.js","cityLocales",code)},get ready()');
-const {catalog,geo}=Function('globalThis','Worker','fetch','atlasScript',[
-  catalogSource,source('cities'),
-  'return {catalog:CityCatalog,geo:CityGeo}'
-].join('\n'))(packed,LocalWorker,()=>assert.fail('search must stay local'),loadAsset);
+const {catalog,geo,Carto}=Function('globalThis','Worker','fetch','atlasScript','Hive','module',[
+  source('projection'),catalogSource,source('cities'),
+  'return {catalog:CityCatalog,geo:CityGeo,Carto}'
+].join('\n'))(packed,LocalWorker,()=>assert.fail('search must stay local'),loadAsset,require('../hive.js'),undefined);
 const search=(q,cc)=>new Promise(resolve=>catalog.search(q,resolve,cc));
 const ids=places=>places.map(p=>p.id);
 function checkCountries(){
@@ -72,12 +72,53 @@ function checkCountries(){
   console.log('Countries and territories',codes.size,'unique search keys',names.size);
   return i18n;
 }
+// Exercise the real projected-window cache in catalogue order. An urban
+// outline can exclude its administrative centre, so test its actual
+// boundary tiles as well. Neighbours may reuse a previous lookup.
+function checkWindows(stride){
+  const {rows,place}=catalog.audit();
+  let centres=0,edges=0;
+  for(let id=0;id<rows.length/5;id+=stride){
+    const p=place(id),[u,v]=geo.tile(p.lat,p.lon);
+    function check(x,y){
+      const i=Math.floor(x),j=Math.floor(y);
+      const expected=u-i-16384*Math.round((u-i)/16384);
+      const found=geo.regions(i,j).some(r=>Math.abs(r.x-expected)<1e-8&&Math.abs(r.y+j-v)<1e-8);
+      if(!found)assert.fail('Missing district for place '+id+' in '+i+'/'+j);
+    }
+    check(u,v);centres++;
+    if(!p.measured)continue;
+    for(const [lon,lat] of p.ring){
+      const [x,y]=geo.tile(lat,lon);
+      check((x+16384)%16384,y);
+      edges++;
+    }
+  }
+  console.log('District selection at',centres,'centres and',edges,'measured vertices');
+}
 function checkAll(){
   const i18n=checkCountries();
   const {rows,extra,rowLabel,expand,matches,place,localized}=catalog.audit();
   assert.equal(extra.length,rows.length/5);
   const regions=new Set();
   let variants=0,enriched=0,shared=0,maxGroup=0;
+  let outlines=0,vertices=0,frames=0,maxError=0,farVertices=0;
+  const wrap=lon=>lon-360*Math.round(lon/360);
+  function checkLocation(lat,lon,id){
+    // Measured vertices are offsets from the centre and may cross ±180°.
+    const [tx,ty]=Carto.xy(lat,wrap(lon));
+    const [a,b]=geo.fromDisk(tx,ty);
+    let error=Math.max(Math.abs(a-lat),Math.abs(wrap(b-lon)));
+    const f=geo.frame({tx,ty,ex:tx,ey:ty,D:0});
+    if(Math.abs(lat)<=84){
+      if(!f)assert.fail(`Missing district frame for place ${id} at ${lat}, ${lon}`);
+      const [u,v]=geo.geo(f.left+f.ox,f.top+f.oy);
+      error=Math.max(error,Math.abs(u-lat),Math.abs(wrap(v-lon)));
+      frames++;
+    }else assert.equal(f,undefined);
+    if(!(error<1e-7))assert.fail(`Projection error ${error} for place ${id} at ${lat}, ${lon}`);
+    maxError=Math.max(maxError,error);
+  }
   // Group by exact key to test every namesake together. This avoids
   // rescanning the entire catalogue for each spelling.
   const groups=new Map(),indexed=[];
@@ -87,6 +128,25 @@ function checkAll(){
     assert.equal(p.cc,row.slice(0,2));
     assert.equal(p.name,localized[id]||row.slice(2).split('|')[0]);
     assert(Math.abs(p.lat)<=84&&Math.abs(p.lon)<=180);
+    checkLocation(p.lat,p.lon,id);
+    // The full-text index and geographic bucket index are independent.
+    // Include coincident centres, rather than assuming a unique first hit.
+    if(!catalog.near(p.lat,p.lon,.01).some(q=>q.id===id))
+      assert.fail('Missing geographic lookup for '+id);
+    if(p.measured){
+      outlines++;
+      assert(p.ring.length>=3);
+      for(const [lon,lat] of p.ring){
+        checkLocation(lat,lon,id);
+        const dist=Math.hypot(lat-p.lat,wrap(lon-p.lon)*Math.cos(lat*Math.PI/180));
+        if(dist*111.2>65){
+          const hits=catalog.near(lat,wrap(lon),65,0,true);
+          assert.equal(hits.filter(q=>q.id===id).length,1,'Missing or duplicate fringe of '+id);
+          farVertices++;
+        }
+        vertices++;
+      }
+    }
     if(!regions.has(p.cc))assert(i18n.regionName(p.cc));
     regions.add(p.cc);
     const label=expand(row.slice(2),extra[id]);
@@ -105,6 +165,8 @@ function checkAll(){
       variants++;
     }
   }
+  console.log('Projected centres',rows.length/5,'measured outlines',outlines,'vertices',vertices,
+    'fringe vertices beyond 65 km',farVertices,'district frames',frames,'maximum error in degrees',maxError);
   const population=id=>rows[id*5+2];
   for(const [key,group] of groups){
     const ids=typeof group==='number'?[group]:group;
@@ -150,6 +212,20 @@ async function test(){
   assert(fallback.length>=4);assert.deepEqual(fallback[0],fallback.at(-1));
   assert.deepEqual(geo.outline(point),fallback);
   assert.deepEqual(ids(catalog.near(-17.77,178.32,120)),ids(catalog.near(-17.77,-181.68,120)));
+  // Both of these tiles lie inside the measured Tokyo contour. Only
+  // the eastern one has the city centre within the 65 km search disc.
+  const [tokyo]=catalog.near(35.6895,139.69171,1);
+  assert(tokyo.measured);
+  const [tx,ty]=geo.tile(tokyo.lat,tokyo.lon);
+  for(const col of [14520,14521]){
+    const [lat,lon]=geo.geo(col+.5,6434.5);
+    const km=111.2*Math.hypot((tokyo.lon-lon)*Math.cos(lat*Math.PI/180),tokyo.lat-lat);
+    assert(Math.abs(km-(col===14520?66.23:64.53))<.01);
+    assert.equal(ids(catalog.near(lat,lon,65)).includes(tokyo.id),km<=65);
+    assert.equal(ids(catalog.near(lat,lon,65,0,true)).filter(i=>i===tokyo.id).length,1);
+    const zone=geo.regions(col,6434).find(p=>Math.hypot(p.x+col-tx,p.y+6434-ty)<1e-8);
+    assert(zone&&zone.left<0&&zone.right>1&&zone.top<0&&zone.bottom>1);
+  }
   assert.equal(loads,0);
   const stale=()=>assert.fail('a cancelled query delivered results');
   catalog.search('london',stale);
@@ -192,7 +268,8 @@ async function test(){
   const namesakes=await search('San Antonio',common.at(-1).cc);
   assert(namesakes.some(p=>p.id===common.at(-1).id));
   assert(namesakes.every(p=>p.cc===common.at(-1).cc));
-  if(process.argv.includes('--all'))checkAll();
+  if(process.argv.includes('--sample-windows'))checkWindows(101);
+  if(process.argv.includes('--all')){checkWindows(1);checkAll()}
   assert.equal(loads,1);
   for(const [code,name] of Object.entries({ru:'Харьков',uk:'Харків',fr:'Kharkiv',
     de:'Charkiw',pl:'Charków',es:'Jarkov',pt:'Carcóvia',en:'Kharkiv'})){
