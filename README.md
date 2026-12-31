@@ -148,7 +148,7 @@ The [NVIDIA group and instance passes](https://github.com/nvpro-samples/vk_fores
 - For nearby zones, JavaScript checks visibility and chooses a mesh by projected height. The GPU draws multiple copies with shared geometry and textures. The vertex shader anchors each trunk to the local terrain triangle and bends the tips in the wind.
 - Beyond the mesh range, a shared set of fixed silhouettes and a raised crown replace the individual branches. The shadow pass retains trees outside the camera view. The camera never controls branch orientation.
 
-To reproduce the bundle, place the six model and texture files listed in [tree-import.py](app/source/tree-import.py) and their LICENSE in one directory. The converter verifies the inputs and requires Python 3.10+, NumPy, Pillow with WebP and a C++17 compiler. Run `python3 -B app/source/tree-import.py INPUT_DIR OUTPUT.js` from the repository root.
+To reproduce the bundle, place the six model and texture files listed in [tree-import.py](app/source/tree-import.py) and their LICENSE in one directory. The converter verifies the inputs and requires Python 3.10+, NumPy, Pillow with WebP, a C++17 compiler and [Sculta 0.6.0](https://github.com/wrong-nebula/sculta/releases/tag/v0.6.0) on `PATH`. Sculta builds the trunk and branch sections offline from [trunk.sculta](app/source/trunk.sculta). The converter fits their side walls to the NVIDIA skeleton and omits the internal caps. Run `python3 -B app/source/tree-import.py INPUT_DIR OUTPUT.js` from the repository root.
 
 ### Maps, elevation and city data
 

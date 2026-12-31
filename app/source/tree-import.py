@@ -2,7 +2,7 @@
 """Convert NVIDIA's 20261112 forest pack to static, indexed tree meshes.
 
 Run tree-import.py INPUT_DIR OUTPUT.js with Python 3.10+, NumPy, Pillow
-and a C++17 compiler. INPUT_DIR contains the six files named below from
+a C++17 compiler and Sculta 0.6.0. INPUT_DIR contains the six files from
 biome/{Maple_A,Pine_A}/model/ and either folder's matching LICENSE.
 Keep the source pack outside the checkout. The WebGL runtime only loads the
 generated JS. The source XML and image files are only used offline.
@@ -14,6 +14,7 @@ import argparse
 import base64
 import collections
 import ctypes
+from functools import cache
 import hashlib
 import io
 import json
@@ -110,13 +111,57 @@ def grid(rows, cols):
             + [0, 1, cols+1, cols+1, 1, cols+2]).reshape(-1, 3)
 
 
+@cache
+def wood_section(cols):
+    # Generate the solid in Sculta once per resolution, outside the JS bundle.
+    # Fit its side walls to the skeleton below. Internal end caps would overlap
+    # at every joint, so keep only the mantle and split the seam for bark UVs.
+    source = Path(__file__).with_name('trunk.sculta').read_text().strip()
+    cone, segments = source.rsplit(',', 1)
+    if segments != '6)':
+        raise ValueError('Expected the six-sided Sculta trunk template')
+    with tempfile.TemporaryDirectory() as temp:
+        target = Path(temp)/'section.obj'
+        subprocess.run(['sculta', 'eval', '--no-fs', '-o', str(target), '-'],
+                       input=f'{cone},{cols})\n', text=True, check=True, timeout=15)
+        lines = target.read_text().splitlines()
+    points = np.array([line.split()[1:] for line in lines if line.startswith('v ')], float)
+    if points.shape != (2*cols, 3) or len(np.unique(points[:, 2])) != 2:
+        raise ValueError('Unexpected Sculta section')
+    top = points[:, 2] > points[:, 2].min()
+    # OBJ rounds coordinates to six places. Recover exact sector angles before
+    # scaling to the surveyed radii so shared edges also share their normals.
+    phase = np.arctan2(points[:, 1], points[:, 0]) * (cols/(2*np.pi))
+    sector = np.rint(phase).astype(int) % cols
+    ring = sector[~top]
+    if sorted(ring) != list(range(cols)) or sorted(sector[top]) != sorted(ring):
+        raise ValueError('Invalid Sculta trunk rings')
+    angles = np.sort(ring)*2*np.pi/cols
+    sides = []
+    for line in lines:
+        if not line.startswith('f '):
+            continue
+        face = [int(token.split('/')[0])-1 for token in line.split()[1:]]
+        if top[face].all() or not top[face].any():
+            continue
+        u = sector[face].copy()
+        if u.max()-u.min() > 1:
+            u[u == 0] = cols
+        a, b, c, d = u + top[face]*(cols+1)
+        if b != a+1 or d != a+cols+1 or c != d+1:
+            raise ValueError('Unexpected Sculta face winding')
+        sides.append(((a, b, d), (d, b, c)))
+    if sorted(f[0][0] for f in sides) != list(range(cols)):
+        raise ValueError('Incomplete Sculta side walls')
+    return np.column_stack([np.cos(angles), np.sin(angles)]), np.array(sorted(sides)).reshape(-1, 3)
+
+
 def stem(points, lod):
     # Keep one continuous set of cross-sections along the trunk. Select
     # actual source vertices in successive angular sectors around each cut.
     rows, cols = [(19, 10), (11, 6), (4, 4)][lod]
     levels = np.r_[-.05, np.linspace(.22, points[:, 2].max()-.08, rows)]
-    angles = np.arange(cols)*2*np.pi/cols
-    directions = np.column_stack([np.cos(angles), np.sin(angles)])
+    directions, wall = wood_section(cols)
     rings = []
     for h in levels:
         dz = abs(points[:, 2]-h)
@@ -129,7 +174,8 @@ def stem(points, lod):
                                    + .1*(section[:, 2]-h)**2)] for q in targets]
         rings.extend(ring + ring[:1])
     uv = np.stack(np.meshgrid(np.linspace(0, 1, cols+1), np.linspace(1, 0, rows+1)), -1)
-    return np.array(rings), uv.reshape(-1, 2), grid(rows, cols)
+    faces = np.concatenate([wall + i*(cols+1) for i in range(rows)])
+    return np.array(rings), uv.reshape(-1, 2), faces
 
 
 def limb(a, b, p):
@@ -140,8 +186,9 @@ def limb(a, b, p):
     x = np.cross(axis, i)
     x /= np.linalg.norm(x)
     y = np.cross(axis, x)
-    angles = np.arange(4)*2*np.pi/3
-    d = np.outer(np.cos(angles), x) + np.outer(np.sin(angles), y)
+    directions, wall = wood_section(3)
+    d = directions @ np.array([x, y])
+    d = np.vstack([d, d[0]])
     rings = []
     for origin in [a, b]:
         t = abs((p-origin) @ axis)
@@ -150,7 +197,7 @@ def limb(a, b, p):
         center -= axis * ((center-origin) @ axis)
         radius = np.median(np.linalg.norm((sample-center) @ np.array([x, y]).T, axis=1))
         rings.extend(center+d*max(.009, min(radius, .16)))
-    return np.array(rings), np.stack(np.meshgrid(np.linspace(0, 1, 4), [.8, .2]), -1).reshape(-1, 2), grid(1, 3)
+    return np.array(rings), np.stack(np.meshgrid(np.linspace(0, 1, 4), [.8, .2]), -1).reshape(-1, 2), wall
 
 
 def project(mesh, texture, axes, low, high, width, height, layers=1):
