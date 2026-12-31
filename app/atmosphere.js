@@ -176,6 +176,10 @@ const cloudDeckGLSL=`
       vec2 bank=bankSample(pos,q,warp,shift,blend,regional);
       float shape=bank.x+.89*(wet-.77)+.45*warp.z+.14*(profile-.5)*(z-.35);
       if(shape<.12&&sheet<.01&&overcast<.01)continue;
+      float width=max(.037,.62*abs(ray.z)*ds*weight);
+      // No tower can contribute at zero bank density. The two bounded
+      // noise octaves give |edge| <= .6725 and ceiling < .24.
+      if(bank.x<=0.&&((overcast==0.&&sheet==0.)||above>.24+width))continue;
       vec4 n=advectedNoise(pos.yzx*vec3(1.33,.64,1.33)+.45*warp,
                            (pos+wind).yzx*vec3(1.33,.64,1.33)+.45*warp,blend)-.5;
       float edge=dot(n,vec4(.41,.25,.16,.10));
@@ -189,7 +193,6 @@ const cloudDeckGLSL=`
       // the layer keeps its optical mass when moving at lower sample counts.
       float floorZ=.062+.024*warp.x+.033*edge;
       float ceiling=floorZ+clamp(.106+.051*warp.z+.11*edge,.071,.142);
-      float width=max(.037,.62*abs(ray.z)*ds*weight);
       float thickness=max(.35*overcast,sheet*clamp(1.48+edge+.64*warp.x,.6,1.96));
       float layer=thickness*(smoothstep(-width,width,above-floorZ)
                             -smoothstep(-width,width,above-ceiling));
@@ -340,9 +343,12 @@ const weatherGLSL=`
     }else{
       for(int i=0;i<steps;i++){
         float z=1.-(float(i)+.5)/float(steps);
-        vec2 st=geography(point+z*slope);
         float mask=observed;
-        if(eye.x<.97)mask=mix(observed,advectedCover(st-d*t,st+d*(1.-t),blend),.86);
+        if(eye.x<.97){
+          vec2 st=geography(point+z*slope);
+          mask=mix(observed,advectedCover(st-d*t,st+d*(1.-t),blend),.86);
+        }
+        if(mask==0.)continue;
         vec3 h=(vec3(z)-vec3(.18,.49,.82))/vec3(.195,.29,.145);
         float weight=dot(profile,exp(-h*h)*vec3(2.85,2.1,3.55));
         // Correlated columns with sheared tops and fine turbulent edges.

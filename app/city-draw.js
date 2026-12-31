@@ -2423,12 +2423,13 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     if(altitude>=10)crossing.deck=null;
     visible.deckLift=altitude<10?cityBridgeLift(crossing,stream.tiles,lens,altitude,level,ground):0;
     const eyeHeight=altitude+ground+visible.deckLift;
+    const aerial=ease01((altitude-550)/2650);
     function setDistrict(loc){
       expose(loc);
       gl.uniform1i(loc.heights,3);
       gl.uniform4f(loc.solar,east,south,alt,night);
       if(loc.swell)setWater(gl,loc.swell,o);
-      gl.uniform1f(loc.aerial,ease01((altitude-550)/2650));
+      gl.uniform1f(loc.aerial,aerial);
       gl.uniform4f(loc.eye,ox,oy,eyeHeight,level);gl.uniformMatrix2fv(loc.frame,false,m);
     }
     setDistrict(u);
@@ -2544,6 +2545,10 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       // Check the opposite corner once before walking thousands of boxes.
       const low=(z>0?floor:groundTop)*z+Math.min(x,0)+Math.min(y,0);
       test.contains=(u,v,h)=>u*x+v*y+low+(z<0?z*h:0)>=0;
+      // The opposite support corner bounds all roots in a profile zone.
+      test.covers=(u,v,b,margin)=>
+        (u+(x>0?b.x0:b.x1))*x+(v+(y>0?b.y0:b.y1))*y+
+        (z>0?floor:groundTop+b.h)*z-margin*pad>=0;
       // Once a zone survives the broad phase, bound each tree by its
       // measured foot and crown instead of the full mountain height.
       test.plant=(u,v,base,h,margin)=>u*x+v*y+z*base+height*h+margin*pad>=0;
@@ -2591,7 +2596,8 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     const reach3D=models?230:0;
     function drawTrees(t,g,fade,opacity,early=false){
       const high=altitude*altitude;
-      if(!models)return renderMapMesh(gl,g,material);
+      // Leave small static batches and the loading fallback alone.
+      if(!models&&(altitude<230||!t.trees.groves))return renderMapMesh(gl,g,material);
       if(!early&&(opaqueSlots&(1<<t.slot))){
         const far=t.trees.profiles;
         if(far.instanceCount)renderMapMesh(gl,far,material);
@@ -2614,9 +2620,17 @@ function createDistricts(gl,main,sharedFleet,updateSea){
       const u=t.x-left-ox,v=t.y-top-oy;
       let drawing=false;
       for(const b of zones){
-        if(!inLens(u,v,b.x0,b.y0,b.x1,b.y1,b.h,.1+treePad*b.h))continue;
-        if(outsideFocus(t,b.x0,b.y0,b.x1,b.y1))continue;
+        const margin=.1+treePad*b.h;
+        if(!inLens(u,v,b.x0,b.y0,b.x1,b.y1,b.h,margin))continue;
+        if(outsideFocus(t,b.x0,b.y0,b.x1,b.y1,models?undefined:opacity*fade))continue;
         const {roots}=b;
+        // Above model range keep the original root order, including across
+        // gaps in the middle of a tile. Interior zones need no CPU DEM work.
+        if(!models&&leftPlane.covers(u,v,b,margin)&&rightPlane.covers(u,v,b,margin)&&
+           bottomPlane.covers(u,v,b,margin)&&topPlane.covers(u,v,b,margin)){
+          far.set(roots,n);n+=roots.length;
+          continue;
+        }
         // Rotation and zoom alter the frustum, never the triangle under
         // a root. Invalidate on every height upload, including a rebase,
         // river adjustment or parent replacement in the same texture.
@@ -2631,15 +2645,15 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         }
         for(let i=0;i<roots.length;i+=4){
           const x=u+roots[i],y=v+roots[i+1],h=roots[i+2],seed=roots[i+3];
-          const dx=m[0]*x+m[2]*y,dy=m[1]*x+m[3]*y;
-          const d2=dx*dx+dy*dy+high;
           const ground=b.elevations[i/4]*level;
           const root=ground-eyeHeight-.02*h,crown=1.04*h,pad=treePad*h+.1;
           if(!leftPlane.plant(x,y,root,crown,pad)||!rightPlane.plant(x,y,root,crown,pad)||
              !bottomPlane.plant(x,y,root,crown,pad)||!topPlane.plant(x,y,root,crown,pad))continue;
           // Classify once in double precision so rounding cannot drop
           // a tree in the transition between solid and distant geometry.
-          if(d2>=(reach3D*(.84+.16*seed))**2){
+          const dx=m[0]*x+m[2]*y,dy=m[1]*x+m[3]*y;
+          const d2=dx*dx+dy*dy+high;
+          if(!models||d2>=(reach3D*(.84+.16*seed))**2){
             far[n++]=roots[i];far[n++]=roots[i+1];far[n++]=h;far[n++]=seed;
             continue;
           }
@@ -2668,6 +2682,7 @@ function createDistricts(gl,main,sharedFleet,updateSea){
         gl.activeTexture(gl.TEXTURE12);
         gl.bindTexture(gl.TEXTURE_2D,forest.texture);
       }
+      if(!models&&n===source.instanceCount*4)return renderMapMesh(gl,source,material);
       profiles.instanceCount=n/4;
       if(n){
         attr.clearUpdateRanges();
@@ -2679,10 +2694,15 @@ function createDistricts(gl,main,sharedFleet,updateSea){
     // Outside the outer edge of tileAlpha the entire primitive is
     // discarded. Use the nearest point of each box and leave a guard
     // for GPU rounding. A local sky extends the range indefinitely.
-    function outsideFocus(t,x0,y0,x1,y1){
-      if(fadeSky||!range2)return false;
+    function outsideFocus(t,x0,y0,x1,y1,profileAlpha){
+      if((fadeSky||!range2)&&profileAlpha===undefined)return false;
       const dx=Math.max(0,x-t.x-x1,t.x+x0-x),dy=Math.max(0,y-t.y-y1,t.y+y0-y);
-      return (dx*dx+dy*dy)*range2>1.001;
+      const gap=dx*dx+dy*dy;
+      if(profileAlpha===undefined)return gap*range2>1.001;
+      // Both factors in tileAlpha decrease with radial distance. Edges
+      // and the leaf mask can only reduce the result. GLSL discards <.006.
+      const radial=1-(1-fadeSky)*ease01((gap*range2-.56)/.44);
+      return profileAlpha*radial*(1-aerial*ease01((gap-.29)/1.57))<.005;
     }
     function renderBlocks(t,g){
       const u=t.x-left-ox,v=t.y-top-oy;

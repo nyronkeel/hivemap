@@ -82,6 +82,8 @@ Run `WIDTH=768 node app/source/cinematic.cjs --live mott broadway soho` for the 
 
 Standard and High retain the resting WebGL buffer size during gestures, playback and flights. Device limits and the selected quality still apply. Eco keeps adaptive resolution. Run `FROM=0 TO=22000 FRAMES=12 node app/source/altitude-profile.cjs` with hardware WebGL 2, Playwright and `CHROME` set to the browser executable. The default 1280 × 720 sweep rotates over Kyiv at eye level and at 100 m intervals. Each row reports submissions, slow frames, entry time and drawing buffer size. Use `node app/source/flight-profile.cjs --descent` for the continuous approach with the street camera.
 
+Run `node app/source/flight-profile.cjs --descent --gpu` separately to time each rendering pass with `EXT_disjoint_timer_query_webgl2`. It reports the median, 95th percentile, peak time and altitude at the peak. The terrain pass includes atmospheric shading. GPU queries can affect frame pacing, so use the ordinary descent run to compare submission rates.
+
 Run `node app/source/world-relief-check.cjs` with `dwebp` and `pngtopnm` to check the world coordinate grid, regional elevation seams and the local mountain handoff. Add `--sample` for a short run. These checks cover alignment with bundled data. Survey accuracy and individual buildings require separate checks.
 
 ### Optional offline edition

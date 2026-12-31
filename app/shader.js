@@ -9,6 +9,10 @@ function mapContext(canvas){
     premultipliedAlpha:false,desynchronized:false,preserveDrawingBuffer:false});
   if(!gl||mapEngines.has(gl))return gl;
   const renderer=new THREE.WebGLRenderer({canvas,context:gl,alpha:true,premultipliedAlpha:false});
+  // createShaderBatch checks LINK_STATUS before use and collects the
+  // logs on failure. Three's duplicate read on first draw can block on
+  // unrelated work queued since the link completed.
+  renderer.debug.checkShaderErrors=false;
   renderer.autoClear=false;
   renderer.sortObjects=false;
   renderer.resetState();
@@ -44,13 +48,11 @@ function mapFrameQueue(gl,draw){
   }
   draw.busy=(interactive=false)=>{
     if(!pending)return false;
-    if(gl.clientWaitSync(pending,0,0)===gl.TIMEOUT_EXPIRED){
-      // Permit one fresh camera sample only once this frame has reached
-      // the district pass. Its marker is after *all* older submissions.
-      // Never spin on a fence or accumulate a queue of obsolete poses.
-      return !interactive||waitForEnd||!progress||
-        gl.clientWaitSync(progress,0,0)===gl.TIMEOUT_EXPIRED;
-    }
+    // The marker follows every previous frame in this context. Poll
+    // just one fence per refresh and retain the tail for screenshots.
+    const partial=interactive&&!waitForEnd&&progress;
+    if(gl.clientWaitSync(partial||pending,0,0)===gl.TIMEOUT_EXPIRED)return true;
+    if(partial)return false;
     release();
     return false;
   };

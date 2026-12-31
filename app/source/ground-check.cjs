@@ -232,6 +232,7 @@ function testTerrainCeilings(){
   // Synthetic DEM with a single narrow peak at a time. Use the same byte at
   // all four overlapping 2x2 footprints, including the two 600-cell seams.
   const bytes=new Uint8Array(1200*1200*4),out=new Float32Array(4),atlas={atlas:true};
+  let placements=0;
   function peak(x,y,h){
     const i=4*(1200*y+x);
     bytes[i]=bytes[i-3]=bytes[i-4798]=bytes[i-4801]=h;
@@ -269,10 +270,20 @@ function testTerrainCeilings(){
         }
       }
     }
+    if(lat===40||lat===46){
+      for(const drop of [32000,32100,90000,191900,192000]){
+        view.flight.alt=drop/metres;
+        const reach=terrainCeilings(out,bytes,win,view,atlas);
+        assert.equal(reach,drop>32000&&drop<192000?192000:48000);
+        checkCircle(3,reach);
+        if(drop<reach)checkCircle(3,Math.sqrt(reach*reach-drop*drop));
+      }
+    }
     function checkCircle(band,radius){
       for(let i=0;i<16;i++){
         const [x,y]=probe(view,win,radius-.01,i*TAU/16);
         for(let dx=0;dx<2;dx++)for(let dy=0;dy<2;dy++){
+          placements++;
           peak(x+dx,y+dy,211);
           terrainCeilings(out,bytes,win,view,atlas);
           assert(out[band]>=211/255*(1+.306*.049),'missed '+[lat,lon,band,i,x+dx,y+dy]);
@@ -303,6 +314,9 @@ function testTerrainCeilings(){
   assert(out[3]>=238/255&&out[2]===old);
   terrainCeilings(out,copy,win,view,atlas,[.35,0],cache);
   assert(out[2]>0&&out[3]===0,'edge only disables the far band');
+  view.flight.alt=64000/metres;
+  const partial=terrainCeilings(out,copy,win,view,atlas,[.30,0],cache);
+  assert(partial>=48000&&partial<192000,'respect the previous DEM window during a shift');
   function disabled(data,window,v=view,o=atlas,shift){
     out.fill(1);
     terrainCeilings(out,data,window,v,o,shift);
@@ -322,7 +336,7 @@ function testTerrainCeilings(){
     disabled(bytes,win,{...view,flight:{...view.flight,...change}});
   }
   disabled(new Uint8Array(64),win);
-  console.log('OK — 1280 peak placements, wrapped longitude, seams, quantized latitude, DEM replacement and fallback');
+  console.log('OK — '+placements+' peak placements, wrapped longitude, seams, quantized latitude, DEM replacement and fallback');
 }
 testTerrainCeilings();
 // The shoreline at a plant root must remain anchored while the observer
@@ -511,6 +525,21 @@ async function testCache(width,surfacePrefix=''){
   assert.equal(cache.stats().bytes,0);assert.equal(textures.size,0);
   bind(6000);assert.equal(pending.length,1);bind(0);pending.shift()();await Promise.resolve();
   assert.equal(textures.size,0);assert.equal(closed,3);assert.equal(pending.length,0);
+  const approach=n=>cache.bind(n,'hive','day',8000);
+  approach(1);
+  for(let i=0;i<2;i++){
+    assert.equal(pending.length,1,'load approach textures serially');
+    pending.shift()();await Promise.resolve();
+  }
+  now+=370;
+  approach(250);
+  assert.equal(bindings[0],'day');assert.equal(bindings[15],'hive');
+  assert.equal(cache.stats().ready,false);
+  assert.equal(bind(320)[0].amount,1,'the first visible ground sample uses the resident texture');
+  assert.equal(bindings[0],'day');
+  bind(3400);assert(cache.stats().ready);assert.equal(pending.length,0);
+  bind(0);tasks.forEach(fn=>fn());
+  assert.equal(textures.size,0);
 }
 // The same atlas is shared by the district and rural passes. Dropping a
 // context while decoding cannot upload old foliage into its replacement.

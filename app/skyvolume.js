@@ -103,8 +103,8 @@ const skyVolumeGLSL = `
     // Differential of the equal-area disk radius sin(colatitude / 2).
     vec2 radial = xy/max(length(xy),1.e-8);
     vec2 flow = chartWind(radial,wind,uv.y);
-    vec3 deck=localDeck(xy,flow,age,blend);
-    mask=deckCover(mask,deck.x);
+    // At either endpoint the deckCover correction is exactly zero.
+    if(mask>0.&&mask<1.)mask=deckCover(mask,localDeck(xy,flow,age,blend).x);
     return FlightCloud(mix(profile,outside.profile,edge),mix(flow,outside.flow,edge),
                        mix(mask,outside.mask,edge));
   }
