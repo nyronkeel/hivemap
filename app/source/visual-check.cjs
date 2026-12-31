@@ -126,7 +126,9 @@ async function surfaceStreamTest(){
       for(const img of Object.values(recovered))img.close();
     }else{
       const images=await uploadBase(base);
-      assert.deepEqual(Object.keys(images).sort(),['elevation','realms']);
+      // The camera samples both outer height sources after the GPU upload.
+      assert.deepEqual(Object.keys(images).sort(),['elevation','overview','realms']);
+      assert(images.overview.width>0&&images.realms.width>0,'outer height maps closed before sampling');
       assert.equal(bound[0],dayTexture);
       assert.equal(bound.filter(Boolean).length,8);
       assert.deepEqual(slices.map(s=>s.split('/').pop()),['elevation-gpu.png','pack.png','materials.jpg']);
